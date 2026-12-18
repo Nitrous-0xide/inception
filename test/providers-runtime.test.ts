@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as realOs from "node:os";
 import { join } from "node:path";
 import type { DaemonHandle } from "../src/daemon";
@@ -787,5 +787,187 @@ describe("CLI providers/models/model commands", () => {
 			3000,
 			"CLI-started daemon endpoint/pid cleanup",
 		);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Regression: bare models.list (the TUI /model path) must follow the RESOLVED
+// route. Legacy (INCEPTION_BASE_URL / config baseUrl), pi and openkodo routes
+// are not registered provider names, so re-resolving them by name threw
+// 'Provider "legacy" has no base URL ...' and the TUI rendered
+// 'models unavailable: ...' instead of a model list.
+// ---------------------------------------------------------------------------
+
+/** Write a minimal ~/.pi/agent/models.json under the temp home. */
+function writePiProvider(name: string, baseUrl: string, apiKey: string, models: string[]): void {
+	const dir = join(tempHome, ".pi", "agent");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, "models.json"),
+		JSON.stringify({ providers: { [name]: { baseUrl, apiKey, models } } }, null, 2),
+		"utf8",
+	);
+}
+
+/** Write a minimal ~/.config/openkodo/config.json under the temp home. */
+function writeOpenkodoConfig(baseUrl: string, apiKey: string): void {
+	const dir = join(tempHome, ".config", "openkodo");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "config.json"), JSON.stringify({ base_url: baseUrl, api_key: apiKey }), "utf8");
+}
+
+function assertNoBaseUrlBlame(res: any): void {
+	const warning = typeof res?.warning === "string" ? res.warning : "";
+	expect(warning).not.toContain("has no base URL");
+	expect(warning).not.toContain("Unknown provider");
+}
+
+describe("bare models.list uses the resolved route (legacy/pi/openkodo)", () => {
+	test("legacy env route: models.list({}) lists live models, no 'has no base URL'", async () => {
+		const mock = startMock();
+		// Legacy route: INCEPTION_BASE_URL + INCEPTION_API_KEY, NO INCEPTION_PROVIDER and
+		// no provider in config.json (beforeEach already isolated ~/.pi and ~/.config).
+		process.env.INCEPTION_BASE_URL = mock.base;
+		process.env.INCEPTION_API_KEY = "legacy-secret";
+		const runtime = new InceptionRuntime({ chatFn: fakeChatFn, home: tempHome, persist: false });
+
+		// This is what the TUI's bare /model command issues: models.list with no provider.
+		const res = await runtime.listModels({});
+		expect(res.provider).toBe("legacy");
+		expect(res.source).toBe("live");
+		expect(res.models).toEqual(EXPECTED_MODELS);
+		expect(res.recommended).toBe("mock-chat");
+		expect(res.baseUrl).toBe(`${mock.base}/v1`);
+		expect(res.warning).toBeUndefined();
+		assertNoBaseUrlBlame(res);
+
+		// The live fetch actually hit the mock with the route's own key.
+		expect(mock.modelRequests.some((r) => r.path === "/v1/models" && r.auth === "Bearer legacy-secret")).toBe(
+			true,
+		);
+	});
+
+	test("legacy route over RPC: bare models.list (no params) returns the mock models", async () => {
+		const mock = startMock();
+		process.env.INCEPTION_BASE_URL = `${mock.base}/v1`;
+		process.env.INCEPTION_API_KEY = "legacy-rpc";
+		const runtime = new InceptionRuntime({ chatFn: fakeChatFn, home: tempHome, persist: false });
+		const handle = await startDaemon({ runtime, tcp: { port: 0 } });
+		daemons.push(handle);
+		const ep = readEndpointFile();
+		expect(ep).not.toBeNull();
+		const client = await RpcClient.connect(toRpcEndpoint(ep!), 2000);
+		clients.push(client);
+
+		const res = await client.call<any>("models.list", undefined, 3000);
+		expect(res.provider).toBe("legacy");
+		expect(res.source).toBe("live");
+		expect(res.models).toEqual(EXPECTED_MODELS);
+		expect(res.recommended).toBe("mock-chat");
+		assertNoBaseUrlBlame(res);
+
+		client.close();
+		await handle.stop();
+		daemons = daemons.filter((d) => d !== handle);
+	});
+
+	test("legacy route degrades to cache, then to the resolution's static models, never blaming the name", async () => {
+		const mock = startMock();
+		process.env.INCEPTION_BASE_URL = `${mock.base}/v1`;
+		process.env.INCEPTION_API_KEY = "legacy-key";
+		process.env.INCEPTION_MODEL = "mock-chat";
+		const runtime = new InceptionRuntime({ chatFn: fakeChatFn, home: tempHome, persist: false });
+
+		// 1. live: populates the "route:<baseUrl>" cache entry.
+		const live = await runtime.listModels({});
+		expect(live.source).toBe("live");
+		expect(live.models).toEqual(EXPECTED_MODELS);
+
+		// 2. server down: cached models come back with a warning, no name re-resolution.
+		await mock.server.stop(true);
+		servers = servers.filter((s) => s !== mock.server);
+		const cached = await runtime.listModels({});
+		expect(cached.provider).toBe("legacy");
+		expect(cached.source).toBe("cache");
+		expect(cached.models).toEqual(EXPECTED_MODELS);
+		expect(cached.recommended).toBe("mock-chat");
+		expect(typeof cached.warning).toBe("string");
+		expect(cached.warning.length).toBeGreaterThan(0);
+		expect(typeof cached.fetchedAt).toBe("number");
+		assertNoBaseUrlBlame(cached);
+
+		// 3. cache gone: the resolution's own model list is the static fallback.
+		try {
+			rmSync(getPaths().modelsCacheFile, { force: true });
+		} catch {
+			// ignore
+		}
+		const stat = await runtime.listModels({});
+		expect(stat.provider).toBe("legacy");
+		expect(stat.source).toBe("static");
+		expect(stat.models).toEqual(["mock-chat"]);
+		expect(typeof stat.warning).toBe("string");
+		assertNoBaseUrlBlame(stat);
+	});
+
+	test("pi route (~/.pi/agent/models.json) and openkodo route both list live models", async () => {
+		const mock = startMock();
+
+		// pi route: resolution.source is "pi:<name>", name is the pi provider key.
+		writePiProvider("pi-mock", `${mock.base}/v1`, "pi-key", ["pi-model"]);
+		const runtime = new InceptionRuntime({ chatFn: fakeChatFn, home: tempHome, persist: false });
+		const piRes = await runtime.listModels({});
+		expect(piRes.provider).toBe("pi-mock");
+		expect(piRes.source).toBe("live");
+		expect(piRes.models).toEqual(EXPECTED_MODELS);
+		expect(piRes.baseUrl).toBe(`${mock.base}/v1`);
+		assertNoBaseUrlBlame(piRes);
+		expect(mock.modelRequests.some((r) => r.auth === "Bearer pi-key")).toBe(true);
+
+		// openkodo route: only reachable once the pi route is gone.
+		try {
+			rmSync(join(tempHome, ".pi"), { recursive: true, force: true });
+		} catch {
+			// ignore
+		}
+		writeOpenkodoConfig(mock.base, "kodo-key");
+		mock.modelRequests.length = 0;
+		const kodoRes = await runtime.listModels({});
+		expect(kodoRes.provider).toBe("openkodo");
+		expect(kodoRes.source).toBe("live");
+		expect(kodoRes.models).toEqual(EXPECTED_MODELS);
+		expect(kodoRes.recommended).toBe("mock-chat");
+		expect(kodoRes.baseUrl).toBe(`${mock.base}/v1`);
+		assertNoBaseUrlBlame(kodoRes);
+		expect(mock.modelRequests.some((r) => r.auth === "Bearer kodo-key")).toBe(true);
+	});
+
+	test("named providers are unchanged: bare listModels follows them, explicit provider still wins", async () => {
+		const mock = startMock();
+		const runtime = new InceptionRuntime({ chatFn: fakeChatFn, home: tempHome, persist: false });
+		const added = await runtime.addProvider({ name: "named-mock", url: mock.base, key: "named-test" });
+		expect(added.provider).toBe("named-mock");
+
+		// No provider param: resolved kind is "custom" -> existing named-provider path.
+		const auto = await runtime.listModels({});
+		expect(auto.provider).toBe("named-mock");
+		expect(auto.source).toBe("live");
+		expect(auto.models).toEqual(EXPECTED_MODELS);
+		expect(auto.recommended).toBe("mock-chat");
+		expect(auto.baseUrl).toBe(`${mock.base}/v1`);
+		expect(auto.warning).toBeUndefined();
+
+		// Explicit provider param: unchanged behaviour (key from config, cache under the name).
+		mock.modelRequests.length = 0;
+		const explicit = await runtime.listModels({ provider: "named-mock" });
+		expect(explicit.provider).toBe("named-mock");
+		expect(explicit.source).toBe("live");
+		expect(explicit.models).toEqual(EXPECTED_MODELS);
+		expect(mock.modelRequests.some((r) => r.path === "/v1/models" && r.auth === "Bearer named-test")).toBe(true);
+
+		// The named path still persists detected models into config.json.
+		const cfg = readConfigJson();
+		expect(cfg.providers?.["named-mock"]?.models).toEqual(EXPECTED_MODELS);
+		expect(cfg.providers?.["named-mock"]?.baseUrl).toBe(`${mock.base}/v1`);
 	});
 });

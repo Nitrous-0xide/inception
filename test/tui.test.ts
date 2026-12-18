@@ -12,6 +12,7 @@ import {
 	sanitizePaste,
 	scrollTranscript,
 	submitInput,
+	toggleCollapsed,
 	type CommandClient,
 	type DispatchContext,
 } from "../src/tui";
@@ -163,6 +164,7 @@ describe("createClientState", () => {
 		expect(state.tick).toBe(0);
 		expect(state.banner).toBeNull();
 		expect(state.connected).toBe(true);
+		expect(state.collapsed).toBe(false);
 	});
 
 	test("does not mutate the input snapshot when state changes", () => {
@@ -511,8 +513,16 @@ describe("key parsing", () => {
 		expect(parseKeys("\x03")).toEqual([{ type: "ctrl", key: "c" }]);
 		expect(parseKeys("\x15")).toEqual([{ type: "ctrl", key: "u" }]);
 		expect(parseKeys("\x0c")).toEqual([{ type: "ctrl", key: "l" }]);
+		expect(parseKeys("\x14")).toEqual([{ type: "ctrl", key: "t" }]);
 		// Other control characters (e.g. Ctrl+A) are ignored.
 		expect(parseKeys("\x01")).toEqual([]);
+		// Ctrl+T survives a mixed chunk in order, alongside the other ctrl keys.
+		expect(parseKeys("\x03\x15\x0c\x14")).toEqual([
+			{ type: "ctrl", key: "c" },
+			{ type: "ctrl", key: "u" },
+			{ type: "ctrl", key: "l" },
+			{ type: "ctrl", key: "t" },
+		]);
 	});
 
 	test("decodes escape sequences", () => {
@@ -847,6 +857,151 @@ describe("slash command dispatch", () => {
 	});
 });
 
+// ---------------------------------------------------------------------------
+// /model (bare) also lists the active provider's models
+// ---------------------------------------------------------------------------
+
+const SEVEN_MODELS = [
+	"gpt-a1",
+	"gpt-b2",
+	"gpt-c3",
+	"gpt-d4",
+	"gpt-e5",
+	"gpt-f6",
+	"gpt-g7",
+];
+
+describe("/model lists provider models", () => {
+	test("bare /model calls model.get then models.list and shows at most five ids", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("model.get", () => ({
+			model: "gpt-a1",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			source: "live",
+		}));
+		client.on("models.list", () => ({
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			models: SEVEN_MODELS,
+			source: "live",
+		}));
+
+		const exit = await submitInput(ctx, "/model");
+		expect(exit).toBe(false);
+
+		// Both RPCs happen, model.get first, models.list without params.
+		expect(client.calls.map((c) => c.method)).toEqual(["model.get", "models.list"]);
+		expect(client.calls[0].params).toBeUndefined();
+		expect(client.calls[1].params).toBeUndefined();
+
+		expect(state.banner?.level).toBe("info");
+		const text = state.banner?.text ?? "";
+		expect(text).toContain("model: gpt-a1");
+		expect(text).toContain("provider: openai");
+		expect(text).toContain("7 models");
+		expect(text).toContain("live");
+
+		// First five ids, in provider order...
+		const shown = SEVEN_MODELS.slice(0, 5);
+		expect(text).toContain(shown.join(", "));
+		const positions = shown.map((id) => text.indexOf(id));
+		expect(positions.every((i) => i >= 0)).toBe(true);
+		expect(positions).toEqual([...positions].sort((a, b) => a - b));
+
+		// ...the overflow marker, and no sixth/seventh id leaked into the banner.
+		expect(text).toContain("(+2 more)");
+		expect(text).not.toContain("gpt-f6");
+		expect(text).not.toContain("gpt-g7");
+	});
+
+	test("bare /model shows every id when five or fewer models exist and no overflow marker", async () => {
+		const { ctx, state, client } = makeCtx();
+		const five = ["claude-a", "claude-b", "claude-c", "claude-d", "claude-e"];
+		client.on("model.get", () => ({ model: "claude-c", provider: "anthropic", source: "config" }));
+		client.on("models.list", () => ({
+			provider: "anthropic",
+			models: five,
+			source: "cache",
+		}));
+
+		await submitInput(ctx, "/model");
+		expect(state.banner?.level).toBe("info");
+		const text = state.banner?.text ?? "";
+		expect(text).toContain("model: claude-c");
+		expect(text).toContain("provider: anthropic");
+		expect(text).toContain("5 models");
+		expect(text).toContain("cache");
+		expect(text).toContain(five.join(", "));
+		expect(text).not.toContain("(+");
+	});
+
+	test("bare /model still shows the model line when models.list fails", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("model.get", () => ({ model: "gpt-a1", provider: "openai", source: "live" }));
+		client.on("models.list", () => {
+			throw new Error("provider unreachable");
+		});
+
+		await submitInput(ctx, "/model");
+		expect(state.banner?.level).toBe("info");
+		const text = state.banner?.text ?? "";
+		expect(text).toContain("model: gpt-a1");
+		expect(text).toContain("provider: openai");
+		expect(text).toContain("models unavailable");
+		expect(text).toContain("provider unreachable");
+	});
+
+	test("bare /model falls back to (none) and reports zero models", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("model.get", () => ({}));
+		client.on("models.list", () => ({ models: [], source: "live" }));
+
+		await submitInput(ctx, "/model");
+		expect(state.banner?.level).toBe("info");
+		const text = state.banner?.text ?? "";
+		expect(text).toContain("model: (none)");
+		expect(text).toContain("provider: (none)");
+		expect(text).toContain("0 models (live)");
+		expect(text).not.toContain("(+");
+	});
+
+	test("bare /model reports model.get failures as an error banner", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("model.get", () => {
+			throw new Error("no active provider");
+		});
+
+		await submitInput(ctx, "/model");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("model:");
+		expect(state.banner?.text).toContain("no active provider");
+	});
+
+	test("/model <id> makes exactly one model.set call and never lists models", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("model.set", (p) => ({ model: p.model, provider: "openai" }));
+
+		await submitInput(ctx, "/model gpt-x");
+		expect(client.calls).toEqual([{ method: "model.set", params: { model: "gpt-x" } }]);
+		expect(client.calls.filter((c) => c.method === "models.list")).toHaveLength(0);
+		expect(client.calls.filter((c) => c.method === "model.get")).toHaveLength(0);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("model set to gpt-x");
+	});
+
+	test("/model auto switches with {model:'auto'} and never lists models", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("model.set", () => ({ model: "gpt-a1", provider: "openai" }));
+
+		await submitInput(ctx, "/model auto");
+		expect(client.calls).toEqual([{ method: "model.set", params: { model: "auto" } }]);
+		expect(client.calls.filter((c) => c.method === "models.list")).toHaveLength(0);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("model set to gpt-a1");
+	});
+});
+
 describe("submitInput prompt path", () => {
 	test("sends prompt text, clears input, selects TO and scrolls to bottom", async () => {
 		const { ctx, state, client } = makeCtx();
@@ -893,6 +1048,35 @@ describe("submitInput prompt path", () => {
 		const { ctx, client } = makeCtx();
 		await submitInput(ctx, "/cancel");
 		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Collapsed details (Ctrl+T)
+// ---------------------------------------------------------------------------
+
+describe("toggleCollapsed", () => {
+	test("flips the flag and returns the new value", () => {
+		const state = createClientState(makeSnapshot());
+		expect(state.collapsed).toBe(false);
+		expect(toggleCollapsed(state)).toBe(true);
+		expect(state.collapsed).toBe(true);
+		expect(toggleCollapsed(state)).toBe(false);
+		expect(state.collapsed).toBe(false);
+		expect(toggleCollapsed(state)).toBe(true);
+		expect(state.collapsed).toBe(true);
+	});
+
+	test("does not disturb the selection or scroll position", () => {
+		const state = createClientState(makeSnapshot());
+		state.selectedAgentId = "a-bob";
+		state.scrollOffset = 7;
+		toggleCollapsed(state);
+		expect(state.selectedAgentId).toBe("a-bob");
+		expect(state.scrollOffset).toBe(7);
+		expect(toggleCollapsed(state)).toBe(false);
+		expect(state.selectedAgentId).toBe("a-bob");
+		expect(state.scrollOffset).toBe(7);
 	});
 });
 

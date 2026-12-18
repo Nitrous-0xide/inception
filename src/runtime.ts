@@ -24,6 +24,7 @@ import {
 	resolveProviderAsync,
 	resolveProviderDetailed,
 	setCachedModels,
+	type ProviderResolution,
 } from "./providers";
 import { Library, promptFileForLayer, composeSystemPrompt } from "./library";
 import { streamChat, parseToolArguments } from "./llm";
@@ -2106,17 +2107,66 @@ export class InceptionRuntime {
 			}
 		}
 		let name = params.provider ? String(params.provider).trim() : "";
+		// When the caller did not name a provider we list the models of the route the
+		// runtime actually resolved (env/config base URL, a pi provider, openkodo, or a
+		// registered provider). Named providers ("builtin" | "custom") are re-resolved by
+		// name below; the other routes ("legacy" | "pi" | "openkodo") are NOT registered
+		// provider names, so resolveNamedProvider would throw
+		//   Provider "legacy" has no base URL. Set one with "inception providers add ..."
+		// and break the bare /model command. Use the resolution itself for those.
+		let active: ProviderResolution | null = null;
 		if (!name) {
 			try {
-				name = resolveProviderDetailed(cfg, { requireModel: false }).name;
+				active = resolveProviderDetailed(cfg, { requireModel: false });
+				name = active.name;
 			} catch {
 				name = "";
+				active = null;
 			}
 		}
 		if (!name) {
 			throw new Error(
 				"No provider selected. Pass a provider name (e.g. 'inception models openai') or add one with 'inception providers add <name> --url <api-route>'.",
 			);
+		}
+		if (active && active.kind !== "builtin" && active.kind !== "custom") {
+			// Legacy (INCEPTION_BASE_URL / config baseUrl), pi (resolution.source "pi:<name>")
+			// and openkodo routes have no registered provider entry to re-resolve, so use
+			// the resolution's own baseUrl / apiKey / headers and cache under a stable
+			// "route:<baseUrl>" key.
+			const routeBase = normalizeBaseUrl(active.baseUrl);
+			const cacheKey = "route:" + routeBase;
+			const routeKey = active.keySource === "optional" ? "" : active.apiKey;
+			const routeHeaders = { ...(active.headers ?? {}), ...(headers ?? {}) };
+			const routeHeaderArg = Object.keys(routeHeaders).length ? routeHeaders : undefined;
+			try {
+				const res = await detectModels({ baseUrl: routeBase, apiKey: routeKey, headers: routeHeaderArg });
+				setCachedModels(cacheKey, res.baseUrl, res.models);
+				return {
+					provider: active.name,
+					baseUrl: res.baseUrl,
+					models: res.models,
+					source: "live",
+					recommended: pickAutoModel(res.models) ?? null,
+				};
+			} catch (err: any) {
+				const cached = getCachedModels(cacheKey, routeBase);
+				const fallback = cached?.models ?? active.models;
+				if (fallback && fallback.length) {
+					return {
+						provider: active.name,
+						baseUrl: routeBase,
+						models: fallback,
+						source: cached ? "cache" : "static",
+						fetchedAt: cached?.fetchedAt,
+						recommended: pickAutoModel(fallback) ?? null,
+						warning: err?.message ?? String(err),
+					};
+				}
+				throw new Error(
+					`Could not fetch models for provider "${active.name}" from ${routeBase}: ${err?.message ?? err}`,
+				);
+			}
 		}
 		const resolved = resolveNamedProvider(name, cfg);
 		const preset = getPreset(name);

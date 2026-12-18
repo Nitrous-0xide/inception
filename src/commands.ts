@@ -23,7 +23,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 	{
 		name: "model",
 		usage: "/model [id|auto]",
-		description: "Show active provider/model, or switch model id (auto = detect)",
+		description: "Show active provider/model and list provider models, or switch model id (auto = detect)",
 		takesArgs: true,
 	},
 	{

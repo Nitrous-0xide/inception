@@ -44,6 +44,12 @@ high-concurrency, fully autonomous, layered agents.
 - `src/format.ts` — ANSI + unicode width/wrap/pad/truncate helpers.
 - `src/tree.ts` — `buildTree`, `renderTreeRows`, `treeText`, `getAncestors`,
   `getDescendants`, `isDescendant`, `findLayer1Ancestor`, `statusGlyph`.
+- `src/markdown.ts` — `markdownLines`, `markdownToPlain`, `MdSeg`: Markdown → styled
+  terminal lines (headings, bold, italic, inline code, fenced code blocks, bullet and
+  ordered lists, blockquotes, horizontal rules, links, strikethrough).
+- `src/mapview.ts` — `renderAgentMap`, `mapRowText`, `mapLinkCount`, `MapRow`, `MapSpan`:
+  pure layout of the AGENT MAP rows (hierarchy + inline link connectors `══●══⇄══`,
+  animated dot, peer name, message preview).
 - `docs/SPEC.md` — this file.
 
 Read these before coding. Every module imports types from `./types` (relative paths).
@@ -56,6 +62,7 @@ Use Bun APIs where helpful. No external runtime dependencies.
 - `src/library.ts` + `src/prompts.ts` (owner: library agent)
 - `src/protocol.ts` (owner: protocol agent)
 - `src/render.ts` (owner: render agent)
+- `src/markdown.ts` + `src/mapview.ts` (owner: render agent)
 - `src/tui.ts` (owner: tui agent)
 - `src/daemon.ts` + `src/print.ts` (owner: daemon agent)
 - `src/runtime.ts` + `src/tools.ts` + `src/cli.ts` (owner: main agent)
@@ -192,26 +199,47 @@ format.ts). Layout:
 
 - Header (1 line, inverse/colored bar): ` INCEPTION · session <id> · <title> · slots
   <running>/<max> · queued <q> · agents <total> ` (colors).
-- Body: left conversation pane + divider `│` + right tree pane (width split ~44% / 56%
-  for wide terminals; adapt for narrow terminals, e.g. width < 76 show tree compact or
-  stack gracefully; must never throw at 60x15 or 40x10).
+- Body: left conversation pane + divider `│` + right map pane (width split ~66% / 34%
+  for wide terminals; on narrow terminals width < 30 stacks the map pane above the
+  conversation instead; must never throw at 60x15 or 40x10).
 - Left = conversation of `state.selectedAgentId`: title line with agent name, layer,
-  status glyph, `(Tab: switch agent)`; then wrapped log entries from `state.logs[id]`
+  status glyph, `(Tab: switch agent)` (replaced by a `⌄ collapsed (Ctrl+T)` hint while
+  `state.collapsed`); then log entries from `state.logs[id]`
   (types: user, assistant, tool_call, tool_result, info, error, message_in,
-  message_out) with colors/icons; live pending stream from `state.pending[id]`
-  (reasoning shown dim italic as `… thinking: ...`, content appended with cursor `▍`);
-  honor `state.scrollOffset` lines up from bottom; show scroll indicator when > 0.
-- Right top = **AGENT TREE**: use `renderTreeRows` with `talkingPeers` derived from
-  `state.links` (both directions), `showTask: true`, `tick: state.tick`; color by layer
-  (L0 magenta bold 213, L1 cyan 51, L2 green 114, L3 yellow 220, L4 purple 141, L5+
-  blue 75); selected agent row highlighted (`▸ ` marker + bg 236/bold); talking rows
-  highlighted. If more rows than fit, window so selected row is visible.
-- Right middle = **LIVE LINKS**: active links from `state.links` sorted by lastTs desc:
-  `NameA[L1] ━━━●━━⇄━━ B[L2]  "preview"` with a dot moving along the wire (use
-  `state.tick` and `link.lastFrom` to animate toward receiver). Show as many as fit.
-- Right bottom = **ROUND TABLE**: recent `state.wire` entries `HH:MM A[L1] → B[L2]:
-  preview`, newest at bottom, fit remaining rows.
-- Bottom: horizontal rule, input line `> <state.input>█` (cursor block), footer with
+  message_out) with colors/icons. Every user / assistant / message_in / message_out
+  entry opens with a speaker label (`YOU` in caps; otherwise the agent, sender or recipient
+  name as-is — the `←` / `→` arrows are kept) and carries a two-column speaker
+  bar `▌ ` on ALL of its lines, including wrapped continuations (magenta 213 for you,
+  cyan 51 for agent output, green 114 incoming, blue 75 outgoing); tool_call /
+  tool_result / info / error rows stay bar-less (icons `⚙`, `↳`/`✗`, `·`, `✕`). One blank
+  line separates consecutive entries of different speakers (buckets user / agent /
+  tool / meta); entries of the same speaker stay tight. `assistant` bodies — and the
+  streaming `pending.content` — are rendered as styled Markdown via `markdownLines()`
+  (`src/markdown.ts`): headings, bold, italic, inline code, fenced code blocks, bullet
+  and ordered lists, blockquotes, horizontal rules, links. Live pending stream from
+  `state.pending[id]` (reasoning shown dim italic as `… thinking: ...`, content
+  appended with cursor `▍`). When `state.collapsed` is true (Ctrl+T), reasoning folds
+  to a single `… thinking (N chars)` line and tool_call / tool_result rows are capped at
+  one line each (their `⚙`/`↳` prefixes stay). Honor `state.scrollOffset` lines up
+  from bottom; show scroll indicator when > 0.
+- Right top = **AGENT MAP** (`◆ AGENT MAP`, the single section that replaces the old AGENT
+  TREE + LIVE LINKS pair): rows from `renderAgentMap()` (`src/mapview.ts`), built on
+  `renderTreeRows` with `showTask: true`, `tick: state.tick` and `talkingPeers` derived
+  from `state.links` (both directions); color by layer (L0 magenta bold 213, L1 cyan 51,
+  L2 green 114, L3 yellow 220, L4 purple 141, L5+ blue 75); selected agent row
+  highlighted (`▸ ` marker + bg 236/bold); rows with an active link highlighted (bg 235).
+  Each active link (in `state.links` order) is drawn inline on its sender's row as a
+  connector `══●══⇄══` with a dot animated toward the receiver (use `state.tick` and
+  `link.lastFrom`), followed by the peer's `Name[L2]` and the message
+  `"preview"` — the connector never leaves the sender's own row: on a narrow pane it
+  degrades in place (dropped preview, shorter wire, clipped peer label, dropped layer
+  chip). Extra links from the same sender each get a continuation row under that node.
+  If more rows than fit, window so the selected row is visible.
+- Right bottom = **ROUND TABLE** (`◆ ROUND TABLE`, below the agent map, bottom-anchored):
+  recent `state.wire` entries `HH:MM A[L1] → B[L2]: preview`, newest at bottom, fit
+  remaining rows.
+- Bottom: horizontal rule, input line `> <state.input>█` (cursor block) wrapped across up
+  to 4 lines and tail-windowed so the caret stays visible, footer with
   key help and `send → TO`. Show `state.banner.text` prominently (colored by level) in
   place of / next to footer when present. Show disconnected state if
   `!state.connected`.
@@ -230,11 +258,16 @@ export function applyEvent(state: ClientState, ev: { event: string; sessionId?: 
 Implements the interactive terminal UI: raw mode stdin, alternate screen, hide cursor,
 `renderFrame` redraw at ~10fps (animation `tick`), resize handling, clean restore on
 exit. Keyboard: printable chars → input; Enter sends: `/` commands handled locally —
-`/maxagents [N]`, `/help`, `/cancel <name>`, `/sessions`, `/select <name>`, `/quit`,
+`/maxagents [N]`, `/model [id|auto]` (bare `/model` shows the active provider/model and
+lists up to 5 model ids from the active provider via `models.list`, then `… (+N more)`;
+`/model <id>` / `/model auto` switch the model), `/models [provider]`, `/providers`,
+`/help`, `/cancel <name>`, `/sessions`, `/select <name>`, `/quit`,
 `/exit`; other text → `client.call("session.prompt", { sessionId, text })`; clear input,
 select TO, scroll bottom. Backspace, Ctrl+U, Esc (clear input), Tab / Shift-Tab and
 Up/Down (when input empty) cycle selected agent (tree order via `renderTreeRows`),
-PgUp/PgDn scroll transcript, Ctrl+C exits (detaches; daemon keeps running), Ctrl+L
+PgUp/PgDn scroll transcript, Ctrl+T toggles `state.collapsed` (folds reasoning and
+tool_call / tool_result rows to single lines), Ctrl+C exits (detaches; daemon keeps
+running), Ctrl+L
 redraw. `applyEvent` mutates state (`agent.update`, `agent.log`, `agent.delta`,
 `agent.delta_end`, `message`, `slots`, `maxagents`, `session.update`, `notice`),
 ignores other sessions' session-scoped events, updates links (`LinkState`, pair key =

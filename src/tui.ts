@@ -47,7 +47,7 @@ const MAX_SCROLL = 50_000;
 
 export const HELP_TEXT =
 	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /maxagents /model /models /providers /cancel /sessions /select /help /quit · " +
-	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+U: clear · Ctrl+C: detach";
+	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear · Ctrl+C: detach";
 
 // ---------------------------------------------------------------------------
 // TUI options / minimal client contracts
@@ -87,7 +87,7 @@ export type Key =
 	| { type: "pgup" }
 	| { type: "pgdn" }
 	| { type: "esc" }
-	| { type: "ctrl"; key: "c" | "u" | "l" };
+	| { type: "ctrl"; key: "c" | "u" | "l" | "t" };
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -232,6 +232,8 @@ export class KeyParser {
 				keys.push({ type: "ctrl", key: "u" });
 			} else if (cp === 0x0c) {
 				keys.push({ type: "ctrl", key: "l" });
+			} else if (cp === 0x14) {
+				keys.push({ type: "ctrl", key: "t" });
 			} else if (cp < 0x20) {
 				// Other control characters: ignore.
 			} else {
@@ -379,6 +381,7 @@ export function createClientState(snapshot: SessionSnapshot): ClientState {
 		banner: null,
 		connected: true,
 		palette: null,
+		collapsed: false,
 	};
 
 	// Reconstruct active links from recent wire history.
@@ -564,6 +567,15 @@ export function scrollTranscript(state: ClientState, delta: number): boolean {
 	if (next === state.scrollOffset) return false;
 	state.scrollOffset = next;
 	return true;
+}
+
+/**
+ * Toggle collapsing of reasoning ("thinking") and tool-call detail (Ctrl+T).
+ * Returns the new collapsed value.
+ */
+export function toggleCollapsed(state: ClientState): boolean {
+	state.collapsed = !state.collapsed;
+	return state.collapsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -757,12 +769,24 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 			try {
 				if (!arg) {
 					const res: any = await client.call("model.get");
-					setBanner(
-						state,
-						"info",
-						`model: ${res?.model || "(none)"} · provider: ${res?.provider || "(none)"} · ${res?.baseUrl || "(no route)"} (${res?.source || "unknown"})`,
-						now(),
-					);
+					const head = `model: ${res?.model || "(none)"} · provider: ${res?.provider || "(none)"}`;
+					let tail: string;
+					try {
+						const listRes: any = await client.call("models.list");
+						const list: string[] = Array.isArray(listRes?.models) ? listRes.models : [];
+						const source = listRes?.source ?? "?";
+						if (list.length === 0) {
+							tail = `0 models (${source})`;
+						} else {
+							const shown = list.slice(0, 5).join(", ");
+							const more = list.length > 5 ? ` … (+${list.length - 5} more)` : "";
+							tail = `${list.length} models (${source}): ${shown}${more}`;
+						}
+					} catch (err) {
+						const route = `${res?.baseUrl || "(no route)"} (${res?.source || "unknown"})`;
+						tail = `${route} · models unavailable: ${errorMessage(err)}`;
+					}
+					setBanner(state, "info", `${head} · ${tail}`, now());
 				} else {
 					const res: any = await client.call("model.set", { model: arg });
 					const extra = res?.detected ? ` (auto-detected from ${res.detected} models)` : "";
@@ -1187,6 +1211,9 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						}
 					} else if (key.key === "l") {
 						redraw(true);
+					} else if (key.key === "t") {
+						toggleCollapsed(state);
+						needsRedraw = true;
 					}
 					break;
 				}

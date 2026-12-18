@@ -92,6 +92,17 @@ describe("slash command registry", () => {
 		}
 	});
 
+	test("/model keeps its exact usage string while still documenting what it does", () => {
+		const model = SLASH_COMMANDS.find((c) => c.name === "model");
+		expect(model).toBeDefined();
+		// The usage string is part of the CLI contract and must not change when the
+		// description is reworded to mention listing provider models.
+		expect(model!.usage).toBe("/model [id|auto]");
+		expect(model!.takesArgs).toBe(true);
+		// Tolerant on wording: only require that it still talks about models.
+		expect(model!.description.toLowerCase()).toContain("model");
+	});
+
 	test("commandQuery only matches an unterminated slash command word", () => {
 		expect(commandQuery("/")).toBe("");
 		expect(commandQuery("/m")).toBe("m");
@@ -239,8 +250,12 @@ describe("renderFrame command palette", () => {
 		expect(plain).toContain("/providers");
 		expect(plain).toContain("Show or set the global concurrent agent cap");
 		expect(plain).toContain("▸ /maxagents [N]");
-		// Still shows header, tree, input and footer.
-		expect(plain).toContain("AGENT TREE");
+		// Still shows header, right pane, input and footer. The right pane's
+		// AGENT TREE + LIVE LINKS sections were merged into a single AGENT MAP,
+		// whose node rows are the agents themselves.
+		expect(plain).toContain("AGENT MAP");
+		expect(plain).not.toContain("AGENT TREE");
+		expect(plain).toContain("[L0] TO");
 		expect(plain).toContain("> /");
 	});
 

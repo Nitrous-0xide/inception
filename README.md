@@ -38,7 +38,7 @@ Source layout:
 | `src/runtime.ts` | agent graph, scheduler, messaging rules, agent loop, tool dispatch, persistence hooks |
 | `src/tools.ts`, `src/library.ts`, `src/prompts.ts` | built-in/custom tools, skills, prompt MD files, system prompt composition |
 | `src/llm.ts` | OpenAI-compatible streaming client (SSE, tool calls, retries/backoff) |
-| `src/tui.ts`, `src/render.ts`, `src/tree.ts`, `src/format.ts` | interactive TUI, deterministic ANSI frame renderer, tree helpers |
+| `src/tui.ts`, `src/render.ts`, `src/markdown.ts`, `src/mapview.ts`, `src/tree.ts`, `src/format.ts` | interactive TUI, deterministic ANSI frame renderer, Markdown → styled lines, agent-map rows, tree helpers |
 | `src/store.ts`, `src/config.ts`, `src/fsutil.ts`, `src/print.ts`, `src/types.ts` | persistence, paths/config, atomic cross-platform file writes, one-shot print mode, shared types |
 
 ---
@@ -290,14 +290,13 @@ description: Steps to verify and tag a release
 Layout (wide terminals):
 
 - **Header:** `INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents <total>`
-- **Left — conversation pane:** transcript of the selected agent (default TO), colored by entry type, with live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up.
-- **Right — agent tree:** vertical family tree with `[L0]`/`[L1]`/… labels, spawner-assigned names, status glyphs, tasks, and `⇄ peers` markers while talking. Selected row is highlighted; rows window to keep selection visible.
-- **Right — live links:** active agent-to-agent conversations as animated wires (`NameA[L1] ━━●━━⇄━━ NameB[L2] "preview"`), with a dot moving toward the receiver.
-- **Right — round table:** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
-- **Bottom:** input line `> …█`, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away).
+- **Left — conversation pane (~66% of the width):** transcript of the selected agent (default TO), with assistant output rendered as styled Markdown (headings, bold, italic, inline code, fenced code blocks, bullet and ordered lists, blockquotes, horizontal rules, links), live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up. Each entry opens with a speaker label (`YOU`, or the agent's / peer's name with `←`/`→`) and every line of a user/assistant/message block carries a colored gutter bar (`▌ `) — magenta for you, cyan for agent output, green for incoming, blue for outgoing; tool rows have no bar, and one blank line separates entries from different speakers. `Ctrl+T` collapses thinking and tool-call/tool-result detail to single compact lines; press again to expand.
+- **Right — agent map:** hierarchical agent rows with `[L0]`/`[L1]`/… labels, spawner-assigned names, status glyphs, and tasks; each active link is drawn inline on its sender's row as a connector (`══●══⇄══`) with an animated dot, the peer's name, and a message preview. Selected row is highlighted; rows window to keep selection visible.
+- **Right — round table (below the agent map):** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
+- **Bottom:** input line `> …█` that wraps across up to 4 lines (tail-windowed) instead of scrolling horizontally, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away).
 - **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description. Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close.
 
-Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the tree pane stacks above the conversation.
+Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the map pane stacks above the conversation.
 
 ### Slash commands
 
@@ -306,7 +305,7 @@ Type `/` to open the command palette (all commands listed, filtered as you type,
 | Command | Effect |
 | --- | --- |
 | `/maxagents [N]` | show or set the global concurrent agent cap (non-negative integer) |
-| `/model [id\|auto]` | show the active provider/model, or switch model id (or auto-detect one) |
+| `/model [id\|auto]` | show the active provider/model and the active provider's models (up to 5 ids, then `… (+N more)`), or switch model id (or auto-detect one) |
 | `/models [provider]` | list models for the active or named provider |
 | `/providers` | show the active provider and available provider count |
 | `/help` | list commands and keys in the banner |
@@ -314,6 +313,8 @@ Type `/` to open the command palette (all commands listed, filtered as you type,
 | `/select <name>` | switch the conversation pane to that agent |
 | `/sessions` | list sessions in the banner (current one marked `*`) |
 | `/quit` / `/exit` | exit the UI — daemon and agents keep running |
+
+Bare `/model` prints the active model and provider, then the active provider's model list taken from the `models.list` RPC: `model: <id> · provider: <name> · 42 models (live): <first 5 ids> … (+37 more)`. The source in the model list is `live`, `cache`, or `static` (an empty list renders as `0 models (<source>)` with no ids). If `models.list` fails, the banner keeps the model/provider line and instead shows the active route's base URL and its resolution source (e.g. `(config)`, `(no route)`, `(unknown)`), followed by `models unavailable: <error>`. `/model <id>` and `/model auto` switch the model, and `/models [provider]` still lists a provider's models explicitly.
 
 Unknown `/…` input is sent to TO as ordinary prompt text.
 
@@ -325,6 +326,7 @@ Unknown `/…` input is sent to TO as ordinary prompt text.
 | `Tab` / `Shift-Tab` | complete the selected command when the palette is open; otherwise switch the selected agent (tree order) |
 | `Up` / `Down` | move the command-palette selection when it is open; switch agent when the input is empty |
 | `PgUp` / `PgDn` | scroll the conversation transcript |
+| `Ctrl+T` | collapse/expand thinking and tool-call/tool-result detail to single compact lines |
 | `Backspace` | delete a character |
 | `Esc` | clear input |
 | `Ctrl+U` | clear input |
@@ -366,6 +368,19 @@ bun src/daemon.ts      # run the daemon in the foreground for debugging
 ```
 
 Tests use temporary `INCEPTION_HOME` directories so they never touch your real sessions or config. `bun run start` is an alias for `bun src/cli.ts`; `bun run daemon` runs `src/daemon.ts`.
+
+### Windows (running the tests)
+
+```powershell
+$env:INCEPTION_BASH  = 'C:\Program Files\Git\bin\bash.exe'   # Git Bash, not the WSL stub
+$env:INCEPTION_SHELL = 'bash'
+bun test
+```
+
+- **Both variables are required for a meaningful `bun test` run on Windows:** the `shell` tool defaults to `powershell.exe`, and `bash` on `PATH` is usually the WSL stub, which hands Windows script paths to a Linux distribution that cannot see them (exit code 127). Without them five shell-dependent tests fail spuriously: three `execCustomTool` cases in `test/tools.test.ts` and two in `test/runtime.test.ts`.
+- **12 tests skip on Windows by design:** the Unix-domain-socket cases in `test/protocol.test.ts` and `test/protocol-transport.test.ts` (the daemon uses a loopback TCP endpoint on Windows instead).
+- **Ignore the red text:** PowerShell prints a `NativeCommandError` block quoting bun's own output (for example `$ tsc --noEmit`) for any bun command; it is not a failure — trust the exit code.
+- **`bun run typecheck` is clean on Windows** and unaffected by the two variables above.
 
 ---
 

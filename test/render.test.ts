@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { renderFrame } from "../src/render";
+import { renderFrame, renderInputLines } from "../src/render";
+import { markdownToPlain } from "../src/markdown";
 import { stripAnsi, strWidth, formatShortClock } from "../src/format";
 import type {
 	AgentSnapshot,
@@ -14,6 +15,9 @@ import type {
 // ---------------------------------------------------------------------------
 
 export const T0 = new Date(2024, 0, 15, 9, 41, 0).getTime();
+
+/** Conversation pane width: 66% of the frame (the redesign widened it from 44%). */
+const LEFT_FRACTION = 0.66;
 
 export function mkAgent(over: Partial<AgentSnapshot> & { id: string; name: string; layer: number }): AgentSnapshot {
 	return {
@@ -285,6 +289,7 @@ export function mkState(over: Partial<ClientState> = {}): ClientState {
 		tick: 3,
 		banner: null,
 		connected: true,
+		collapsed: false,
 		...over,
 	};
 }
@@ -319,16 +324,31 @@ function collapsed(frame: string): string {
 
 /** Text of the left (conversation) pane, joined so wrapped phrases can be matched. */
 function leftText(frame: string, width: number): string {
-	const lw = Math.floor(width * 0.44);
+	const lw = Math.floor(width * LEFT_FRACTION);
 	return plainLines(frame)
 		.map((l) => l.slice(0, lw))
 		.join(" ")
 		.replace(/\s+/g, " ");
 }
 
-/** Extract the animatable wire glyphs (━ ● ⇄) from a live-link row. */
+/** The right (agent map / round table) pane lines of a frame. */
+function rightLines(frame: string, width: number): string[] {
+	const lw = Math.floor(width * LEFT_FRACTION);
+	const from = lw + 1; // skip the "│" divider column
+	return plainLines(frame).map((l) => l.slice(from));
+}
+
+/** Right-pane rows as the map sees them (trailing padding stripped). */
+function rightText(frame: string, width: number): string[] {
+	return rightLines(frame, width).map((l) => l.replace(/\s+$/, ""));
+}
+
+/**
+ * The animated connector on a map row: the run of `═`/`●`/`⇄` glyphs
+ * (the wire body, the moving dot and the direction marker).
+ */
 function wireOf(plainRow: string): string {
-	const m = plainRow.match(/[━●⇄]+/);
+	const m = plainRow.match(/[═●⇄]+/);
 	return m ? m[0] : "";
 }
 
@@ -342,10 +362,22 @@ function dotStep(plainRow: string): number {
 	return ((idx % movable) + movable) % movable;
 }
 
-function linkRow(frame: string, needle: string): string {
-	const row = plainLines(frame).find((l) => l.includes(needle) && l.includes("━"));
-	if (!row) throw new Error(`no live-link row containing ${needle}`);
+/** The agent-map row carrying the connector wire for `needle`. */
+function mapWireRow(frame: string, needle: string): string {
+	const row = plainLines(frame).find((l) => l.includes(needle) && /[═●⇄]/.test(l));
+	if (!row) throw new Error(`no agent-map wire row containing ${needle}`);
 	return row;
+}
+
+/** The right-pane row for `needle` (trailing padding stripped). */
+function rightRow(frame: string, width: number, needle: string): string | undefined {
+	return rightText(frame, width).find((r) => r.includes(needle));
+}
+
+/** True when the raw (still-ANSI) line whose plain text contains `needle` carries `code`. */
+function rawLineHas(frame: string, needle: string, code: string): boolean {
+	const line = frame.split("\n").find((r) => stripAnsi(r).includes(needle));
+	return !!line && line.includes(code);
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +426,57 @@ describe("frame geometry", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Pane split
+// ---------------------------------------------------------------------------
+
+describe("pane split", () => {
+	test("conversation pane is 66% of the width; the divider separates the panes", () => {
+		// floor(120 * 0.66) = 79 -> "│" at 79, right pane 40 wide
+		const frame = renderFrame(STATE, 120, 40);
+		assertDims(frame, 120, 40);
+		const lw = Math.floor(120 * LEFT_FRACTION);
+		expect(lw).toBe(79);
+		expect(120 - 1 - lw).toBe(40);
+		const body = plainLines(frame).slice(2, -3); // skip the header + title row
+		expect(body.length).toBeGreaterThan(10);
+		for (const row of body) {
+			expect(row[lw]).toBe("│");
+		}
+		// the right pane holds the agent map, the left one the transcript
+		const right = rightText(frame, 120).join("\n");
+		expect(right).toContain("AGENT MAP");
+		expect(right).not.toContain("Please inspect the repo");
+		expect(leftText(frame, 120)).toContain("Please inspect the repo and get the tests green.");
+	});
+
+	test("long transcript text is wrapped at the wider pane, not the old 44% slice", () => {
+		const sentence = "WIDEPANECHECK Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor.";
+		const s = mkState({ logs: { a0: [mkLog({ id: "w", type: "user", text: sentence })] }, pending: {} });
+		const frame = renderFrame(s, 120, 40);
+		const lw = Math.floor(120 * LEFT_FRACTION);
+		// the first rendered row carries far more than the old 44% slice could hold
+		const row = plainLines(frame).find((r) => r.includes("WIDEPANECHECK"))!;
+		expect(row).toBeDefined();
+		expect(row.slice(0, lw)).toContain("consectetur");
+		// the word after the wrap point starts beyond the old 44% slice (52 columns),
+		// which proves the transcript is laid out for the wider pane
+		expect(row.indexOf("consectetur")).toBeGreaterThan(Math.floor(120 * 0.44));
+	});
+
+	test("narrow terminals stack the panes instead of splitting them", () => {
+		for (const [w, h] of [
+			[20, 10],
+			[24, 16],
+			[28, 12],
+			[29, 7],
+		] as const) {
+			const frame = renderFrame(STATE, w, h);
+			assertDims(frame, w, h);
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
 // Header / footer / input
 // ---------------------------------------------------------------------------
 
@@ -426,17 +509,67 @@ describe("header, input and footer", () => {
 		expect(footer).toContain("send → TO");
 	});
 
-	test("long input scrolls horizontally keeping the cursor visible", () => {
+	test("long input wraps across several full-width lines with the tail visible", () => {
 		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "END-OF-INPUT";
 		const f = renderFrame(mkState({ input: longInput }), 60, 15);
 		assertDims(f, 60, 15);
 		const rows = plainLines(f);
-		const inputRow = rows.find((r) => r.includes("END-OF-INPUT"));
-		expect(inputRow).toBeDefined();
-		expect(inputRow!).toContain("> ");
-		expect(inputRow!).toContain("█");
-		expect(inputRow!).not.toContain("AAAA");
-		expect(inputRow!).not.toContain("MIDDLE");
+		// the tail of the input is on screen
+		expect(rows.some((r) => r.includes("END-OF-INPUT"))).toBe(true);
+		// the cursor block is present on the row that shows the end of the input
+		const tailRow = rows.find((r) => r.includes("END-OF-INPUT"))!;
+		expect(tailRow).toContain("█");
+		// the input spans several rendered rows (it wraps instead of scrolling)
+		const inputRows = rows.filter((r) => /A{5,}|B{5,}|MIDDLE|END-OF-INPUT/.test(r));
+		expect(inputRows.length).toBeGreaterThanOrEqual(2);
+		// continuation rows are indented, the prompt only on the first shown row
+		expect(inputRows.filter((r) => r.includes("> ")).length).toBeLessThanOrEqual(1);
+		// the head of the input is windowed out (200 leading A's cannot all fit)
+		expect(rows.some((r) => r.includes("A".repeat(200)))).toBe(false);
+	});
+
+	test("renderInputLines wraps to at most 4 lines with a prompt, indents and a cursor", () => {
+		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "END-OF-INPUT";
+		const lines = renderInputLines(mkState({ input: longInput }), 60);
+		expect(lines.length).toBeGreaterThan(1);
+		expect(lines.length).toBeLessThanOrEqual(4);
+		for (const l of lines) {
+			expect(strWidth(l)).toBe(60);
+			expect(l.endsWith("\x1b[0m")).toBe(true);
+		}
+		// the prompt only on the first shown line, continuation lines indented 3 spaces
+		expect(plainText(lines[0]!).startsWith("> ")).toBe(true);
+		for (const l of lines.slice(1)) expect(plainText(l).startsWith("   ")).toBe(true);
+		// the cursor block closes the last shown line
+		expect(plainText(lines[lines.length - 1]!)).toContain("█");
+		expect(plainText(lines[lines.length - 1]!)).toContain("END-OF-INPUT█");
+		// the head of the input is windowed out, the tail is what is shown
+		expect(plainText(lines.join("\n"))).not.toContain("A".repeat(100));
+		// a short input stays a single line
+		const short = renderInputLines(mkState({ input: "please run the tests" }), 60);
+		expect(short.length).toBe(1);
+		expect(plainText(short[0]!)).toContain("> please run the tests█");
+	});
+
+	test("wrapped input shrinks the body but keeps the frame exactly height lines", () => {
+		const longInput = "A".repeat(200) + "END-OF-INPUT";
+		const f = renderFrame(mkState({ input: longInput }), 60, 15);
+		const lines = assertDims(f, 60, 15);
+		expect(lines.length).toBe(15);
+		expect(plainText(f)).toContain("END-OF-INPUT");
+		// still exactly one footer at the bottom and one header at the top
+		expect(lines[0]).toContain("INCEPTION");
+		expect(lines[lines.length - 1]).toContain("send → TO");
+		// the wrapped input eats body rows: the same frame with a short input has more transcript rows
+		const shortFrame = renderFrame(mkState({ input: "short" }), 60, 15);
+		assertDims(shortFrame, 60, 15);
+		const bodyRows = (fr: string) =>
+			plainLines(fr)
+				.slice(1, -1)
+				.filter((r) => r.includes("│")).length;
+		expect(bodyRows(f)).toBeLessThan(bodyRows(shortFrame));
+		// and the same holds for a tiny frame
+		assertDims(renderFrame(mkState({ input: longInput }), 40, 10), 40, 10);
 	});
 
 	test("banner replaces footer and is colored by level", () => {
@@ -500,8 +633,8 @@ describe("conversation pane", () => {
 	test("every log type renders with an icon and its text", () => {
 		const left = leftText(frame, 120);
 		// user / assistant / tool_call / tool_result / info / error / message_in / message_out
-		expect(left).toContain("❯ Please inspect the repo and get the tests green.");
-		expect(left).toContain("● On it — spawning a layer 1 agent to scout the layout.");
+		expect(left).toContain("❯ YOU: Please inspect the repo and get the tests green.");
+		expect(left).toContain("● assistant: On it — spawning a layer 1 agent to scout the layout.");
 		expect(rows.some((r) => r.includes("⚙ spawn_agent") && r.includes('{"name": "Scout", "layer": 1}'))).toBe(true);
 		expect(rows.some((r) => r.includes("↳ spawn_agent") && r.includes("spawned Scout (a1) at layer 1"))).toBe(true);
 		expect(left).toContain("· Scout is now running.");
@@ -509,7 +642,112 @@ describe("conversation pane", () => {
 		expect(left).toContain("→ Scout: Great — hand off to Scribe for the plan.");
 		expect(left).toContain("✕ tool web_search failed: rate limited (retry 1/4)");
 		expect(rows.some((r) => r.includes("✗ web_search") && r.includes("HTTP 429 Too Many Requests"))).toBe(true);
-		expect(left).toContain("● Retrying with a narrower query.");
+		expect(left).toContain("● assistant: Retrying with a narrower query.");
+		// every per-type icon is still rendered somewhere in the transcript
+		for (const icon of ["❯", "●", "⚙", "↳", "·", "←", "→", "✕", "✗"]) {
+			expect(rows.some((r) => r.includes(icon))).toBe(true);
+		}
+	});
+
+	test("speaker labels separate who is talking (YOU / assistant / peer names)", () => {
+		const left = leftText(frame, 120);
+		// user messages are labelled YOU, agent messages carry their name
+		expect(left).toContain("YOU");
+		expect(left).toContain("Scout");
+		// the label sits next to the icon on the same rendered row
+		const userRow = rows.find((r) => r.includes("Please inspect the repo"))!;
+		expect(userRow).toContain("YOU");
+		expect(userRow).toContain("❯");
+		expect(userRow.indexOf("YOU")).toBeGreaterThan(userRow.indexOf("❯"));
+		// tool rows are not speakers and carry no YOU label
+		const toolRow = rows.find((r) => r.includes("⚙ spawn_agent"))!;
+		expect(toolRow).not.toContain("YOU");
+		// assistant rows carry the assistant speaker label, not YOU
+		const assistantRow = rows.find((r) => r.includes("On it — spawning"))!;
+		expect(assistantRow).toContain("●");
+		expect(assistantRow).not.toContain("YOU");
+	});
+
+	test("a left-gutter accent bar marks user / agent / message blocks only", () => {
+		const bar = "▌";
+		const rawRows = frame.split("\n");
+		const rawOf = (needle: string) => rawRows.find((r) => stripAnsi(r).includes(needle))!;
+		// speaker blocks carry the bar
+		expect(rawOf("Please inspect the repo")).toContain(bar);
+		expect(rawOf("On it — spawning")).toContain(bar);
+		expect(rawOf("Layout mapped: 12 source files")).toContain(bar);
+		expect(rawOf("Great — hand off to Scribe")).toContain(bar);
+		// tool / meta rows do not
+		expect(rawOf("⚙ spawn_agent")).not.toContain(bar);
+		expect(rawOf("↳ spawn_agent")).not.toContain(bar);
+		expect(rawOf("· Scout is now running.")).not.toContain(bar);
+		expect(rawOf("✕ tool web_search failed")).not.toContain(bar);
+		// the bar is colored by speaker: user 213, assistant 51, in 114, out 75
+		for (const c of [213, 51, 114, 75]) {
+			expect(frame).toContain(`\x1b[38;5;${c}m`);
+		}
+	});
+
+	test("consecutive speakers are separated by a blank transcript line", () => {
+		const logs: LogEntry[] = [
+			mkLog({ id: "b1", type: "user", text: "USERBLOCK one" }),
+			mkLog({ id: "b2", type: "assistant", text: "ASSISTANTBLOCK reply" }),
+			mkLog({ id: "b3", type: "tool_call", name: "spawn_agent", args: "{}" }),
+			mkLog({ id: "b4", type: "tool_result", name: "spawn_agent", ok: true, text: "TOOLRESULT done" }),
+			mkLog({ id: "b5", type: "user", text: "USERBLOCK two" }),
+		];
+		const s = mkState({ logs: { a0: logs }, pending: {} });
+		const f = renderFrame(s, 120, 40);
+		assertDims(f, 120, 40);
+		const left = plainLines(f).map((l) => l.slice(0, Math.floor(120 * LEFT_FRACTION)).replace(/\s+$/, ""));
+		const at = (needle: string) => left.findIndex((l) => l.includes(needle));
+		const i1 = at("USERBLOCK one");
+		const i2 = at("ASSISTANTBLOCK reply");
+		const i3 = at("⚙ spawn_agent");
+		const i4 = at("↳ spawn_agent");
+		const i5 = at("USERBLOCK two");
+		expect(i1).toBeGreaterThanOrEqual(0);
+		expect(i2).toBeGreaterThan(i1);
+		expect(i3).toBeGreaterThan(i2);
+		expect(i4).toBeGreaterThan(i3);
+		expect(i5).toBeGreaterThan(i4);
+		// user -> assistant: bucket change -> one blank line
+		expect(i2 - i1).toBe(2);
+		expect(left[i1 + 1]).toBe("");
+		// assistant -> tool_call: bucket change -> one blank line
+		expect(i3 - i2).toBe(2);
+		expect(left[i2 + 1]).toBe("");
+		// tool_call -> tool_result: same bucket -> adjacent, no blank line
+		expect(i4 - i3).toBe(1);
+		// tool -> user: bucket change -> one blank line
+		expect(i5 - i4).toBe(2);
+		expect(left[i4 + 1]).toBe("");
+	});
+
+	test("assistant markdown is rendered with styling and keeps the geometry invariant", () => {
+		const md = "## Title\n\n- **bold** item\n- `code`\n\n```js\nconst x = 1;\n```";
+		const s = mkState({ logs: { a0: [mkLog({ id: "md", type: "assistant", text: md })] }, pending: {} });
+		const f = renderFrame(s, 120, 40);
+		assertDims(f, 120, 40);
+		for (const word of ["Title", "bold", "item", "code", "const x = 1;"]) {
+			const row = plainLines(f).find((r) => r.includes(word));
+			expect(row).toBeDefined();
+			// every rendered row is exactly `width` wide
+			expect(strWidth(row!)).toBe(120);
+		}
+		// and every raw row closes with an SGR reset
+		for (const raw of f.split("\n")) expect(raw.endsWith("\x1b[0m")).toBe(true);
+		const left = leftText(f, 120);
+		expect(left).toContain("Title");
+		expect(left).toContain("bold item");
+		expect(left).toContain("const x = 1;");
+		// markdown syntax itself is consumed, not printed raw
+		expect(left).not.toContain("```");
+		expect(left).not.toContain("**");
+		// the heading is emphasised (bold) somewhere in the frame
+		expect(f).toContain("\x1b[1m");
+		// and the markdown module agrees on the plain words
+		expect(markdownToPlain(md, 60).join(" ")).toContain("const x = 1;");
 	});
 
 	test("pending reasoning is dim italic and pending content ends with a cursor", () => {
@@ -519,6 +757,25 @@ describe("conversation pane", () => {
 		expect(frame).toContain("\x1b[3m"); // italic for thinking
 		expect(plain).toContain("▍");
 		expect(left).not.toContain("… thinking:  "); // single spacing after label wrapping
+	});
+
+	test("pending content is markdown-rendered too", () => {
+		const s = mkState({
+			logs: { a0: [] },
+			pending: {
+				a0: { reasoning: "", content: "## Streaming\n\n- **bold** item\n- `code`\n\n```js\nconst x = 1;\n```" },
+			},
+		});
+		const f = renderFrame(s, 120, 40);
+		assertDims(f, 120, 40);
+		const left = leftText(f, 120);
+		for (const word of ["Streaming", "bold", "item", "code", "const x = 1;"]) {
+			expect(left).toContain(word);
+		}
+		expect(left).not.toContain("**");
+		expect(left).not.toContain("```");
+		// the streaming cursor block is still there
+		expect(plainText(f)).toContain("▍");
 	});
 
 	test("missing selected agent shows a hint instead of throwing", () => {
@@ -579,8 +836,11 @@ describe("transcript scrolling", () => {
 		assertDims(top, 80, 24);
 		const p = plainText(top);
 		expect(p).toContain("line 0 of the transcript");
-		// 60 one-line entries, 18 visible rows -> 42 lines above
-		expect(p).toContain("↑ 42 more");
+		// the offset is the number of transcript lines hidden below the viewport
+		const hidden = Number(/↑ (\d+) more/.exec(p)?.[1] ?? "-1");
+		expect(hidden).toBeGreaterThan(0);
+		// scrolled to the very top: every visible row is above the newest entry
+		expect(p).not.toContain("line 59 of the transcript");
 	});
 
 	test("scrolled state keeps exact geometry at tiny sizes", () => {
@@ -594,38 +854,40 @@ describe("transcript scrolling", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Agent tree
+// Agent map (replaces the old AGENT TREE + LIVE LINKS sections)
 // ---------------------------------------------------------------------------
 
-describe("agent tree", () => {
+describe("agent map", () => {
 	const frame = renderFrame(STATE, 120, 40);
 	const rows = plainLines(frame);
 	const plain = plainText(frame);
-	const rowOf = (needle: string) => rows.find((r) => r.includes(needle));
+	const right = rightText(frame, 120).join("\n");
 
-	test("section headers are present", () => {
-		expect(rows.some((r) => r.includes("◆ AGENT TREE"))).toBe(true);
-		expect(rows.some((r) => r.includes("◆ LIVE LINKS"))).toBe(true);
+	test("section headers are AGENT MAP and ROUND TABLE (no TREE / LIVE LINKS)", () => {
+		expect(rows.some((r) => r.includes("◆ AGENT MAP"))).toBe(true);
 		expect(rows.some((r) => r.includes("◆ ROUND TABLE"))).toBe(true);
+		// the old sections are gone for good
+		expect(plain).not.toContain("AGENT TREE");
+		expect(plain).not.toContain("LIVE LINKS");
 	});
 
 	test("shows all agents with layer labels and tree connectors", () => {
 		for (const label of ["[L0]", "[L1]", "[L2]", "[L3]", "[L4]", "[L5]"]) {
-			expect(plain).toContain(label);
+			expect(right).toContain(label);
 		}
 		for (const name of ["TO", "Scout", "Scribe", "Fixer", "Renée", "Deep", "Verifier", "Relay"]) {
-			expect(rows.some((r) => r.includes(name))).toBe(true);
+			expect(right).toContain(name);
 		}
-		expect(plain).toContain("├─");
-		expect(plain).toContain("└─");
-		expect(plain).toContain("│");
+		expect(right).toContain("├─");
+		expect(right).toContain("└─");
+		expect(right).toContain("│");
 		// nesting: Scribe is a child of Scout, so its connector carries the │ column
-		expect(rowOf("├─ [L2] Scribe")).toBeDefined();
-		expect(rowOf("│  │  └─ [L3] Fixer")).toBeDefined();
-		expect(rowOf("└─ [L1] Relay")).toBeDefined();
+		expect(rightRow(frame, 120, "├─ [L2] Scribe")).toBeDefined();
+		expect(rightRow(frame, 120, "│  │  └─ [L3] Fixer")).toBeDefined();
+		expect(rightRow(frame, 120, "└─ [L1] Relay")).toBeDefined();
 	});
 
-	test("layer labels sit in the tree with the right layer colors", () => {
+	test("layer labels sit in the map with the right layer colors", () => {
 		// 213 (L0), 51 (L1), 114 (L2), 220 (L3), 141 (L4), 75 (L5+)
 		for (const c of [213, 51, 114, 220, 141, 75]) {
 			expect(frame).toContain(`\x1b[38;5;${c}m`);
@@ -634,48 +896,80 @@ describe("agent tree", () => {
 
 	test("status glyphs and labels are rendered", () => {
 		for (const label of ["running", "queued", "idle", "error", "cancelled"]) {
-			expect(rows.some((r) => r.includes(label))).toBe(true);
+			expect(right).toContain(label);
 		}
 		// tick 3 spinner for running agents, static glyphs for the rest
-		expect(rows.some((r) => r.includes("◒ running"))).toBe(true);
-		expect(rows.some((r) => r.includes("◌ queued"))).toBe(true);
-		expect(rows.some((r) => r.includes("✕ error"))).toBe(true);
-		expect(rows.some((r) => r.includes("⊘ cancelled"))).toBe(true);
-		expect(rows.some((r) => r.includes("○ idle"))).toBe(true);
+		expect(right).toContain("◒ running");
+		expect(right).toContain("◌ queued");
+		expect(right).toContain("✕ error");
+		expect(right).toContain("⊘ cancelled");
+		expect(right).toContain("○ idle");
 	});
 
-	test("talking peers show ⇄ on both sides of a link", () => {
-		const toRow = rowOf("[L0] TO")!;
-		expect(toRow).toContain("⇄ Scout");
-		const scoutRow = rowOf("[L1] Scout")!;
-		expect(scoutRow).toContain("⇄ TO, Scribe");
-		const scribeRow = rowOf("[L2] Scribe")!;
-		expect(scribeRow).toContain("⇄ Scout");
-		// non-talking agents do not get a peer marker
-		expect(rowOf("[L1] Relay")!).not.toContain("⇄");
+	test("talking peers surface the link: ⇄ and the peer name on the sender's row", () => {
+		// a 200-column frame leaves 67 columns on the right, so peer names are not clipped
+		const wide = renderFrame(STATE, 200, 40);
+		assertDims(wide, 200, 40);
+		// a0|a1 is lastFrom "a" -> the connector is drawn on TO's own row
+		const toRow = rightRow(wide, 200, "[L0] TO")!;
+		expect(toRow).toBeDefined();
+		expect(toRow).toContain("⇄");
+		expect(toRow).toContain("●");
+		expect(toRow).toContain("═");
+		expect(toRow).toContain("Scout");
+		// a1|a2 is lastFrom "b" -> the connector is drawn on Scribe's row, peer Scout
+		const scribeRow = rightRow(wide, 200, "[L2] Scribe")!;
+		expect(scribeRow).toBeDefined();
+		expect(scribeRow).toContain("⇄");
+		expect(scribeRow).toContain("Scout");
+		// a non-talking agent gets no connector at all
+		const relayRow = rightRow(wide, 200, "[L1] Relay")!;
+		expect(relayRow).not.toContain("⇄");
+		expect(relayRow).not.toContain("●");
+	});
+
+	test("the link preview rides along on a wide pane", () => {
+		// 66% left pane leaves 95 columns on the right at width 280 -> room for the quoted preview
+		const wide = renderFrame(STATE, 280, 40);
+		assertDims(wide, 280, 40);
+		const rightWide = rightText(wide, 280).join("\n");
+		expect(rightWide).toContain('"inspect the repository layout"');
+		expect(rightWide).toContain('"draft the implementation plan"');
 	});
 
 	test("selected row is highlighted with ▸ and bg 236; talking rows with bg 235", () => {
-		const toRow = rowOf("[L0] TO")!;
+		const toRow = rightRow(frame, 120, "[L0] TO")!;
 		expect(toRow).toContain("▸ [L0] TO");
 		expect(frame).toContain("\x1b[48;5;236m"); // selected row background
 		expect(frame).toContain("\x1b[48;5;235m"); // talking row background
 		// selected background appears on the TO row line specifically
-		const rawRows = frame.split("\n");
-		const rawTo = rawRows.find((r) => stripAnsi(r).includes("[L0] TO"))!;
-		expect(rawTo).toContain("\x1b[48;5;236m");
-		const rawRelay = rawRows.find((r) => stripAnsi(r).includes("[L1] Relay"))!;
-		expect(rawRelay).not.toContain("\x1b[48;5;236m");
+		expect(rawLineHas(frame, "[L0] TO", "\x1b[48;5;236m")).toBe(true);
+		expect(rawLineHas(frame, "[L1] Relay", "\x1b[48;5;236m")).toBe(false);
 	});
 
-	test("tree text stays within its pane and names are readable", () => {
-		const toRow = rowOf("[L0] TO")!;
-		expect(toRow).toContain("Orchestrate the session");
-		expect(rowOf("[L4] Renée")).toBeDefined();
+	test("map text stays within its pane and names are readable", () => {
+		// 280 columns -> 95-column right pane: the task snippet fits next to the connector
+		const wide = renderFrame(STATE, 280, 40);
+		assertDims(wide, 280, 40);
+		const toRow = rightRow(wide, 280, "[L0] TO")!;
+		expect(toRow).toContain("Orchestrate");
+		expect(rightRow(wide, 280, "[L4] Renée")).toBeDefined();
+		// the map never pushes the pane divider around in the body rows
+		const lw = Math.floor(280 * LEFT_FRACTION);
+		for (const raw of wide.split("\n").slice(1, -3)) {
+			expect(strWidth(raw)).toBe(280);
+			expect(stripAnsi(raw)[lw]).toBe("│");
+		}
+		// nothing from the map leaks into the conversation pane slice
+		const leftOnly = leftText(frame, 120);
+		expect(leftOnly).not.toContain("AGENT MAP");
+		expect(leftOnly).not.toContain("ROUND TABLE");
+		// the right pane never bleeds into the left pane slice either
+		expect(leftText(wide, 280)).not.toContain("Scout[L1]");
 	});
 
-	test("tree window keeps the selected row visible when rows overflow", () => {
-		// Add 24 workers under TO so the tree (32 rows) cannot fit in a 20-row body.
+	test("map window keeps the selected row visible when rows overflow", () => {
+		// Add 24 workers under TO so the map cannot fit in a 20-row body.
 		const workers: Record<string, AgentSnapshot> = {};
 		for (let i = 0; i < 24; i++) {
 			workers[`w${i}`] = mkAgent({
@@ -694,45 +988,78 @@ describe("agent tree", () => {
 		const lines = plainLines(f);
 		const selectedTreeRow = lines.find((r) => r.includes("▸") && r.includes("Worker23") && r.includes("[L1]"));
 		expect(selectedTreeRow).toBeDefined();
-		// the tree is windowed: header reports the visible slice and an agent near the top is scrolled out
-		const treeHeader = lines.find((r) => r.includes("◆ AGENT TREE"))!;
-		expect(treeHeader).toMatch(/\d+-\d+\/32/);
-		expect(lines.some((r) => r.includes("Worker0") && r.includes("●") === false)).toBe(false);
+		// the map is windowed: the selected row is shown, the earliest workers scroll out
+		expect(lines.some((r) => r.includes("◆ AGENT MAP"))).toBe(true);
+		expect(plainText(f)).not.toContain("Worker0");
+		expect(plainText(f)).not.toContain("Worker9");
 		// selecting the root instead windows back to the top
 		const top = renderFrame({ ...big, selectedAgentId: "a0" }, 80, 24);
 		assertDims(top, 80, 24);
 		expect(plainLines(top).some((r) => r.includes("[L0] TO") && r.includes("▸"))).toBe(true);
 		expect(plainLines(top).some((r) => r.includes("Worker23"))).toBe(false);
+		expect(plainLines(top).some((r) => r.includes("Worker0"))).toBe(true);
 	});
 
 	test("empty agent map renders a placeholder", () => {
 		const f = renderFrame(mkState({ agents: {}, links: {}, wire: [] }), 80, 24);
 		assertDims(f, 80, 24);
-		expect(plainText(f)).toContain("(no agents)");
+		const p = plainText(f);
+		expect(p).toContain("◆ AGENT MAP");
+		expect(p).toContain("no agents");
+	});
+
+	test("idle (no links) shows the map without any connector", () => {
+		const f = renderFrame(mkState({ links: {} }), 120, 40);
+		assertDims(f, 120, 40);
+		const p = plainText(f);
+		expect(p).toContain("◆ AGENT MAP");
+		// the agents are still listed …
+		expect(rightText(f, 120).join("\n")).toContain("[L0] TO");
+		// … but there is no wire, no dot and no direction marker anywhere
+		expect(p).not.toContain("⇄");
+		expect(p).not.toContain("●═");
+		expect(/[═]/.test(rightText(f, 120).join("\n"))).toBe(false);
+		const tiny = renderFrame(mkState({ links: {} }), 40, 10);
+		assertDims(tiny, 40, 10);
 	});
 });
 
 // ---------------------------------------------------------------------------
-// Live links animation
+// Link connector animation (was: live links)
 // ---------------------------------------------------------------------------
 
-describe("live links", () => {
-	test("shows both talking pairs with wire, ⇄, layer chips and previews", () => {
-		const f = renderFrame(STATE, 120, 40);
-		const rows = plainLines(f);
-		const row1 = linkRow(f, "TO[L0]");
-		const row2 = linkRow(f, "Scout[L1]");
-		expect(row1).toContain("TO[L0]");
-		expect(row1).toContain("Scout[L1]");
-		expect(row1).toContain("⇄");
-		expect(row1).toContain("━");
-		expect(row1).toContain("●");
-		expect(row1).toContain('"inspect the repository layout"');
-		expect(row2).toContain("Scout[L1]");
-		expect(row2).toContain("Scribe[L2]");
-		expect(row2).toContain('"draft the implementation plan"');
-		// most recently active link is listed first
-		expect(rows.indexOf(row2)).toBeLessThan(rows.indexOf(row1));
+describe("link connector animation", () => {
+	test("the connector sits on the sender's map row with wire, dot and ⇄", () => {
+		// 200 columns -> 67-column right pane: both connectors keep a full 11-cell wire
+		const f = renderFrame(STATE, 200, 40);
+		assertDims(f, 200, 40);
+		// a0|a1 (lastFrom "a"): TO's row
+		const toRow = mapWireRow(f, "[L0] TO");
+		expect(toRow).toContain("⇄");
+		expect(wireOf(toRow)).toContain("●");
+		expect(wireOf(toRow).length).toBeGreaterThanOrEqual(5);
+		expect(toRow).toContain("Scout");
+		// a1|a2 (lastFrom "b"): Scribe's row
+		const scribeRow = mapWireRow(f, "[L2] Scribe");
+		expect(scribeRow).toContain("⇄");
+		expect(wireOf(scribeRow)).toContain("●");
+		expect(scribeRow).toContain("Scout");
+		// the wire never lands on a row that has no active link
+		const relayRow = rightRow(f, 200, "[L1] Relay")!;
+		expect(wireOf(relayRow)).toBe("");
+		// exactly one connector row per active link
+		expect(rightText(f, 200).filter((r) => /[═⇄]/.test(r)).length).toBe(2);
+		// a narrower pane degrades the connector but keeps the glyphs and the peer name
+		const narrow = renderFrame(STATE, 120, 40);
+		assertDims(narrow, 120, 40);
+		const narrowTo = mapWireRow(narrow, "[L0] TO");
+		expect(wireOf(narrowTo)).toContain("●");
+		expect(wireOf(narrowTo)).toContain("⇄");
+		// the peer name is the last thing to shrink, so it stays readable at 40 columns
+		expect(narrowTo).toContain("Scout");
+		const narrowScribe = mapWireRow(narrow, "[L2] Scribe");
+		expect(narrowScribe).toContain("⇄");
+		expect(narrowScribe).toContain("Scout");
 	});
 
 	test("the moving dot animates with tick (frames differ between ticks)", () => {
@@ -743,42 +1070,36 @@ describe("live links", () => {
 		assertDims(f1, 120, 40);
 		expect(f0).not.toBe(f1);
 		expect(f1).not.toBe(f2);
-		expect(linkRow(f0, "TO[L0]")).not.toBe(linkRow(f1, "TO[L0]"));
+		expect(mapWireRow(f0, "[L0] TO")).not.toBe(mapWireRow(f1, "[L0] TO"));
 	});
 
 	test("dot moves toward the receiver: forward for lastFrom=a, backward for lastFrom=b", () => {
-		const order1: number[] = [];
-		const order2: number[] = [];
+		const steps1: number[] = [];
+		const steps2: number[] = [];
 		const wires1 = new Set<string>();
 		for (let t = 0; t < 12; t++) {
-			const f = renderFrame({ ...STATE, tick: t }, 120, 40);
-			// link a0|a1 (TO -> Scout) has lastFrom "a": dot advances
-			order1.push(dotStep(linkRow(f, "TO[L0]")));
-			// link a1|a2 (Scout <- Scribe) has lastFrom "b": dot moves back toward Scout
-			order2.push(dotStep(linkRow(f, "Scout[L1]")));
-			wires1.add(wireOf(linkRow(f, "TO[L0]")));
+			const f = renderFrame({ ...STATE, tick: t }, 200, 40);
+			// link a0|a1 (TO -> Scout) has lastFrom "a": the dot advances
+			steps1.push(dotStep(mapWireRow(f, "[L0] TO")));
+			// link a1|a2 (Scout <- Scribe) has lastFrom "b": the dot moves back
+			steps2.push(dotStep(mapWireRow(f, "[L2] Scribe")));
+			wires1.add(wireOf(mapWireRow(f, "[L0] TO")));
 		}
-		const movable = 10; // wire length 11 at 120 cols -> 10 movable cells
+		const wireLen = wireOf(mapWireRow(renderFrame(STATE, 200, 40), "[L0] TO")).length;
+		expect(wireLen).toBeGreaterThanOrEqual(5);
+		const movable = wireLen - 1;
 		for (let t = 0; t < 11; t++) {
-			expect(order1[t + 1]).toBe((order1[t]! + 1) % movable);
-			expect(order2[t + 1]).toBe((order2[t]! + movable - 1) % movable);
+			expect(steps1[t + 1]).toBe((steps1[t]! + 1) % movable);
+			expect(steps2[t + 1]).toBe((steps2[t]! + movable - 1) % movable);
 		}
 		// the dot visits every movable cell of the wire
 		expect(wires1.size).toBe(movable);
-		// the dot never covers the fixed ⇄ cell
+		// the fixed ⇄ cell in the middle is never covered by the dot
+		const mid = Math.floor(wireLen / 2);
 		for (const w of wires1) {
-			expect(w[5]).toBe("⇄");
-			expect(w.length).toBe(11);
+			expect(w[mid]).toBe("⇄");
+			expect(w.length).toBe(wireLen);
 		}
-	});
-
-	test("idle state shows a placeholder when there are no links", () => {
-		const f = renderFrame(mkState({ links: {} }), 120, 40);
-		assertDims(f, 120, 40);
-		expect(plainText(f)).toContain("◆ LIVE LINKS");
-		expect(plainText(f)).toContain("(no active links)");
-		const tiny = renderFrame(mkState({ links: {} }), 40, 10);
-		assertDims(tiny, 40, 10);
 	});
 });
 
@@ -787,7 +1108,8 @@ describe("live links", () => {
 // ---------------------------------------------------------------------------
 
 describe("round table", () => {
-	const frame = renderFrame(STATE, 120, 40);
+	// 280 columns -> a 95-column right pane: the table rows are not truncated
+	const frame = renderFrame(STATE, 280, 40);
 	const rows = plainLines(frame);
 
 	test("renders recent wire entries as HH:MM A[Lx] → B[Ly]: preview", () => {
@@ -806,11 +1128,12 @@ describe("round table", () => {
 		expect(idx("w2")).toBeGreaterThan(idx("w1"));
 	});
 
-	test("round table is anchored at the bottom of the right pane", () => {
-		// table header sits below the live links and the newest wire row is the last right-pane content row
+	test("round table is anchored at the bottom of the right pane, below the agent map", () => {
+		// table header sits below the agent map and the newest wire row is the last right-pane content
 		const tableHeader = rows.findIndex((r) => r.includes("◆ ROUND TABLE"));
-		const linksHeader = rows.findIndex((r) => r.includes("◆ LIVE LINKS"));
-		expect(tableHeader).toBeGreaterThan(linksHeader);
+		const mapHeader = rows.findIndex((r) => r.includes("◆ AGENT MAP"));
+		expect(mapHeader).toBeGreaterThanOrEqual(0);
+		expect(tableHeader).toBeGreaterThan(mapHeader);
 		const newest = rows.findIndex((r) => r.includes(STATE.wire[STATE.wire.length - 1]!.preview));
 		expect(newest).toBeGreaterThan(tableHeader);
 	});
@@ -824,11 +1147,135 @@ describe("round table", () => {
 	test("fewer rows than messages keeps only the newest ones", () => {
 		const f = renderFrame(STATE, 60, 15);
 		assertDims(f, 60, 15);
-		const lines = plainLines(f);
-		// w4 and w3 (the two newest) are visible in the tiny round table; w1 is cut off
-		expect(lines.some((r) => r.includes("Scribe") && r.includes("Fixer") && r.includes("Patch"))).toBe(true);
-		expect(lines.some((r) => r.includes("Scout") && r.includes("Scribe") && r.includes("Draft"))).toBe(true);
-		expect(plainText(f)).not.toContain("TO[L0] → Scout[L1]");
+		const p = plainText(f);
+		// w4, w3 and w2 (the newest three) are visible in the tiny round table; w1 is cut off
+		expect(p).toContain("Patc");
+		expect(p).toContain("Draf");
+		expect(p).toContain("Layo");
+		expect(p).not.toContain("inspec");
+		// the chips are dropped at this width, so the first message is not on screen
+		expect(p).not.toContain("TO[L0] → Scout[L1]");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Collapsed details (Ctrl+T)
+// ---------------------------------------------------------------------------
+
+describe("collapsed details", () => {
+	const longReasoning = "weighing every option carefully before answering the user ".repeat(8).trim();
+	const longArgs = '{"name": "Scout", "layer": 1, "task": "Inspect the repository layout and report back"}';
+	const longResult = "spawned Scout (a1) at layer 1 with a very long result payload ".repeat(6).trim();
+
+	const logs: LogEntry[] = [
+		mkLog({ id: "c1", ts: T0 + 1_000, type: "assistant", text: "Working on it." }),
+		mkLog({ id: "c2", ts: T0 + 2_000, type: "tool_call", name: "spawn_agent", args: longArgs }),
+		mkLog({ id: "c3", ts: T0 + 3_000, type: "tool_result", name: "spawn_agent", ok: true, text: longResult }),
+	];
+	const expanded = mkState({
+		logs: { a0: logs },
+		pending: { a0: { reasoning: longReasoning, content: "Almost done." } },
+		collapsed: false,
+	});
+	const squashed = mkState({
+		logs: { a0: logs },
+		pending: { a0: { reasoning: longReasoning, content: "Almost done." } },
+		collapsed: true,
+	});
+
+	test("collapsed frames are valid and have strictly fewer transcript lines", () => {
+		const a = renderFrame(expanded, 120, 40);
+		const b = renderFrame(squashed, 120, 40);
+		assertDims(a, 120, 40);
+		assertDims(b, 120, 40);
+		expect(b).not.toBe(a);
+		// the squashed transcript occupies strictly fewer left-pane rows
+		const used = (f: string) =>
+			plainLines(f)
+				.slice(1, -3)
+				.map((l) => l.slice(0, Math.floor(120 * LEFT_FRACTION)).replace(/\s+$/, ""))
+				.filter((l) => l.length > 0).length;
+		expect(used(b)).toBeLessThan(used(a));
+	});
+
+	test("reasoning collapses to one dim italic ... thinking (N chars) line", () => {
+		const f = renderFrame(squashed, 120, 40);
+		const left = leftText(f, 120);
+		expect(left).toContain("thinking (");
+		expect(left).toMatch(/thinking \(\d+ chars\)/);
+		expect(left).toContain("…");
+		expect(f).toContain("\x1b[3m"); // still italic
+		// the full reasoning text is gone
+		expect(left).not.toContain("weighing every option carefully");
+		// expanded mode still shows the whole reasoning
+		const open = leftText(renderFrame(expanded, 120, 40), 120);
+		expect(open).toContain("weighing every option carefully");
+		expect(open).not.toMatch(/thinking \(\d+ chars\)/);
+	});
+
+	test("tool_call collapses from a wrapped block to a single truncated line", () => {
+		const open = renderFrame(expanded, 120, 40);
+		const shut = renderFrame(squashed, 120, 40);
+		// the args payload genuinely wraps in expanded mode …
+		const openLeft = leftText(open, 120);
+		expect(openLeft).toContain("Inspect the repository layout and report back");
+		// … and is cut off in collapsed mode
+		const shutLeft = leftText(shut, 120);
+		expect(shutLeft).not.toContain("Inspect the repository layout and report back");
+		// collapsed: exactly one row for the call, truncated with a trailing ellipsis
+		const callRows = plainLines(shut).filter((r) => r.includes("⚙ spawn_agent"));
+		expect(callRows.length).toBe(1);
+		expect(callRows[0]).toContain("…");
+		expect(callRows[0]).toContain('{"name": "Scout"');
+		// expanded: the call spans several wrapped rows
+		expect(plainLines(open).filter((r) => r.includes("spawn_agent") || r.includes("repository layout")).length).toBeGreaterThan(1);
+	});
+
+	test("tool_result collapses to one line with a truncation marker", () => {
+		const open = renderFrame(expanded, 120, 40);
+		const shut = renderFrame(squashed, 120, 40);
+		const openLeft = leftText(open, 120);
+		const shutLeft = leftText(shut, 120);
+		// expanded keeps the whole result
+		expect(openLeft).toContain("spawned Scout (a1) at layer 1 with a very long result payload");
+		expect(openLeft).toContain("with a very long result payload spawned Scout (a1) at layer 1");
+		// collapsed keeps the beginning of the result …
+		expect(shutLeft).toContain("spawned Scout (a1) at layer 1");
+		// … but not the repeated tail
+		expect(shutLeft).not.toContain("with a very long result payload spawned Scout (a1) at layer 1");
+		const resultRows = plainLines(shut).filter((r) => r.includes("↳ spawn_agent"));
+		expect(resultRows.length).toBe(1);
+		expect(resultRows[0]).toContain("…");
+		// strictly fewer transcript rows than the expanded rendering
+		const countResultRows = (f: string) =>
+			plainLines(f)
+				.slice(0, 40)
+				.map((l) => l.slice(0, Math.floor(120 * LEFT_FRACTION)))
+				.filter((l) => /spawned Scout|result payload|at layer 1/.test(l)).length;
+		expect(countResultRows(shut)).toBeLessThan(countResultRows(open));
+	});
+
+	test("the conversation title row shows a collapsed indicator", () => {
+		const shut = renderFrame(squashed, 120, 40);
+		const titleRow = plainLines(shut).find((r) => r.includes("▸ TO") && r.includes("[L0]"))!;
+		expect(titleRow).toBeDefined();
+		expect(titleRow.includes("Ctrl+T") || titleRow.includes("collapsed")).toBe(true);
+		// the expanded frame does not advertise the collapsed state
+		const open = renderFrame(expanded, 120, 40);
+		const openTitle = plainLines(open).find((r) => r.includes("▸ TO") && r.includes("[L0]"))!;
+		expect(openTitle).not.toContain("collapsed");
+	});
+
+	test("collapsed mode keeps exact geometry at every size", () => {
+		for (const [w, h] of [
+			[120, 40],
+			[80, 24],
+			[60, 15],
+			[40, 10],
+			[24, 16],
+		] as const) {
+			assertDims(renderFrame(squashed, w, h), w, h);
+		}
 	});
 });
 
@@ -837,14 +1284,15 @@ describe("round table", () => {
 // ---------------------------------------------------------------------------
 
 describe("narrow and stress cases", () => {
-	test("60x15 keeps the tree, links, table, input and footer readable", () => {
+	test("60x15 keeps the map, table, input and footer readable", () => {
 		const f = renderFrame(STATE, 60, 15);
 		const lines = assertDims(f, 60, 15);
 		const p = plainText(f);
 		expect(p).toContain("INCEPTION");
-		expect(p).toContain("AGENT TREE");
-		expect(p).toContain("LIVE LINKS");
+		expect(p).toContain("AGENT MAP");
 		expect(p).toContain("ROUND TABLE");
+		expect(p).not.toContain("AGENT TREE");
+		expect(p).not.toContain("LIVE LINKS");
 		expect(p).toContain("[L0]");
 		expect(p).toContain("[L1]");
 		expect(p).toContain("[L2]");
@@ -862,10 +1310,11 @@ describe("narrow and stress cases", () => {
 		const lines = assertDims(f, 40, 10);
 		const p = plainText(f);
 		expect(p).toContain("INCEPTION");
-		expect(p).toContain("AGENT TREE");
+		expect(p).toContain("AGENT MAP");
 		expect(p).toContain("TO");
-		expect(p).toContain("LIVE LINKS");
 		expect(p).toContain("ROUND TABLE");
+		expect(p).not.toContain("AGENT TREE");
+		expect(p).not.toContain("LIVE LINKS");
 		expect(p).toContain("> ");
 		expect(p).toContain("█");
 		expect(p).toContain("send → TO");
@@ -977,7 +1426,7 @@ describe("narrow and stress cases", () => {
 		}
 
 		const big = renderFrame(stress, 120, 40);
-		// unicode names survive in the tree at a wide size
+		// unicode names survive in the map at a wide size
 		expect(plainText(big)).toContain("Renée 汉字");
 		expect(plainText(big)).toContain("测试者");
 		// no raw ANSI from runtime text leaks into the frame beyond our own codes

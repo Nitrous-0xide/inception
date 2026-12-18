@@ -659,7 +659,14 @@ describe("renderFrame sanity", () => {
 		expect(plain).toContain("[L0]");
 		expect(plain).toContain("[L1]");
 		expect(plain).toContain("⇄");
-		// The active link is reflected in the tree row peers as well.
-		expect(plain).toMatch(/⇄\s+(TO|Scout)/);
+		// The active link is drawn INLINE on the sender's (TO) AGENT MAP row: a
+		// connector of `═` runs holding exactly one animated `●` and one `⇄`,
+		// then a space, then the peer's name. The dot walks the wire with
+		// `state.tick`, so only `●`/`⇄`/the peer label are stable.
+		expect(plain).toMatch(/[●⇄][═●⇄]* +Scout\b/);
+		const linkLine = plain.split("\n").find((line) => line.includes("⇄"))!;
+		expect(linkLine).toContain("●");
+		expect(linkLine).toContain("TO");
+		expect(linkLine.indexOf("Scout")).toBeGreaterThan(linkLine.indexOf("⇄"));
 	});
 });

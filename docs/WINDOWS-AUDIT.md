@@ -3,6 +3,9 @@
 Read-only audit of `src/`, `bin/`, `package.json`, `README.md`, `test/` against `docs/SPEC-PROVIDERS-WINDOWS.md`.
 Snapshot taken while W1/W2 and transport work were landing; line numbers are from the current tree.
 
+Line numbers refer to the tree at snapshot time; the TUI has since been redesigned and several of these anchors
+(notably B1 and M9 in `src/tui.ts`, m6 in `src/render.ts`) have moved. See README.md "The TUI" for current behaviour.
+
 Already covered elsewhere (not repeated below): `src/protocol.ts` TCP transport/auth (`test/protocol-transport.test.ts`),
 `src/endpoint.ts` + `src/daemon.ts` + `src/cli.ts` TCP discovery/token wiring, `buildShellCommand` /
 `buildInterpreterCommand` in `src/tools.ts`, `powershell` in `src/library.ts` + `create_tool` (incl. `runtime.ts:1265-1272`),

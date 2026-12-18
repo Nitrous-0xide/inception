@@ -366,4 +366,6 @@ export interface ClientState {
 	connected: boolean;
 	/** Slash-command autocomplete palette shown while typing `/…` (null when closed). */
 	palette?: CommandPaletteState | null;
+	/** True when reasoning ("thinking") and tool-call details are collapsed (Ctrl+T). */
+	collapsed: boolean;
 }

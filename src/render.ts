@@ -7,12 +7,30 @@
  *
  * Layout (wide terminals):
  *   header  : INCEPTION · session <id> · <title> · slots r/m · queued q · agents n
- *   body    : [ conversation pane (44%) ] │ [ AGENT TREE / LIVE LINKS / ROUND TABLE ]
+ *   body    : [ conversation pane (66%) ] │ [ AGENT MAP / ROUND TABLE ]
  *   rule    : ─────
- *   input   : > <input>█
+ *   input   : > <input>█ (wraps to up to 4 lines; the tail is always visible)
  *   footer  : key help + "send → TO" (or banner / disconnected state)
  *
- * Narrow terminals (< 30 cols) stack the tree pane above the conversation.
+ * Conversation pane (left, 66% of the width):
+ *   - title row : selected agent + layer + status (+ collapsed / scroll hints)
+ *   - transcript: one block per log entry. Every user / assistant / peer message
+ *     gets a two-column speaker bar `▌ ` (coloured by speaker) on ALL of its
+ *     lines, a timestamp gutter, an icon and an uppercase speaker label, so it is
+ *     obvious who is talking. Tool / info / error rows stay bar-less and
+ *     subordinate. One blank line separates entries of different speakers.
+ *   - `entry.type === "assistant"` bodies and the streaming `pending.content` are
+ *     rendered through `markdownLines()` (bold / italic / code / lists / quote).
+ *   - `state.collapsed` (Ctrl+T) folds the streaming "thinking" block to a single
+ *     `… thinking (N chars)` line and tool_call / tool_result rows to one line each.
+ *
+ * Right pane: ONE `◆ AGENT MAP` section (the agent family tree with each active
+ * link drawn inline as `══●══⇄══` on its sender's row) above the bottom-anchored
+ * `◆ ROUND TABLE` section. Rows come from `renderAgentMap()` in ./mapview, which
+ * is pure layout; this module colours the role-tagged spans, applies the
+ * selected (`▸ `, bg 236) / talking (bg 235) backgrounds and pads every row.
+ *
+ * Narrow terminals (< 30 cols) stack the map pane above the conversation.
  * The renderer never reads the clock: animation is driven purely by
  * `state.tick`, so the same state renders the same frame.
  */
@@ -20,7 +38,6 @@
 import type {
 	AgentStatus,
 	ClientState,
-	LinkState,
 	LogEntry,
 	PendingStream,
 	WireMessage,
@@ -28,7 +45,6 @@ import type {
 import {
 	ANSI,
 	bg,
-	charWidth,
 	fg,
 	formatShortClock,
 	oneLine,
@@ -39,13 +55,43 @@ import {
 	truncatePlain,
 	wrapText,
 } from "./format";
-import { renderTreeRows, statusGlyph, statusLabel, type TreeRow } from "./tree";
+import { statusGlyph, statusLabel } from "./tree";
+import { markdownLines } from "./markdown";
+import { renderAgentMap, mapRowText, type MapRow, type MapSpan } from "./mapview";
 
 // ---------------------------------------------------------------------------
-// Palette & small helpers
+// Palette, layout constants & small helpers
 // ---------------------------------------------------------------------------
 
 const RESET = ANSI.reset;
+
+/** Share of the body width given to the conversation (left) pane. */
+const CONVERSATION_SPLIT = 0.66;
+
+/** Hard cap on how many physical lines the wrapped input box may occupy. */
+const INPUT_MAX_LINES = 4;
+
+/**
+ * Width budgets for collapsed (single-line) tool rows. Folded rows stay compact
+ * instead of filling the whole column: a tool_call keeps only a short gist of
+ * its argument payload, while a tool_result keeps enough of its first output
+ * line to still be recognisable next to the `… (+N more lines)` marker.
+ */
+const COLLAPSED_ARGS_W = 26;
+const COLLAPSED_RESULT_W = 56;
+
+/** Columns taken by the `"> "` prompt (and by continuation-line indent). */
+const INPUT_PROMPT_W = 3;
+
+/** Two-column speaker accent bar drawn at the start of every message line. */
+const BAR = "▌ ";
+const BAR_W = 2;
+
+/** Live-stream cursor block. */
+const STREAM_CURSOR = "▍";
+
+/** Input cursor block. */
+const INPUT_CURSOR = "█";
 
 /** 256-color palette per agent layer: L0 magenta, L1 cyan, L2 green, L3 yellow, L4 purple, L5+ blue. */
 const LAYER_COLORS: readonly number[] = [213, 51, 114, 220, 141, 75];
@@ -71,6 +117,14 @@ function statusColor(status: AgentStatus): number {
 	}
 }
 
+/** Speaker accent colours (bar + label) per message type. */
+const SPEAKER_BAR: Record<"user" | "assistant" | "message_in" | "message_out", string[]> = {
+	user: [ANSI.bold, fg(213)],
+	assistant: [ANSI.bold, fg(51)],
+	message_in: [ANSI.bold, fg(114)],
+	message_out: [ANSI.bold, fg(75)],
+};
+
 /** Strip user/runtime text of control codes and ANSI escapes so it cannot corrupt the frame. */
 function clean(s: unknown): string {
 	return stripAnsi(String(s ?? ""))
@@ -79,40 +133,21 @@ function clean(s: unknown): string {
 		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, "");
 }
 
+/** Same as `clean`, but newlines survive: markdown needs the line structure. */
+function cleanMultiline(s: unknown): string {
+	return stripAnsi(String(s ?? ""))
+		.replace(/\r\n?/g, "\n")
+		.replace(/\t/g, "  ")
+		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, "");
+}
+
 function cleanInput(s: unknown): string {
 	return clean(s);
 }
 
-function mod(n: number, m: number): number {
-	if (!Number.isFinite(n) || m <= 0) return 0;
-	return ((Math.floor(n) % m) + m) % m;
-}
-
-/** Stable 32-bit FNV-1a hash, used to phase-offset animations per link. */
-function hashStr(s: string): number {
-	let h = 2166136261 >>> 0;
-	for (let i = 0; i < s.length; i++) {
-		h ^= s.charCodeAt(i);
-		h = Math.imul(h, 16777619) >>> 0;
-	}
-	return h >>> 0;
-}
-
-/** Longest suffix of `text` that fits in `maxW` display columns. */
-function tailByWidth(text: string, maxW: number): string {
-	if (maxW <= 0) return "";
-	if (plainWidth(text) <= maxW) return text;
-	const chars = [...text];
-	const kept: string[] = [];
-	let used = 0;
-	for (let i = chars.length - 1; i >= 0; i--) {
-		const ch = chars[i]!;
-		const cw = charWidth(ch.codePointAt(0)!);
-		if (used + cw > maxW) break;
-		kept.push(ch);
-		used += cw;
-	}
-	return kept.reverse().join("");
+/** Collapse to a single line of plain text (no ANSI, no control chars). */
+function singleLine(s: unknown): string {
+	return clean(s).replace(/\s+/g, " ").trim();
 }
 
 function prune(text: unknown, maxW: number): string {
@@ -190,13 +225,16 @@ function twoSides(left: string, right: string, w: number, leftFirst: boolean): s
 	return left;
 }
 
-/** Title variant: try the full right label, then a short one, then drop it. */
-function titleSides(left: string, rightFull: string, rightShort: string, w: number): string {
+/**
+ * Title variant: try each right-hand label in priority order and use the first
+ * one that still leaves room for the whole left title; drop them all otherwise.
+ */
+function titleWithRights(left: string, rights: string[], w: number): string {
 	const lw = strWidth(left);
-	const fullW = strWidth(rightFull);
-	if (lw + fullW + 1 <= w) return left + " ".repeat(w - lw - fullW) + rightFull;
-	const shortW = strWidth(rightShort);
-	if (lw + shortW + 1 <= w) return left + " ".repeat(w - lw - shortW) + rightShort;
+	for (const right of rights) {
+		const rw = strWidth(right);
+		if (rw > 0 && lw + rw + 1 <= w) return left + " ".repeat(w - lw - rw) + right;
+	}
 	return left;
 }
 
@@ -273,46 +311,164 @@ function renderHeader(state: ClientState, W: number): string {
 
 const TS_WIDTH = 6; // "HH:MM "
 
+/** Truncation marker style used when a block is folded to `maxLines`. */
+type TruncStyle = "ellipsis" | "moreLines";
+
 interface BlockOpts {
 	w: number;
 	showTs: boolean;
 	ts: number;
+	/** Codes for the `▌ ` accent bar repeated on every line (omit for bar-less rows). */
+	bar?: string[];
 	firstPrefix: Seg[];
 	contIndent: number;
 	text: string;
 	textCodes: string[];
+	/** Fold the body to at most N lines (1 = single line with a truncation marker). */
 	maxLines?: number;
+	/** Extra cap on the body wrap width (used to keep collapsed rows compact). */
+	bodyCap?: number;
+	/** How to mark truncated content: a bare `…` or `… (+N more lines)`. */
+	trunc?: TruncStyle;
 	suffix?: Seg[];
 }
 
-/** Wrap a log body under a styled first-line prefix; continuation lines are indented. */
-function blockLines(opts: BlockOpts): string[] {
-	const { w, showTs, ts, firstPrefix, contIndent, text, textCodes, maxLines, suffix } = opts;
-	const gutterW = showTs ? TS_WIDTH : 0;
-	const prefixW = firstPrefix.reduce((a, s) => a + plainWidth(s.text), 0);
-	const suffixW = suffix ? suffix.reduce((a, s) => a + plainWidth(s.text), 0) : 0;
-	const wrapW = Math.max(1, w - gutterW - prefixW - suffixW);
-	const body = clean(text);
-	let wrapped = wrapText(body, wrapW);
-	if (maxLines && maxLines > 0 && wrapped.length > maxLines) {
+/** Fold a body to one physical line, appending a truncation marker when it wraps. */
+function collapseToOneLine(text: string, wrapW: number, trunc: TruncStyle): string {
+	const wrapped = wrapText(text, wrapW);
+	if (wrapped.length <= 1) return wrapped[0] ?? "";
+	const hidden = wrapped.length - 1;
+	const marker = trunc === "ellipsis" ? " …" : ` … (+${hidden} more lines)`;
+	const mw = plainWidth(marker);
+	const first = wrapped[0] ?? "";
+	if (mw + 8 > wrapW) {
+		// Not enough room for the verbose marker: fall back to a bare ellipsis.
+		const bare = "…";
+		const w1 = Math.max(1, wrapW - plainWidth(bare));
+		return truncatePlain(first, w1, "") + bare;
+	}
+	return truncatePlain(first, wrapW - mw, "") + marker;
+}
+
+/** Plain-text body lines for a block, honouring `maxLines` / truncation. */
+function bodyFromPlain(
+	text: string,
+	wrapW: number,
+	maxLines: number | undefined,
+	trunc: TruncStyle,
+	textCodes: string[],
+): Seg[][] {
+	if (maxLines === 1) {
+		return [[{ text: collapseToOneLine(text, wrapW, trunc), codes: textCodes }]];
+	}
+	let wrapped = wrapText(text, wrapW);
+	if (maxLines && maxLines > 1 && wrapped.length > maxLines) {
 		const keep = Math.max(0, maxLines - 1);
 		const hidden = wrapped.length - keep;
 		wrapped = wrapped.slice(0, keep);
 		wrapped.push(`… (+${hidden} more lines)`);
 	}
 	if (wrapped.length === 0) wrapped = [""];
+	return wrapped.map((l) => [{ text: l, codes: textCodes }]);
+}
+
+/** Markdown body lines for a block; never throws, never exceeds `wrapW`. */
+function bodyFromMarkdown(text: string, wrapW: number, fallbackCodes: string[]): Seg[][] {
+	let lines: Seg[][] = [];
+	try {
+		const raw = markdownLines(text, wrapW);
+		if (Array.isArray(raw)) {
+			for (const line of raw) {
+				const segs: Seg[] = [];
+				for (const s of Array.isArray(line) ? line : []) {
+					const codes = Array.isArray(s?.codes) && s.codes.length ? s.codes : fallbackCodes;
+					segs.push({ text: String(s?.text ?? ""), codes });
+				}
+				lines.push(segs);
+			}
+		}
+	} catch {
+		lines = [];
+	}
+	if (lines.length === 0) lines = [[{ text: clean(text), codes: fallbackCodes }]];
+	return lines;
+}
+
+/**
+ * Wrap a log body under a styled first-line prefix. Continuation lines repeat
+ * the speaker bar and indent under the body text.
+ */
+function blockLines(opts: BlockOpts): string[] {
+	const { w, showTs, ts, bar, firstPrefix, contIndent, text, textCodes, maxLines, suffix } = opts;
+	const trunc: TruncStyle = opts.trunc ?? "moreLines";
+	const barW = bar ? BAR_W : 0;
+	const gutterW = showTs ? TS_WIDTH : 0;
+	const prefixW = firstPrefix.reduce((a, s) => a + plainWidth(s.text), 0);
+	const suffixW = suffix ? suffix.reduce((a, s) => a + plainWidth(s.text), 0) : 0;
+	// The wrap budget never exceeds the narrowest fixed part of a line, so neither
+	// the first line (icon + label) nor a continuation line can overflow `w`.
+	const wrapW = Math.max(1, w - barW - gutterW - prefixW - suffixW);
+	// A folded block (maxLines === 1) keeps a compact width so the truncation
+	// marker shows up early and the row stays a gist.
+	const cap = Number.isFinite(opts.bodyCap) && (opts.bodyCap ?? 0) > 0 ? Math.floor(opts.bodyCap!) : wrapW;
+	const bodyW = Math.max(1, Math.min(wrapW, cap));
+
+	const body = bodyFromPlain(clean(text), bodyW, maxLines, trunc, textCodes);
 
 	const out: string[] = [];
-	for (let i = 0; i < wrapped.length; i++) {
+	for (let i = 0; i < body.length; i++) {
 		const segs: Seg[] = [];
+		if (bar) segs.push({ text: BAR, codes: bar });
 		if (i === 0) {
 			if (showTs) segs.push({ text: safeClock(ts) + " ", codes: [fg(240)] });
 			segs.push(...firstPrefix);
 		} else {
 			segs.push({ text: " ".repeat(gutterW + contIndent), codes: [] });
 		}
-		segs.push({ text: wrapped[i]!, codes: textCodes });
-		if (suffix && i === wrapped.length - 1) segs.push(...suffix);
+		for (const s of body[i] ?? []) segs.push(s);
+		if (suffix && i === body.length - 1) segs.push(...suffix);
+		out.push(renderSegs(segs));
+	}
+	return out;
+}
+
+/**
+ * Markdown body block (assistant output). The prefix wraps the body around the
+ * gutter + indent — NOT around the icon/label — so the markdown renderer keeps
+ * the full column width; continuation lines get the bar plus the same indent.
+ */
+function markdownBlockLines(opts: {
+	w: number;
+	showTs: boolean;
+	ts: number;
+	bar?: string[];
+	firstPrefix: Seg[];
+	contIndent: number;
+	text: string;
+	fallbackCodes: string[];
+	suffix?: Seg[];
+}): string[] {
+	const { w, showTs, ts, bar, firstPrefix, contIndent, text, fallbackCodes, suffix } = opts;
+	const barW = bar ? BAR_W : 0;
+	const gutterW = showTs ? TS_WIDTH : 0;
+	const suffixW = suffix ? suffix.reduce((a, s) => a + plainWidth(s.text), 0) : 0;
+	// The markdown wrap width must be w - gutterW - contIndent so that no line
+	// can ever overflow the pane (the bar eats into it too).
+	const wrapW = Math.max(1, w - barW - gutterW - contIndent - suffixW);
+	const body = bodyFromMarkdown(cleanMultiline(text), wrapW, fallbackCodes);
+
+	const out: string[] = [];
+	for (let i = 0; i < body.length; i++) {
+		const segs: Seg[] = [];
+		if (bar) segs.push({ text: BAR, codes: bar });
+		if (i === 0) {
+			if (showTs) segs.push({ text: safeClock(ts) + " ", codes: [fg(240)] });
+			segs.push(...firstPrefix);
+		} else {
+			segs.push({ text: " ".repeat(gutterW + contIndent), codes: [] });
+		}
+		for (const s of body[i] ?? []) segs.push(s);
+		if (suffix && i === body.length - 1) segs.push(...suffix);
 		out.push(renderSegs(segs));
 	}
 	return out;
@@ -322,8 +478,34 @@ function nameBudget(w: number): number {
 	return Math.max(2, Math.min(14, Math.floor(w / 3)));
 }
 
-/** Render one log entry to styled, unwrapped-width lines. */
-function entryLines(entry: LogEntry, w: number, showTs: boolean): string[] {
+/** Speaker bucket used to decide where a blank separator line goes. */
+type SpeakerBucket = "user" | "agent" | "tool" | "meta";
+
+function speakerBucket(entry: LogEntry): SpeakerBucket {
+	switch (entry?.type) {
+		case "user":
+			return "user";
+		case "assistant":
+		case "message_in":
+		case "message_out":
+			return "agent";
+		case "tool_call":
+		case "tool_result":
+			return "tool";
+		default:
+			return "meta";
+	}
+}
+
+interface EntryCtx {
+	w: number;
+	showTs: boolean;
+	collapsed: boolean;
+}
+
+/** Render one log entry to styled lines (each <= the pane width). */
+function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
+	const { w, showTs, collapsed } = ctx;
 	const ts = Number.isFinite(entry?.ts) ? entry.ts : 0;
 	const text = typeof entry.text === "string" ? entry.text : "";
 	switch (entry?.type) {
@@ -332,23 +514,35 @@ function entryLines(entry: LogEntry, w: number, showTs: boolean): string[] {
 				w,
 				showTs,
 				ts,
-				firstPrefix: [{ text: "❯ ", codes: [ANSI.bold, fg(213)] }],
+				bar: SPEAKER_BAR.user,
+				firstPrefix: [
+					{ text: "❯ ", codes: [ANSI.bold, fg(213)] },
+					{ text: "YOU: ", codes: [ANSI.bold, fg(213)] },
+				],
 				contIndent: 2,
 				text,
 				textCodes: [ANSI.bold, fg(255)],
 			});
-		case "assistant":
-			return blockLines({
+		case "assistant": {
+			const raw = singleLine(entry.name ?? "");
+			const name = raw ? truncatePlain(raw, nameBudget(w)) : "assistant";
+			return markdownBlockLines({
 				w,
 				showTs,
 				ts,
-				firstPrefix: [{ text: "● ", codes: [ANSI.bold, fg(51)] }],
+				bar: SPEAKER_BAR.assistant,
+				firstPrefix: [
+					{ text: "● ", codes: [ANSI.bold, fg(51)] },
+					{ text: `${name}: `, codes: [ANSI.bold, fg(51)] },
+				],
 				contIndent: 2,
 				text,
-				textCodes: [fg(252)],
+				fallbackCodes: [fg(252)],
 			});
+		}
 		case "tool_call": {
-			const name = truncatePlain(clean(entry.name ?? "tool"), Math.max(4, Math.min(16, Math.floor(w / 3))));
+			const rawName = clean(entry.name ?? "").trim() || "tool";
+			const name = truncatePlain(rawName, Math.max(4, Math.min(16, Math.floor(w / 3))));
 			const args = typeof entry.args === "string" ? entry.args : "";
 			return blockLines({
 				w,
@@ -362,7 +556,9 @@ function entryLines(entry: LogEntry, w: number, showTs: boolean): string[] {
 				contIndent: 2,
 				text: args,
 				textCodes: [fg(244)],
-				maxLines: 8,
+				maxLines: collapsed ? 1 : 8,
+				trunc: collapsed ? "ellipsis" : "moreLines",
+				bodyCap: collapsed ? COLLAPSED_ARGS_W : undefined,
 			});
 		}
 		case "tool_result": {
@@ -380,7 +576,9 @@ function entryLines(entry: LogEntry, w: number, showTs: boolean): string[] {
 				contIndent: 2,
 				text: text || "(no output)",
 				textCodes: [fg(244)],
-				maxLines: 10,
+				maxLines: collapsed ? 1 : 10,
+				trunc: "moreLines",
+				bodyCap: collapsed ? COLLAPSED_RESULT_W : undefined,
 			});
 		}
 		case "info":
@@ -404,15 +602,15 @@ function entryLines(entry: LogEntry, w: number, showTs: boolean): string[] {
 				textCodes: [ANSI.bold, fg(203)],
 			});
 		case "message_in": {
-			const nm = truncatePlain(clean(entry.from ?? entry.name ?? "?"), nameBudget(w));
+			const nm = truncatePlain(singleLine(entry.from ?? entry.name ?? "?") || "?", nameBudget(w));
 			return blockLines({
 				w,
 				showTs,
 				ts,
+				bar: SPEAKER_BAR.message_in,
 				firstPrefix: [
 					{ text: "← ", codes: [ANSI.bold, fg(114)] },
-					{ text: nm, codes: [ANSI.bold, fg(255)] },
-					{ text: ": ", codes: [fg(240)] },
+					{ text: `${nm}: `, codes: [ANSI.bold, fg(114)] },
 				],
 				contIndent: 2,
 				text,
@@ -420,15 +618,15 @@ function entryLines(entry: LogEntry, w: number, showTs: boolean): string[] {
 			});
 		}
 		case "message_out": {
-			const nm = truncatePlain(clean(entry.to ?? entry.name ?? "?"), nameBudget(w));
+			const nm = truncatePlain(singleLine(entry.to ?? entry.name ?? "?") || "?", nameBudget(w));
 			return blockLines({
 				w,
 				showTs,
 				ts,
+				bar: SPEAKER_BAR.message_out,
 				firstPrefix: [
 					{ text: "→ ", codes: [ANSI.bold, fg(75)] },
-					{ text: nm, codes: [ANSI.bold, fg(255)] },
-					{ text: ": ", codes: [fg(240)] },
+					{ text: `${nm}: `, codes: [ANSI.bold, fg(75)] },
 				],
 				contIndent: 2,
 				text,
@@ -448,57 +646,71 @@ function entryLines(entry: LogEntry, w: number, showTs: boolean): string[] {
 	}
 }
 
-/** Streaming (pending) reasoning + content with a live cursor block. */
+/**
+ * Streaming (pending) reasoning + content with a live cursor block.
+ * The content stream is markdown-rendered and carries the assistant speaker bar,
+ * so a live answer looks like the committed one.
+ */
 function pendingLines(
 	pending: PendingStream | undefined,
 	w: number,
 	showTs: boolean,
 	running: boolean,
+	collapsed: boolean,
 ): string[] {
 	if (!pending) return [];
-	const reasoning = clean(pending.reasoning ?? "").replace(/\s+/g, " ").trim();
-	const content = clean(pending.content ?? "");
-	if (!reasoning && !content && !running) return [];
+	const reasoning = singleLine(pending.reasoning ?? "");
+	const content = cleanMultiline(pending.content ?? "");
+	if (!reasoning && !content.trim() && !running) return [];
 
 	const gutterW = showTs ? TS_WIDTH : 0;
-	const gutter = " ".repeat(gutterW);
 	const out: string[] = [];
 
 	if (reasoning) {
-		const avail = Math.max(1, w - gutterW - 2);
-		const wrapped = wrapText(`… thinking: ${reasoning}`, avail);
-		for (const ln of wrapped) {
+		if (collapsed) {
+			// Folded: a single dim italic summary line instead of the whole block.
 			out.push(
 				renderSegs([
-					{ text: gutter + "  ", codes: [] },
-					{ text: ln, codes: [fg(244), ANSI.italic] },
+					{ text: " ".repeat(gutterW + 2), codes: [] },
+					{ text: `… thinking (${reasoning.length} chars)`, codes: [fg(244), ANSI.italic] },
 				]),
 			);
+		} else {
+			const avail = Math.max(1, w - gutterW - 2);
+			for (const ln of wrapText(`… thinking: ${reasoning}`, avail)) {
+				out.push(
+					renderSegs([
+						{ text: " ".repeat(gutterW + 2), codes: [] },
+						{ text: ln, codes: [fg(244), ANSI.italic] },
+					]),
+				);
+			}
 		}
 	}
 
-	if (content) {
-		const avail = Math.max(1, w - gutterW - 2 - 1); // room for the cursor block
-		const wrapped = wrapText(content, avail);
-		for (let i = 0; i < wrapped.length; i++) {
-			const segs: Seg[] = [];
+	if (content.trim()) {
+		// bar(2) + gutter + icon(2) + body + cursor(1) must fit exactly in `w`.
+		const mdW = Math.max(1, w - BAR_W - gutterW - 2 - 1);
+		const body = bodyFromMarkdown(content, mdW, [fg(255)]);
+		for (let i = 0; i < body.length; i++) {
+			const segs: Seg[] = [{ text: BAR, codes: SPEAKER_BAR.assistant }];
 			if (i === 0) {
-				segs.push({ text: gutter, codes: [] }, { text: "● ", codes: [ANSI.bold, fg(51)] });
+				segs.push({ text: " ".repeat(gutterW), codes: [] });
+				segs.push({ text: "● ", codes: [ANSI.bold, fg(51)] });
 			} else {
-				segs.push({ text: gutter + "  ", codes: [] });
+				segs.push({ text: " ".repeat(gutterW + 2), codes: [] });
 			}
-			segs.push({ text: wrapped[i]!, codes: [fg(255)] });
-			if (i === wrapped.length - 1) {
-				segs.push({ text: "▍", codes: [ANSI.bold, fg(213)] });
-			}
+			for (const s of body[i] ?? []) segs.push(s);
+			if (i === body.length - 1) segs.push({ text: STREAM_CURSOR, codes: [ANSI.bold, fg(213)] });
 			out.push(renderSegs(segs));
 		}
 	} else {
 		// Reasoning only, or waiting for the first token: show a cursor line.
 		out.push(
 			renderSegs([
-				{ text: gutter + "  ", codes: [] },
-				{ text: "▍", codes: [ANSI.bold, fg(213)] },
+				{ text: BAR, codes: SPEAKER_BAR.assistant },
+				{ text: " ".repeat(gutterW + 2), codes: [] },
+				{ text: STREAM_CURSOR, codes: [ANSI.bold, fg(213)] },
 			]),
 		);
 	}
@@ -509,6 +721,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	if (h <= 0) return [];
 	if (w <= 0) return Array.from({ length: h }, () => "");
 
+	const collapsed = state.collapsed === true;
 	const agentId = state.selectedAgentId;
 	const agent = agentId ? state.agents?.[agentId] : undefined;
 	const showTs = w >= 34;
@@ -517,12 +730,21 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 
 	const allLines: string[] = [];
 	if (agent) {
-		const entries = state.logs?.[agentId] ?? [];
+		const rawEntries = state.logs?.[agentId];
+		const entries = Array.isArray(rawEntries) ? rawEntries : [];
+		const ctx: EntryCtx = { w, showTs, collapsed };
+		let prevBucket: SpeakerBucket | null = null;
 		for (const entry of entries) {
-			if (!entry) continue;
-			allLines.push(...entryLines(entry, w, showTs));
+			if (!entry || typeof entry !== "object") continue;
+			const bucket = speakerBucket(entry);
+			// One blank line whenever the speaker changes; none inside a burst.
+			if (prevBucket !== null && bucket !== prevBucket) allLines.push("");
+			allLines.push(...entryLines(entry, ctx));
+			prevBucket = bucket;
 		}
-		allLines.push(...pendingLines(state.pending?.[agentId], w, showTs, agent.status === "running"));
+		allLines.push(
+			...pendingLines(state.pending?.[agentId], w, showTs, agent.status === "running", collapsed),
+		);
 	}
 
 	const chrome = h >= 4 ? 2 : 1;
@@ -531,6 +753,9 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const off = Math.min(scrollOffset, maxOffset);
 
 	// ---- Title row
+	const collapsedFull = paint(" ⌄ details collapsed (Ctrl+T) ", [ANSI.bold, fg(220)]);
+	const collapsedMid = paint(" ⌄ collapsed (Ctrl+T) ", [fg(220)]);
+	const collapsedShort = paint(" ⌄ collapsed ", [fg(220)]);
 	let title: string;
 	if (agent) {
 		const lc = layerColor(agent.layer);
@@ -547,16 +772,26 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(220)] });
 		}
 		const left = renderSegs(segs);
-		const rightFull = off > 0 ? paint(` ↑ ${off} more (PgDn) `, [ANSI.bold, fg(220)]) : paint(" (Tab: switch agent) ", [fg(240)]);
-		const rightShort = off > 0 ? paint(` ↑ ${off} more `, [ANSI.bold, fg(220)]) : paint(" (Tab ⇄) ", [fg(240)]);
-		title = titleSides(left, rightFull, rightShort, w);
+		const rights: string[] = [];
+		if (off > 0 && collapsed) {
+			rights.push(paint(` ↑ ${off} more · `, [ANSI.bold, fg(220)]) + collapsedShort);
+		}
+		if (off > 0) {
+			rights.push(paint(` ↑ ${off} more (PgDn) `, [ANSI.bold, fg(220)]));
+			rights.push(paint(` ↑ ${off} more `, [ANSI.bold, fg(220)]));
+		}
+		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
+		rights.push(paint(" (Tab: switch agent) ", [fg(240)]), paint(" (Tab ⇄) ", [fg(240)]));
+		title = titleWithRights(left, rights, w);
 	} else {
 		const left = renderSegs([
 			{ text: "▸ ", codes: [ANSI.bold, fg(245)] },
 			{ text: "(no agent selected)", codes: [ANSI.bold, fg(245)] },
 		]);
-		const rightFull = paint(" (Tab: switch agent) ", [fg(240)]);
-		title = titleSides(left, rightFull, paint(" (Tab ⇄) ", [fg(240)]), w);
+		const rights: string[] = [];
+		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
+		rights.push(paint(" (Tab: switch agent) ", [fg(240)]), paint(" (Tab ⇄) ", [fg(240)]));
+		title = titleWithRights(left, rights, w);
 	}
 
 	const rows: string[] = [fitLine(title, w)];
@@ -566,7 +801,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const view: string[] = [];
 	if (!agent) {
 		view.push(renderSegs([{ text: "  ", codes: [] }, { text: "No agent selected.", codes: [fg(245)] }]));
-		for (const l of wrapText("Press Tab to pick an agent from the tree.", Math.max(1, w - 2))) {
+		for (const l of wrapText("Press Tab to pick an agent on the map.", Math.max(1, w - 2))) {
 			view.push(renderSegs([{ text: "  ", codes: [] }, { text: l, codes: [fg(240)] }]));
 		}
 	} else if (allLines.length === 0) {
@@ -589,7 +824,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 }
 
 // ---------------------------------------------------------------------------
-// Right pane: AGENT TREE / LIVE LINKS / ROUND TABLE
+// Right pane: AGENT MAP / ROUND TABLE
 // ---------------------------------------------------------------------------
 
 function sectionHeader(title: string, right: string | null, w: number, color: number): string {
@@ -609,100 +844,64 @@ function sectionHeader(title: string, right: string | null, w: number, color: nu
 	return fitLine(left + (lineLen > 0 ? " " + mid : ""), w);
 }
 
-/** Style one AGENT TREE row (connectors, layer chip+name, status, peer ⇄, task). */
-function styleTreeRow(
-	state: ClientState,
-	row: TreeRow,
-	w: number,
-	talkingPeers: Record<string, string[]>,
-): string {
-	const agent = state.agents?.[row.agentId];
-	const selected = row.agentId === state.selectedAgentId;
-	const talking = row.talking;
-	const base = selected ? bg(236) : talking ? bg(235) : "";
-	const lc = layerColor(row.layer);
-	const st = agent?.status ?? row.status;
-
-	const segs: Seg[] = [
-		{ text: selected ? "▸ " : "  ", codes: selected ? [ANSI.bold, fg(213)] : [] },
-	];
-	if (row.prefix) segs.push({ text: row.prefix, codes: [fg(selected ? 250 : 240)] });
-	segs.push({ text: `[L${row.layer}]`, codes: [fg(lc), ...(selected ? [ANSI.bold] : [])] });
-	segs.push({ text: ` ${clean(row.name)}`, codes: [ANSI.bold, fg(selected ? 231 : lc)] });
-	segs.push({ text: "  ", codes: [] });
-	segs.push({ text: statusGlyph(st, state.tick), codes: [ANSI.bold, fg(statusColor(st))] });
-	segs.push({ text: ` ${statusLabel(st)}`, codes: [fg(statusColor(st))] });
-
-	const peers = talkingPeers[row.agentId] ?? [];
-	if (peers.length) {
-		segs.push({ text: `  ⇄ ${peers.join(", ")}`, codes: [ANSI.bold, fg(215)] });
+/** Map a `MapSpan` role onto ANSI codes (selection-aware). */
+function mapSpanCodes(span: MapSpan, selected: boolean): string[] {
+	const layer = typeof span?.layer === "number" && Number.isFinite(span.layer) ? span.layer : 0;
+	switch (span?.role) {
+		case "prefix":
+			return [fg(selected ? 250 : 240)];
+		case "layer":
+			return [fg(layerColor(layer))];
+		case "name":
+			return [ANSI.bold, fg(selected ? 231 : layerColor(layer))];
+		case "status":
+			return [ANSI.bold, fg(statusColor(span.status ?? "idle"))];
+		case "wire":
+			return [fg(240)];
+		case "dot":
+			return span.text === "⇄" ? [ANSI.bold, fg(215)] : [ANSI.bold, fg(213)];
+		case "peer":
+			return [ANSI.bold, fg(215)];
+		case "task":
+			return [fg(243), ANSI.italic];
+		case "sep":
+		case "pad":
+		default:
+			return [];
 	}
-
-	const task = clean(agent?.task ?? "").replace(/\s+/g, " ").trim();
-	if (task) {
-		const maxTask = Math.max(6, Math.min(28, w - 32));
-		const snippet = oneLine(task, maxTask);
-		if (snippet) segs.push({ text: `  — ${snippet}`, codes: [fg(243), ANSI.italic] });
-	}
-
-	return fitLine(renderSegs(segs, base), w);
 }
 
-/** One LIVE LINKS row: `NameA[L1] ━━●━⇄━ NameB[L2]  "preview"` with a moving dot. */
-function linkLine(link: LinkState, w: number, tick: number): string {
-	const nameA = clean(link.aName ?? "?");
-	const nameB = clean(link.bName ?? "?");
-	const la = Number.isFinite(link.aLayer) ? Math.floor(link.aLayer) : 0;
-	const lb = Number.isFinite(link.bLayer) ? Math.floor(link.bLayer) : 0;
-
-	let wireLen = w >= 50 ? 11 : w >= 40 ? 9 : w >= 32 ? 7 : 5;
-	let showChips = true;
-	const overhead = () => 2 + wireLen + (showChips ? 8 : 0);
-	if (w - overhead() < 4) {
-		wireLen = 5;
-		if (w - overhead() < 4) showChips = false;
-	}
-	const budget = Math.max(2, w - overhead());
-	const each = Math.max(2, Math.min(12, Math.floor(budget / 2)));
-	const labelA = truncatePlain(nameA, Math.min(plainWidth(nameA), each));
-	const labelB = truncatePlain(nameB, Math.min(plainWidth(nameB), each));
-	const chipA = showChips ? `[L${la}]` : "";
-	const chipB = showChips ? `[L${lb}]` : "";
-	const baseW =
-		plainWidth(labelA) + plainWidth(chipA) + plainWidth(labelB) + plainWidth(chipB) + 2 + wireLen;
-	const previewW = w - baseW - 4; // 2 spaces + 2 quotes
-
-	// Animated dot: moves from sender toward receiver as tick increases.
-	const mid = Math.floor(wireLen / 2);
-	const movable = wireLen - 1; // even (4, 6, 8, 10)
-	const offset = hashStr(String(link.key ?? `${link.aId}|${link.bId}`)) % movable;
-	const step = mod(tick, movable);
-	const shifted = (step + offset) % movable;
-	const dirIdx = link.lastFrom === "b" ? movable - 1 - shifted : shifted;
-	const dotPos = dirIdx < mid ? dirIdx : dirIdx + 1;
-
+/**
+ * Colour one `MapRow`. Selection highlights the whole row (bg 236) and marks it
+ * with a `▸ ` in place of the leading two-column pad; talking rows get bg 235.
+ */
+function mapRowLine(row: MapRow, w: number): string {
+	const selected = row?.selected === true;
+	const base = selected ? bg(236) : row?.talking ? bg(235) : "";
+	const spans = Array.isArray(row?.spans) ? row.spans : [];
 	const segs: Seg[] = [];
-	segs.push({ text: labelA, codes: [ANSI.bold, fg(layerColor(la))] });
-	if (chipA) segs.push({ text: chipA, codes: [fg(242)] });
-	segs.push({ text: " ", codes: [] });
-	for (let i = 0; i < wireLen; i++) {
-		if (i === dotPos) {
-			segs.push({ text: "●", codes: [ANSI.bold, fg(213)] });
-		} else if (i === mid) {
-			segs.push({ text: "⇄", codes: [ANSI.bold, fg(215)] });
+	for (const span of spans) {
+		if (!span || typeof span.text !== "string" || span.text === "") continue;
+		segs.push({ text: span.text, codes: mapSpanCodes(span, selected) });
+	}
+
+	// The map layout does not carry the selection marker itself: put `▸ ` in the
+	// leading two-column pad (same width), or prepend it if there is no pad.
+	let alreadyMarked = false;
+	try {
+		alreadyMarked = mapRowText(row).trimStart().startsWith("▸");
+	} catch {
+		alreadyMarked = false;
+	}
+	if (selected && !alreadyMarked) {
+		const first = segs[0];
+		if (first && plainWidth(first.text) === 2 && first.text.trim() === "") {
+			segs[0] = { text: "▸ ", codes: [ANSI.bold, fg(213)] };
 		} else {
-			segs.push({ text: "━", codes: [fg(240)] });
+			segs.unshift({ text: "▸ ", codes: [ANSI.bold, fg(213)] });
 		}
 	}
-	segs.push({ text: " ", codes: [] });
-	segs.push({ text: labelB, codes: [ANSI.bold, fg(layerColor(lb))] });
-	if (chipB) segs.push({ text: chipB, codes: [fg(242)] });
-
-	if (previewW >= 3) {
-		const pv = oneLine(clean(link.preview ?? ""), previewW);
-		if (pv) segs.push({ text: `  "${pv}"`, codes: [fg(245), ANSI.italic] });
-	}
-	return fitLine(renderSegs(segs), w);
+	return fitLine(renderSegs(segs, base), w);
 }
 
 /** One ROUND TABLE row: `HH:MM A[L1] → B[L2]: preview`. */
@@ -737,150 +936,84 @@ function wireLine(msg: WireMessage, w: number): string {
 }
 
 interface RightAlloc {
-	treeH: number;
-	linksH: number;
+	mapH: number;
 	wireH: number;
 }
 
-/** Split the right-pane rows between the tree, links and round-table sections. */
-function allocateRight(h: number, treeN: number, linkN: number, wireN: number): RightAlloc {
-	if (h <= 0) return { treeH: 0, linksH: 0, wireH: 0 };
-	const hasL = linkN > 0;
+/**
+ * Split the right-pane rows between the AGENT MAP (the lion's share) and the
+ * bottom-anchored ROUND TABLE. The map keeps every row the table does not need,
+ * so the round table always hugs the bottom edge of the pane.
+ */
+function allocateRight(h: number, mapN: number, wireN: number): RightAlloc {
+	if (h <= 0) return { mapH: 0, wireH: 0 };
 	const hasW = wireN > 0;
-	const linksMin = hasL ? 2 : 0;
+	const wantWire = hasW ? 1 + wireN : h >= 12 ? 2 : 0;
 	const wireMin = hasW ? (wireN >= 2 ? 3 : 2) : 0;
-	const treeMin = 2;
+	const mapMin = 2;
 
-	let treeCap = Math.ceil(h * 0.58);
-	if (hasL || hasW) treeCap = Math.min(treeCap, h - linksMin - wireMin);
-	const treeH = Math.max(Math.min(h, 1), Math.min(1 + Math.max(treeN, 1), Math.max(Math.min(h, treeMin), treeCap)));
-	let rem = h - treeH;
-
-	let linksH = 0;
-	if (hasL) {
-		const reserve = Math.min(wireMin, Math.max(0, rem - 2));
-		linksH = Math.min(1 + linkN, Math.min(rem, Math.max(2, rem - reserve)));
-	} else if (rem >= 2 && h >= 12) {
-		linksH = 2;
-	}
-	rem -= linksH;
+	if (h <= mapMin) return { mapH: h, wireH: 0 };
 
 	let wireH = 0;
-	if (hasW) {
-		wireH = Math.min(1 + wireN, Math.max(0, rem));
-	} else if (rem >= 2 && h >= 12) {
-		wireH = Math.min(2, rem);
+	if (wantWire > 0) {
+		// The round table never takes more than 40% of the pane.
+		const cap = Math.max(wireMin, Math.floor(h * 0.4));
+		wireH = Math.min(wantWire, cap, Math.max(0, h - mapMin));
+		if (wireH < wireMin) wireH = Math.min(wireMin, Math.max(0, h - mapMin));
 	}
-	rem -= wireH;
-
-	const wantTree = 1 + Math.max(treeN, 1);
-	const wantLinks = hasL ? 1 + linkN : h >= 12 ? 2 : 0;
-	const wantWire = hasW ? 1 + wireN : h >= 12 ? 2 : 0;
-
-	const leftoverOrder: Array<"tree" | "wire" | "links"> = ["tree", "wire", "links"];
-	let tH = treeH;
-	let wH = wireH;
-	let lH = linksH;
-	for (const key of leftoverOrder) {
-		if (rem <= 0) break;
-		if (key === "tree") {
-			const add = Math.min(rem, Math.max(0, wantTree - tH));
-			tH += add;
-			rem -= add;
-		} else if (key === "wire") {
-			const add = Math.min(rem, Math.max(0, wantWire - wH));
-			wH += add;
-			rem -= add;
-		} else {
-			const add = Math.min(rem, Math.max(0, wantLinks - lH));
-			lH += add;
-			rem -= add;
-		}
-	}
-
-	// A section header without any content row looks broken; drop it instead.
-	if (lH === 1) lH = 0;
-	if (wH === 1) wH = 0;
-	return { treeH: tH, linksH: lH, wireH: wH };
+	wireH = Math.max(0, Math.min(wireH, Math.max(0, h - mapMin)));
+	// A section header without any content row looks broken: drop the table then.
+	if (wireH === 1) wireH = 0;
+	const mapH = h - wireH;
+	return { mapH, wireH };
 }
 
 function renderRightPane(state: ClientState, w: number, h: number): string[] {
 	if (h <= 0) return [];
 	if (w <= 0) return Array.from({ length: h }, () => "");
 
-	const agents = Object.values(state.agents ?? {});
+	const agents = Object.values(state.agents ?? {}).filter((a) => a && typeof a === "object");
 	const rootId = state.session?.rootAgentId ?? "";
-	const linksAll = Object.values(state.links ?? {}).filter(Boolean);
+	const links = Object.values(state.links ?? {}).filter(Boolean);
 
-	// talkingPeers: agentId -> names of peers it is talking with (both directions).
-	const talkingPeers: Record<string, string[]> = {};
-	for (const link of linksAll) {
-		const aName = clean(link.bName ?? "?");
-		const bName = clean(link.aName ?? "?");
-		if (link.aId) (talkingPeers[link.aId] ??= []).push(aName);
-		if (link.bId) (talkingPeers[link.bId] ??= []).push(bName);
-	}
-
-	const maxTask = Math.max(6, Math.min(28, w - 32));
-	const treeRows = renderTreeRows(agents, rootId, {
-		talkingPeers,
-		showTask: true,
-		maxTask,
-		tick: state.tick,
-	});
-
-	const links = [...linksAll].sort(
-		(a, b) => (b.lastTs ?? 0) - (a.lastTs ?? 0) || String(a.key ?? "").localeCompare(String(b.key ?? "")),
-	);
-	const wire = [...(state.wire ?? [])]
+	const wire = [...(Array.isArray(state.wire) ? state.wire : [])]
 		.filter(Boolean)
 		.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0) || String(a.id ?? "").localeCompare(String(b.id ?? "")));
 
-	const { treeH, linksH, wireH } = allocateRight(h, treeRows.length, links.length, wire.length);
-	const treeOut: string[] = [];
-	const linksOut: string[] = [];
+	const { mapH, wireH } = allocateRight(h, agents.length, wire.length);
+	const mapOut: string[] = [];
 	const wireOut: string[] = [];
 
-	// ---- AGENT TREE (top)
-	if (treeH >= 1) {
-		const contentH = Math.max(0, treeH - 1);
-		let start = 0;
-		let visible: TreeRow[] = [];
-		if (treeRows.length > 0 && contentH > 0) {
-			if (treeRows.length > contentH) {
-				const selIdx = treeRows.findIndex((r) => r.agentId === state.selectedAgentId);
-				if (selIdx >= 0) start = selIdx - Math.floor(contentH / 2);
-				start = Math.max(0, Math.min(start, treeRows.length - contentH));
-			}
-			visible = treeRows.slice(start, start + contentH);
-		}
-		const windowed = treeRows.length > contentH && contentH > 0;
-		const rightText = windowed
-			? `${start + 1}-${start + visible.length}/${treeRows.length}`
-			: `${treeRows.length} agent${treeRows.length === 1 ? "" : "s"}`;
-		treeOut.push(sectionHeader("AGENT TREE", rightText, w, 51));
+	// ---- AGENT MAP (top)
+	if (mapH >= 1) {
+		const contentH = Math.max(0, mapH - 1);
+		const agentsN = agents.length;
+		const linksN = links.length;
+		const rightText = `${agentsN} agent${agentsN === 1 ? "" : "s"} · ${linksN} link${linksN === 1 ? "" : "s"}`;
+		mapOut.push(sectionHeader("AGENT MAP", rightText, w, 51));
 		if (contentH > 0) {
-			if (visible.length === 0) {
-				treeOut.push(fitLine(paint("  (no agents)", [fg(240), ANSI.italic]), w));
+			if (agentsN === 0) {
+				mapOut.push(fitLine(paint("  (no agents)", [fg(240), ANSI.italic]), w));
+				for (let i = 1; i < contentH; i++) mapOut.push(fitLine("", w));
 			} else {
-				for (const row of visible) treeOut.push(styleTreeRow(state, row, w, talkingPeers));
-			}
-		}
-	}
-
-	// ---- LIVE LINKS (just above the round table)
-	if (linksH >= 1) {
-		const active = links.length > 0 ? `${links.length} active` : "idle";
-		linksOut.push(sectionHeader("LIVE LINKS", active, w, 215));
-		const rows = Math.max(0, linksH - 1);
-		if (rows > 0) {
-			if (links.length === 0) {
-				linksOut.push(fitLine(paint("  (no active links)", [fg(240), ANSI.italic]), w));
-				for (let i = 1; i < rows; i++) linksOut.push(fitLine("", w));
-			} else {
-				const shown = links.slice(0, rows);
-				for (const link of shown) linksOut.push(linkLine(link, w, state.tick));
-				for (let i = shown.length; i < rows; i++) linksOut.push(fitLine("", w));
+				let rows: MapRow[] = [];
+				try {
+					rows = renderAgentMap({
+						width: w,
+						height: contentH,
+						tick: Number.isFinite(state.tick) ? state.tick : 0,
+						selectedAgentId: String(state.selectedAgentId ?? ""),
+						rootAgentId: rootId,
+						showTask: true,
+						links,
+						agents,
+					});
+				} catch {
+					rows = [];
+				}
+				const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
+				for (const row of shown) mapOut.push(mapRowLine(row, w));
+				for (let i = shown.length; i < contentH; i++) mapOut.push(fitLine("", w));
 			}
 		}
 	}
@@ -902,13 +1035,12 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 		}
 	}
 
-	// Any spare vertical room becomes a gap between the tree and the activity sections,
-	// so LIVE LINKS + ROUND TABLE hug the bottom of the pane.
-	const used = treeOut.length + linksOut.length + wireOut.length;
+	// Any spare vertical room becomes a gap between the map and the round table,
+	// so the table keeps hugging the bottom of the pane.
+	const used = mapOut.length + wireOut.length;
 	const gap = Math.max(0, h - used);
-	const out: string[] = [...treeOut];
+	const out: string[] = [...mapOut];
 	for (let i = 0; i < gap; i++) out.push(fitLine("", w));
-	for (const l of linksOut) out.push(l);
 	for (const l of wireOut) out.push(l);
 	while (out.length < h) out.push(fitLine("", w));
 	return out.slice(0, h);
@@ -922,17 +1054,48 @@ function renderRule(W: number): string {
 	return fitLine(paint("─".repeat(W), [fg(238)]), W);
 }
 
-function renderInput(state: ClientState, W: number): string {
-	if (W <= 0) return "";
-	const prompt = paint("> ", [ANSI.bold, fg(213)]);
-	const cursor = paint("█", [ANSI.bold, state.connected ? fg(213) : fg(203)]);
-	if (W === 1) return fitLine(paint(">", [ANSI.bold, fg(213)]), W);
-	if (W === 2) return fitLine(prompt + cursor, W);
-	const inputW = W - 3;
+/**
+ * Render the input box as 1..`INPUT_MAX_LINES` wrapped lines. The prompt `"> "`
+ * (3 columns) sits on the first shown line, continuation lines are indented by
+ * 3 spaces and the cursor block `█` follows the last character of the last
+ * line. When the wrapped input is taller than the cap, the TAIL is shown so the
+ * caret is always visible.
+ */
+export function renderInputLines(state: ClientState, W: number): string[] {
+	if (W <= 0) return [""];
+	const promptCodes = [ANSI.bold, fg(213)];
+	const cursorCodes = [ANSI.bold, state.connected ? fg(213) : fg(203)];
+	const prompt = paint("> ", promptCodes);
+	const cursor = paint(INPUT_CURSOR, cursorCodes);
+	if (W === 1) return [fitLine(paint(">", promptCodes), W)];
+	if (W === 2) return [fitLine(prompt + cursor, W)];
+	if (W === 3) return [fitLine(prompt + cursor, W)];
+
+	const inputW = Math.max(1, W - INPUT_PROMPT_W);
 	const raw = cleanInput(state.input ?? "");
-	const shown = tailByWidth(raw, inputW);
-	const line = prompt + (shown ? paint(shown, [fg(255)]) : "") + cursor;
-	return fitLine(line, W);
+	const wrapped = wrapText(raw, inputW);
+	const shown = wrapped.length > INPUT_MAX_LINES ? wrapped.slice(wrapped.length - INPUT_MAX_LINES) : wrapped.slice();
+
+	const out: string[] = [];
+	for (let i = 0; i < shown.length; i++) {
+		const textPart = shown[i] ?? "";
+		const last = i === shown.length - 1;
+		const segs: Seg[] = [];
+		if (i === 0) segs.push({ text: "> ", codes: promptCodes });
+		else segs.push({ text: " ".repeat(INPUT_PROMPT_W), codes: [] });
+		if (last) {
+			// The cursor block needs one free column after the last character.
+			let body = textPart;
+			if (plainWidth(body) + 1 > inputW) body = truncatePlain(body, Math.max(0, inputW - 1), "");
+			if (body) segs.push({ text: body, codes: [fg(255)] });
+			segs.push({ text: INPUT_CURSOR, codes: cursorCodes });
+		} else if (textPart) {
+			segs.push({ text: textPart, codes: [fg(255)] });
+		}
+		out.push(fitLine(renderSegs(segs), W));
+	}
+	if (out.length === 0) out.push(fitLine(prompt + cursor, W));
+	return out;
 }
 
 function renderFooter(state: ClientState, W: number): string {
@@ -970,6 +1133,8 @@ function renderFooter(state: ClientState, W: number): string {
 		{ text: " · ", codes: [fg(242)] },
 		{ text: "/help", codes: [ANSI.bold, fg(250)] },
 		{ text: " · ", codes: [fg(242)] },
+		{ text: "^T", codes: [ANSI.bold, fg(250)] },
+		{ text: " details · ", codes: [fg(242)] },
 		{ text: "^C", codes: [ANSI.bold, fg(250)] },
 		{ text: " quit ", codes: [fg(242)] },
 	]);
@@ -1093,43 +1258,55 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const H = Math.max(0, Math.floor(Number.isFinite(height) ? height : 24));
 	if (H <= 0) return "";
 
+	const inputLines = renderInputLines(state, W);
+	// Degenerate tiny heights show only the newest (cursor-bearing) input line.
+	const tailInput = inputLines[inputLines.length - 1] ?? fitLine("", W);
+
 	const lines: string[] = [renderHeader(state, W)];
 	if (H === 1) return lines.join("\n");
 	if (H === 2) {
-		lines.push(renderInput(state, W));
+		lines.push(tailInput);
 		return lines.join("\n");
 	}
 	if (H === 3) {
-		lines.push(renderInput(state, W));
+		lines.push(tailInput);
 		lines.push(renderFooter(state, W));
 		return lines.join("\n");
 	}
 	if (H === 4) {
 		lines.push(renderRule(W));
-		lines.push(renderInput(state, W));
+		lines.push(tailInput);
 		lines.push(renderFooter(state, W));
 		return lines.join("\n");
 	}
+
+	// ---- vertical budget: header(1) + rule(1) + footer(1) + input + palette + body
+	const chromeH = 3;
+	// The wrapped input may take up to INPUT_MAX_LINES rows, but always leave at
+	// least one body row for the panes.
+	const inputH = Math.max(1, Math.min(inputLines.length, Math.max(1, H - chromeH - 1)));
+	const shownInput = inputLines.slice(inputLines.length - inputH);
 
 	// Slash-command palette sits directly above the input line, reducing body height.
 	let paletteH = 0;
 	if (state.palette && H >= 10) {
 		const itemCount = Array.isArray(state.palette.items) ? state.palette.items.length : 0;
 		const wanted = 1 + Math.max(1, itemCount);
-		// Show the whole command list when there is room (up to 11 rows); otherwise scroll.
-		const maxPal = Math.max(2, Math.min(12, H - 8));
+		// Show the whole command list when there is room (up to 12 rows); otherwise scroll.
+		const maxPal = Math.max(2, Math.min(12, H - chromeH - inputH - 2));
 		paletteH = Math.min(wanted, maxPal);
 	}
-	const bodyH = H - 4 - paletteH;
+	const bodyH = Math.max(0, H - chromeH - inputH - paletteH);
+
 	if (W < 30) {
-		// Very narrow terminal: stack the tree/links/table above the conversation.
+		// Very narrow terminal: stack the map pane above the conversation.
 		const rightH = bodyH >= 2 ? Math.max(1, Math.floor(bodyH * 0.55)) : 0;
 		const leftH = bodyH - rightH;
 		for (const l of renderRightPane(state, W, rightH)) lines.push(l);
 		for (const l of renderConversationPane(state, W, leftH)) lines.push(l);
 	} else {
-		const leftW = Math.floor(W * 0.44);
-		const rightW = W - 1 - leftW;
+		const leftW = Math.max(1, Math.floor(W * CONVERSATION_SPLIT));
+		const rightW = Math.max(1, W - 1 - leftW);
 		const left = renderConversationPane(state, leftW, bodyH);
 		const right = renderRightPane(state, rightW, bodyH);
 		const divider = paint("│", [fg(238)]);
@@ -1144,7 +1321,10 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 		for (const l of renderCommandPalette(state, W, paletteH)) lines.push(l);
 	}
 	lines.push(renderRule(W));
-	lines.push(renderInput(state, W));
+	for (const l of shownInput) lines.push(l);
 	lines.push(renderFooter(state, W));
-	return lines.join("\n");
+
+	// Safety net: guarantees exactly `H` lines and exact widths at every size.
+	while (lines.length < H) lines.push(fitLine("", W));
+	return lines.slice(0, H).join("\n");
 }

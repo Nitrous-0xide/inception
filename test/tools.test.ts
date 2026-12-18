@@ -45,17 +45,102 @@ afterEach(() => {
 const bashMissingOnWindows = process.platform === "win32" && !Bun.which("bash");
 const bashTest = test.skipIf(bashMissingOnWindows);
 
-/** Path spellings a shell might print for `p` (Git Bash uses MSYS `/c/...` paths). */
+/**
+ * Path spellings a shell might print for `p`.
+ *
+ * On Windows the *same* directory can surface as a native path
+ * (`C:\Users\...\Temp\x`), a forward-slash path, an MSYS path
+ * (`/c/Users/.../Temp/x`), a Cygwin path (`/cygdrive/c/.../Temp/x`), or — when it
+ * lives under the temp dir — the bare MSYS alias `/tmp/x` that Git Bash's `pwd`
+ * prints. Conversely `os.tmpdir()` can itself come back as `/tmp`, so the real
+ * temp directory from the environment is resolved as well.
+ *
+ * The helper is intentionally additive (strictly more permissive): every
+ * spelling is kept, so the calling test still genuinely checks that the child
+ * process ran in the expected directory rather than in some other one.
+ */
 function pathVariants(p: string): string[] {
-	const variants = [p];
-	if (process.platform === "win32") {
-		const fwd = p.replace(/\\/g, "/");
-		variants.push(fwd);
-		const m = /^([A-Za-z]):\/(.*)$/.exec(fwd);
-		if (m) variants.push(`/${m[1].toLowerCase()}/${m[2]}`);
-	}
-	return variants;
+	const variants = new Set<string>();
+
+	// Spellings of one literal path (no cross-mapping between roots).
+	const addShapes = (raw: string): void => {
+		if (!raw) return;
+		variants.add(raw);
+		const fwd = raw.replace(/\\/g, "/");
+		variants.add(fwd);
+		const addWindows = (letter: string, rest: string): void => {
+			const lower = letter.toLowerCase();
+			variants.add(`/${lower}/${rest}`);
+			variants.add(`/cygdrive/${lower}/${rest}`);
+			const win = `${letter.toUpperCase()}:/${rest}`;
+			variants.add(win);
+			variants.add(win.replace(/\//g, "\\"));
+		};
+		const drive = /^([A-Za-z]):\/(.*)$/.exec(fwd);
+		if (drive) addWindows(drive[1], drive[2]);
+		const msys = /^\/([A-Za-z])\/(.*)$/.exec(fwd);
+		if (msys) addWindows(msys[1], msys[2]);
+		const cyg = /^\/cygdrive\/([A-Za-z])\/(.*)$/.exec(fwd);
+		if (cyg) addWindows(cyg[1], cyg[2]);
+	};
+
+	// Every directory a shell may spell as `/tmp`.
+	const tempRoots = [tmpdir(), process.env.TEMP, process.env.TMP, process.env.TMPDIR]
+		.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+		.map((d) => d.replace(/\\/g, "/").replace(/\/+$/, ""));
+
+	const addAll = (raw: string): void => {
+		addShapes(raw);
+		const fwd = raw.replace(/\\/g, "/");
+		for (const root of tempRoots) {
+			// <tempRoot>/... -> /tmp/...  (what Git Bash's `pwd` prints for the temp dir)
+			if (fwd === root || fwd.startsWith(`${root}/`)) addShapes(`/tmp${fwd.slice(root.length)}`);
+		}
+		// /tmp/... -> <tempRoot>/...  (os.tmpdir() already reported in MSYS form)
+		if (fwd === "/tmp" || fwd.startsWith("/tmp/")) {
+			for (const root of tempRoots) addShapes(`${root}${fwd.slice("/tmp".length)}`);
+		}
+	};
+
+	if (process.platform === "win32") addAll(p);
+	else variants.add(p);
+
+	return [...variants];
 }
+
+describe("pathVariants", () => {
+	// Git Bash's `pwd` prints the temp dir as /tmp/... while os.tmpdir() may report
+	// either "C:\\Users\\...\\Temp" or "/tmp" depending on the runtime. The helper
+	// must cover both directions or the execCustomTool / execShell cwd assertions
+	// can never match on Windows (see the comment on pathVariants above).
+	const winOnly = process.platform === "win32" ? test : test.skip;
+
+	test("keeps the literal spelling and does not invent unrelated paths", () => {
+		const p = process.platform === "win32" ? "C:\\data\\proj" : "/data/proj";
+		expect(pathVariants(p)).toContain(p);
+		expect(pathVariants(p)).not.toContain("/tmp/some-other-place");
+	});
+
+	winOnly("covers the MSYS and Cygwin spellings of a drive path", () => {
+		const variants = pathVariants("C:\\data\\proj");
+		expect(variants).toContain("C:/data/proj");
+		expect(variants).toContain("/c/data/proj");
+		expect(variants).toContain("/cygdrive/c/data/proj");
+		expect(variants).not.toContain("/c/data/other");
+	});
+
+	winOnly("aliases the temp dir to /tmp in both directions", () => {
+		const realTemp = (process.env.TEMP || process.env.TMP || "C:\\Temp")
+			.replace(/\\/g, "/")
+			.replace(/\/+$/, "");
+		const fromWindows = pathVariants(`${realTemp}/inception-probe/work`);
+		expect(fromWindows).toContain("/tmp/inception-probe/work");
+		expect(fromWindows).not.toContain("/tmp/inception-other/work");
+		const fromMsys = pathVariants("/tmp/inception-probe/work");
+		expect(fromMsys).toContain(`${realTemp}/inception-probe/work`);
+		expect(fromMsys).toContain("/c" + realTemp.replace(/^[A-Za-z]:/, "") + "/inception-probe/work");
+	});
+});
 
 describe("resolveToolPath", () => {
 	test("resolves relative, absolute and tilde paths", () => {
