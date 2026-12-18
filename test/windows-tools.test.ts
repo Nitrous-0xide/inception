@@ -57,14 +57,16 @@ describe("buildShellCommand", () => {
 
 	test("win32 defaults to Windows PowerShell with -EncodedCommand", () => {
 		const argv = buildShellCommand("Get-ChildItem", "win32", {});
-		expect(argv.slice(0, 5)).toEqual([
+		expect(argv.slice(0, 7)).toEqual([
 			"powershell.exe",
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
+			"-WindowStyle",
+			"Hidden",
 			"-EncodedCommand",
 		]);
-		const decoded = Buffer.from(argv[5], "base64").toString("utf16le");
+		const decoded = Buffer.from(argv[7], "base64").toString("utf16le");
 		expect(decoded).toContain("Get-ChildItem");
 		expect(decoded).toContain("[Console]::OutputEncoding");
 	});
@@ -85,23 +87,27 @@ describe("buildShellCommand", () => {
 			"dir",
 		]);
 		const pwsh = buildShellCommand("ls", "win32", { INCEPTION_SHELL: "pwsh" });
-		expect(pwsh.slice(0, 5)).toEqual([
+		expect(pwsh.slice(0, 7)).toEqual([
 			"pwsh.exe",
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
+			"-WindowStyle",
+			"Hidden",
 			"-EncodedCommand",
 		]);
-		expect(Buffer.from(pwsh[5], "base64").toString("utf16le")).toContain("ls");
+		expect(Buffer.from(pwsh[7], "base64").toString("utf16le")).toContain("ls");
 		const ps = buildShellCommand("ls", "win32", { INCEPTION_SHELL: "powershell.exe" });
-		expect(ps.slice(0, 5)).toEqual([
+		expect(ps.slice(0, 7)).toEqual([
 			"powershell.exe",
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
+			"-WindowStyle",
+			"Hidden",
 			"-EncodedCommand",
 		]);
-		expect(Buffer.from(ps[5], "base64").toString("utf16le")).toContain("ls");
+		expect(Buffer.from(ps[7], "base64").toString("utf16le")).toContain("ls");
 		expect(buildShellCommand("ls", "win32", { INCEPTION_SHELL: "bash" })).toEqual([
 			"bash",
 			"-lc",
@@ -148,6 +154,8 @@ describe("buildInterpreterCommand", () => {
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
+			"-WindowStyle",
+			"Hidden",
 			"-File",
 			"C:\\t\\a.ps1",
 		]);
@@ -160,6 +168,8 @@ describe("buildInterpreterCommand", () => {
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
+			"-WindowStyle",
+			"Hidden",
 			"-File",
 			"C:\\t\\a.ps1",
 		]);
@@ -168,6 +178,8 @@ describe("buildInterpreterCommand", () => {
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
+			"-WindowStyle",
+			"Hidden",
 			"-File",
 			"C:\\t\\a.ps1",
 		]);
@@ -182,7 +194,16 @@ describe("buildInterpreterCommand", () => {
 		fakeBin(binDir, "pwsh");
 		expect(
 			buildInterpreterCommand(tool("powershell", "/a/b.ps1"), "linux", { PATH: binDir }),
-		).toEqual(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", "/a/b.ps1"]);
+		).toEqual([
+			"pwsh",
+			"-NoLogo",
+			"-NoProfile",
+			"-NonInteractive",
+			"-WindowStyle",
+			"Hidden",
+			"-File",
+			"/a/b.ps1",
+		]);
 	});
 
 	test("bash on win32 errors when no bash is available, accepts when present or overridden", () => {

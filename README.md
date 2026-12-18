@@ -55,7 +55,7 @@ curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/i
 
 - Installs `/usr/local/bin/inception` (plus a `/usr/bin/inception` symlink so even minimal `PATH`s find it).
 - Detects `x86_64` → `inception-linux-x64`, `aarch64` → `inception-linux-arm64`.
-- Optional env overrides: `INCEPTION_VERSION=v0.1.2`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
+- Optional env overrides: `INCEPTION_VERSION=v0.1.3`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
 
 ### Windows (PowerShell 5.1+)
 

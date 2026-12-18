@@ -840,6 +840,7 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	state.palette = null;
 	if (!text) return false;
 
+	const now = () => (ctx.now ? ctx.now() : Date.now());
 	let exitRequested = false;
 	const wrapped: DispatchContext = ctx.requestExit
 		? {
@@ -854,6 +855,15 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	if (text.startsWith("/")) {
 		const handled = await dispatchSlashCommand(wrapped, text);
 		if (handled) return exitRequested;
+		// Anything starting with "/" is a command attempt, never a prompt to TO.
+		const cmd = text.split(/\s+/)[0] || "/";
+		setBanner(
+			state,
+			"error",
+			`Unknown command ${cmd} — type / for the command list (message not sent)`,
+			now(),
+		);
+		return false;
 	}
 
 	// Normal prompt → TO. Clear input, select TO, scroll to bottom.
@@ -865,7 +875,6 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	}
 	state.scrollOffset = 0;
 
-	const now = () => (ctx.now ? ctx.now() : Date.now());
 	try {
 		const res: any = await ctx.client.call("session.prompt", { sessionId: ctx.sessionId, text });
 		if (res && typeof res === "object" && (res.ok === false || res.error)) {

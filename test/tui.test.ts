@@ -829,14 +829,21 @@ describe("slash command dispatch", () => {
 		expect(client.calls).toHaveLength(0);
 	});
 
-	test("unknown slash commands are sent as prompts", async () => {
+	test("unknown slash commands are never sent as prompts", async () => {
 		const { ctx, state, client } = makeCtx();
 		client.on("session.prompt", () => ({ ok: true }));
 		await submitInput(ctx, "/unknown arg");
-		expect(client.calls).toEqual([
-			{ method: "session.prompt", params: { sessionId: "s1", text: "/unknown arg" } },
-		]);
+		expect(client.calls).toEqual([]);
 		expect(state.input).toBe("");
+		expect(state.palette).toBeNull();
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("Unknown command /unknown");
+		expect(state.banner?.text).toContain("not sent");
+
+		// Plain slash-looking messages (paths, etc.) are also never sent.
+		await submitInput(ctx, "/etc/hosts is a path");
+		expect(client.calls).toEqual([]);
+		expect(state.banner?.text).toContain("Unknown command /etc/hosts");
 	});
 });
 

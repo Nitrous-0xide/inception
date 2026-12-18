@@ -375,7 +375,7 @@ export interface ShellResult {
 	aborted: boolean;
 }
 
-const POWERSHELL_ARGS = ["-NoLogo", "-NoProfile", "-NonInteractive"];
+const POWERSHELL_ARGS = ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden"];
 
 /** Build PowerShell args using -EncodedCommand (UTF-16LE base64) to avoid quoting bugs. */
 function powershellEncodedArgs(command: string): string[] {
@@ -524,6 +524,8 @@ export async function execShell(args: ShellArgs, cwd: string, signal?: AbortSign
 			stdout: "pipe",
 			stderr: "pipe",
 			env: { ...process.env },
+			// Windows: never open a visible console window for background shell commands.
+			windowsHide: true,
 		});
 	} catch (err: any) {
 		throw new Error(`shell: failed to start ${cmd[0]}: ${err?.message ?? err}`);
@@ -715,6 +717,7 @@ export async function execCustomTool(
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
+			windowsHide: true,
 			env: {
 				...process.env,
 				INCEPTION_TOOL_ARGS: argJson,
