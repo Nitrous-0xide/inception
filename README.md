@@ -55,7 +55,7 @@ curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/i
 
 - Installs `/usr/local/bin/inception` (plus a `/usr/bin/inception` symlink so even minimal `PATH`s find it).
 - Detects `x86_64` → `inception-linux-x64`, `aarch64` → `inception-linux-arm64`.
-- Optional env overrides: `INCEPTION_VERSION=v0.1.0`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
+- Optional env overrides: `INCEPTION_VERSION=v0.1.2`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
 
 ### Windows (PowerShell 5.1+)
 
@@ -67,6 +67,20 @@ irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.
 - Otherwise: installs per-user to `%LOCALAPPDATA%\Programs\Inception\inception.exe` and adds it to the User `PATH` — no admin prompt.
 - Detects ARM64 vs x64 (`inception-windows-arm64.exe` / `inception-windows-x64.exe`), verifies SHA-256, and works from PowerShell, `cmd.exe`, Git Bash, and Windows Terminal. Open a new shell after installing, then run `inception`.
 - Options when called as a script: `-Version v0.1.0`, `-User`, `-Machine`, `-InstallDir <dir>`, `-NoVerify`.
+
+### Auto-update
+
+Installed standalone binaries **check for a newer release on every start** and update themselves automatically:
+
+1. Ask `https://github.com/Nitrous-0xide/inception/releases/latest` for the latest release tag (GitHub API fallback; silent, ~2.5s timeout, fail-open when offline).
+2. If the tag is newer than the embedded version, download the matching asset for your OS/arch and verify its **SHA-256** against the release `SHA256SUMS` (missing/mismatched checksum aborts the update).
+3. Atomically replace the binary:
+   - If the executable's directory is writable (e.g. `~/.local/bin` or a per-user Windows install), it replaces itself in place (POSIX `rename`; Windows rename-old + rename-new).
+   - If the install directory is not writable (e.g. system-wide `/usr/local/bin` or `Program Files` installed by root/admin), the update is stored in `$INCEPTION_HOME/bin/inception[.exe]` with a `.version` sidecar and executed from there on this and all future starts — the original system binary stays untouched and re-execs the cached update.
+4. Re-executes the new binary with the same arguments. If an older daemon is running with **no active agents**, it is stopped first so the updated daemon starts; a daemon with running/queued agents is left alone so autonomous work is never interrupted.
+5. Prints `inception: updated to vX.Y.Z — restarting` to stderr only when a new binary was downloaded/installed; up-to-date starts are silent.
+
+Disable or customize with env vars: `INCEPTION_NO_UPDATE=1` (skip checks), `INCEPTION_UPDATE_BASE=<url>` (mirror/repo base), `INCEPTION_RELEASE_URL=<url>` (download base), `INCEPTION_UPDATE_TIMEOUT_MS=<ms>` (latest-check timeout), `INCEPTION_UPDATE_DEBUG=1` (diagnostics). Auto-update is skipped in development/source mode (`bun src/cli.ts`) and in the internal `--daemon` child. The internal `INCEPTION_JUST_UPDATED` guard prevents re-update loops.
 
 ### Manual download
 

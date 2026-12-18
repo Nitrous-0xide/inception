@@ -10,6 +10,7 @@ import { ensureDirs, getPaths } from "./config";
 import { randomToken, removeEndpointFile, useTcpTransport, writeEndpointFile } from "./endpoint";
 import { RpcServer, type RpcRequest } from "./protocol";
 import { InceptionRuntime } from "./runtime";
+import { VERSION } from "./version";
 import type { RuntimeEvent } from "./types";
 
 /** Idle auto-exit delay: 15 minutes with no clients and no running/queued agents. */
@@ -132,7 +133,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 			case "ping":
 				return {
 					ok: true,
-					version: "0.1.0",
+					version: VERSION,
 					pid: process.pid,
 					maxAgents: runtime.getMaxAgents(),
 					slots: runtime.getSlots(),

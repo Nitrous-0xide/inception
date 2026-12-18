@@ -16,9 +16,10 @@ import { join } from "node:path";
 import { ensureDirs, getPaths } from "./config";
 import { readEndpointFile, toRpcEndpoint } from "./endpoint";
 import { RpcClient } from "./protocol";
+import { maybeSelfUpdate } from "./update";
+import { VERSION } from "./version";
 import type { SessionSnapshot, SessionSummary, SlotsInfo } from "./types";
 
-const VERSION = "0.1.0";
 
 interface CliArgs {
 	command: "tui" | "print" | "daemon" | "maxagents" | "sessions" | "help" | "version";
@@ -662,9 +663,102 @@ async function cmdDaemon(args: CliArgs): Promise<number> {
 	return 1;
 }
 
+async function stopIdleOutdatedDaemon(newVersion?: string): Promise<void> {
+	const ep = readEndpointFile();
+	if (!ep) return;
+	let client: RpcClient | null = null;
+	try {
+		client = await RpcClient.connect(toRpcEndpoint(ep), 400);
+		const ping: any = await client.call("ping", {}, 700);
+		const daemonVer = String(ping?.version ?? "");
+		const norm = (v: string) => v.trim().replace(/^v/i, "");
+		if (newVersion && daemonVer && norm(daemonVer) !== norm(newVersion)) {
+			const slots = ping?.slots ?? {};
+			if ((Number(slots.running) || 0) === 0 && (Number(slots.queued) || 0) === 0) {
+				try {
+					await client.call("daemon.stop", {}, 800);
+				} catch {
+					// daemon may close the connection before replying
+				}
+				client.close();
+				client = null;
+				for (let i = 0; i < 25; i++) {
+					await Bun.sleep(80);
+					const again = await tryConnect(120);
+					if (!again) break;
+					again.close();
+				}
+			}
+		}
+	} catch {
+		// no daemon / stale endpoint
+	} finally {
+		try {
+			client?.close();
+		} catch {
+			// ignore
+		}
+	}
+}
+
+/**
+ * Auto-update for standalone binaries: check GitHub on every start, replace the
+ * binary (or a per-user cache copy) if a newer release exists, optionally stop
+ * an idle outdated daemon, then re-exec the new binary with the same arguments.
+ * Returns the child's exit code when a re-exec happened, or null to continue.
+ */
+async function runSelfUpdate(rawArgs: string[]): Promise<number | null> {
+	let res;
+	try {
+		res = await maybeSelfUpdate();
+	} catch {
+		return null;
+	}
+	if (!res.updated || !res.exePath) return null;
+	if (!res.alreadyCached) {
+		try {
+			process.stderr.write(`inception: updated to v${res.version ?? "latest"} — restarting\n`);
+		} catch {
+			// ignore
+		}
+	}
+	await stopIdleOutdatedDaemon(res.version);
+	// While the child owns the terminal, the parent must not die on Ctrl+C first.
+	for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] as const) {
+		try {
+			process.on(sig, () => {});
+		} catch {
+			// signal not available on this platform
+		}
+	}
+	try {
+		const child = Bun.spawn([res.exePath, ...rawArgs], {
+			stdin: "inherit",
+			stdout: "inherit",
+			stderr: "inherit",
+			env: { ...process.env, INCEPTION_JUST_UPDATED: res.version ?? "1" },
+			windowsHide: false,
+		});
+		const code = await child.exited;
+		return typeof code === "number" ? code : 1;
+	} catch (err: any) {
+		try {
+			process.stderr.write(`inception: could not restart after update: ${err?.message ?? err}\n`);
+		} catch {
+			// ignore
+		}
+		return null;
+	}
+}
+
 async function main(): Promise<number> {
 	const rawArgs = process.argv.slice(2);
 	const first = rawArgs[0];
+	// Auto-update standalone binaries on every start (skip the internal --daemon child).
+	if (first !== "--daemon" && first !== "__daemon") {
+		const code = await runSelfUpdate(rawArgs);
+		if (code !== null) return code;
+	}
 	// Internal: launched by ensureDaemon() (works in both script and compiled-binary modes).
 	if (first === "--daemon" || first === "__daemon") {
 		const { startDaemon } = await import("./daemon");

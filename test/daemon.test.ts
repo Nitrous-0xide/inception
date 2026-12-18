@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { VERSION } from "../src/version";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -164,7 +165,7 @@ describe("daemon RPC", () => {
 		const res = await c.call<any>("ping", undefined, 2000);
 		expect(res).toEqual({
 			ok: true,
-			version: "0.1.0",
+			version: VERSION,
 			pid: process.pid,
 			maxAgents: 20,
 			slots: { running: 0, max: 20, queued: 0, totalAgents: 0, sessions: 0 },
