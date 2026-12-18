@@ -1,0 +1,19 @@
+{
+  "name": "inception",
+  "version": "0.1.0",
+  "description": "Layered, autonomous, high-concurrency CLI agent harness",
+  "type": "module",
+  "bin": {
+    "inception": "./bin/inception.mjs"
+  },
+  "scripts": {
+    "start": "bun run src/cli.ts",
+    "daemon": "bun run src/daemon.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.1.2"
+  }
+}

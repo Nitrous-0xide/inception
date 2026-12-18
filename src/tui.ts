@@ -1,0 +1,1245 @@
+/**
+ * Interactive terminal UI for INCEPTION.
+ *
+ * Owns:
+ *  - raw-mode terminal loop (alternate screen, hidden cursor, bracketed paste)
+ *  - keyboard input decoding (including escape sequences split across chunks)
+ *  - pure-ish client state helpers (createClientState / applyEvent)
+ *  - local slash-command dispatch
+ *
+ * Rendering is delegated to renderFrame() in ./render; RPC transport to
+ * RpcClient in ./protocol.
+ */
+
+import { StringDecoder } from "node:string_decoder";
+import { ANSI, oneLine, padAnsi, stripAnsi } from "./format";
+import { renderFrame } from "./render";
+import type { RpcClient } from "./protocol";
+import { renderTreeRows } from "./tree";
+import type {
+	AgentSnapshot,
+	ClientState,
+	LinkState,
+	LogEntry,
+	SessionSnapshot,
+	SlotsInfo,
+	WireMessage,
+} from "./types";
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+export const LINK_TTL_MS = 12_000;
+export const BANNER_TTL_MS = 12_000;
+const TICK_MS = 100;
+const ESC_FLUSH_MS = 35;
+const MAX_WIRE = 500;
+const MAX_LOGS_PER_AGENT = 1000;
+const MAX_SCROLL = 50_000;
+
+export const HELP_TEXT =
+	"Commands: /maxagents [N] · /model [id|auto] · /models [provider] · /providers · /cancel <name> · /sessions · /select <name> · /help · /quit · " +
+	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+U: clear · Ctrl+C: detach";
+
+// ---------------------------------------------------------------------------
+// TUI options / minimal client contracts
+// ---------------------------------------------------------------------------
+
+export interface TuiOptions {
+	sessionId: string;
+	client: RpcClient;
+	initial: SessionSnapshot;
+}
+
+export interface CommandClient {
+	call<T = any>(method: string, params?: any, timeoutMs?: number): Promise<T>;
+	readonly connected?: boolean;
+}
+
+export interface DispatchContext {
+	state: ClientState;
+	client: CommandClient;
+	sessionId: string;
+	requestExit?: () => void;
+	now?: () => number;
+}
+
+// ---------------------------------------------------------------------------
+// Key parsing
+// ---------------------------------------------------------------------------
+
+export type Key =
+	| { type: "text"; text: string }
+	| { type: "paste"; text: string }
+	| { type: "enter" }
+	| { type: "backspace" }
+	| { type: "tab"; shift: boolean }
+	| { type: "up" }
+	| { type: "down" }
+	| { type: "pgup" }
+	| { type: "pgdn" }
+	| { type: "esc" }
+	| { type: "ctrl"; key: "c" | "u" | "l" };
+
+const PASTE_START = "\x1b[200~";
+const PASTE_END = "\x1b[201~";
+
+function mapCsi(seq: string): Key | null {
+	switch (seq) {
+		case "\x1b[A":
+		case "\x1bOA":
+			return { type: "up" };
+		case "\x1b[B":
+		case "\x1bOB":
+			return { type: "down" };
+		case "\x1b[Z":
+			return { type: "tab", shift: true };
+		case "\x1b[5~":
+			return { type: "pgup" };
+		case "\x1b[6~":
+			return { type: "pgdn" };
+		default:
+			return null;
+	}
+}
+
+/**
+ * Streaming keyboard decoder. Feeds raw stdin chunks and emits Key objects.
+ * Handles escape sequences split across chunks and bracketed paste.
+ */
+export class KeyParser {
+	private pending = "";
+	private inPaste = false;
+
+	feed(chunk: string): Key[] {
+		if (!chunk) return [];
+		this.pending += chunk;
+		return this.drain();
+	}
+
+	/**
+	 * True only when pending input is an ambiguous lone ESC (could be the Esc
+	 * key or the start of an escape sequence). The caller may flush it after a
+	 * short timeout.
+	 */
+	get hasPendingEscape(): boolean {
+		return !this.inPaste && this.pending === "\x1b";
+	}
+
+	get pendingLength(): number {
+		return this.pending.length;
+	}
+
+	/** Resolve an ambiguous lone ESC as the Esc key. */
+	flush(): Key[] {
+		if (!this.inPaste && this.pending === "\x1b") {
+			this.pending = "";
+			return [{ type: "esc" }];
+		}
+		return [];
+	}
+
+	reset(): void {
+		this.pending = "";
+		this.inPaste = false;
+	}
+
+	private drain(): Key[] {
+		const keys: Key[] = [];
+		while (this.pending.length > 0) {
+			if (this.inPaste) {
+				const idx = this.pending.indexOf(PASTE_END);
+				if (idx === -1) break; // wait for the paste end marker
+				const text = this.pending.slice(0, idx);
+				this.pending = this.pending.slice(idx + PASTE_END.length);
+				this.inPaste = false;
+				if (text.length > 0) keys.push({ type: "paste", text });
+				continue;
+			}
+
+			const first = this.pending[0];
+			if (first === "\x1b") {
+				if (this.pending.startsWith(PASTE_START)) {
+					this.pending = this.pending.slice(PASTE_START.length);
+					this.inPaste = true;
+					continue;
+				}
+				// Proper prefix of the paste start marker (e.g. "\x1b[2") — wait.
+				if (this.pending.length < PASTE_START.length && PASTE_START.startsWith(this.pending)) {
+					break;
+				}
+				// CSI sequence: ESC [ params intermediates final
+				if (this.pending.length >= 2 && this.pending[1] === "[") {
+					let i = 2;
+					let finalIdx = -1;
+					for (; i < this.pending.length; i++) {
+						const code = this.pending.charCodeAt(i);
+						if (code >= 0x40 && code <= 0x7e) {
+							finalIdx = i;
+							break;
+						}
+						if (code < 0x20 || code > 0x3f) break; // malformed
+					}
+					if (finalIdx === -1) {
+						if (i >= this.pending.length) break; // incomplete CSI, wait for more
+						// Malformed: drop ESC [
+						this.pending = this.pending.slice(2);
+						continue;
+					}
+					const seq = this.pending.slice(0, finalIdx + 1);
+					this.pending = this.pending.slice(finalIdx + 1);
+					const k = mapCsi(seq);
+					if (k) keys.push(k);
+					continue;
+				}
+				// SS3 sequence: ESC O <final>
+				if (this.pending.length >= 2 && this.pending[1] === "O") {
+					if (this.pending.length < 3) break; // incomplete SS3
+					const seq = this.pending.slice(0, 3);
+					this.pending = this.pending.slice(3);
+					const k = mapCsi(seq);
+					if (k) keys.push(k);
+					continue;
+				}
+				if (this.pending.length === 1) break; // lone ESC — wait for flush
+				// Alt+key: consume both and ignore.
+				const cp = this.pending.codePointAt(1)!;
+				const step = 1 + String.fromCodePoint(cp).length;
+				this.pending = this.pending.slice(step);
+				continue;
+			}
+
+			const cp = this.pending.codePointAt(0)!;
+			const ch = String.fromCodePoint(cp);
+			this.pending = this.pending.slice(ch.length);
+			if (cp === 0x0d || cp === 0x0a) {
+				keys.push({ type: "enter" });
+			} else if (cp === 0x7f || cp === 0x08) {
+				keys.push({ type: "backspace" });
+			} else if (cp === 0x09) {
+				keys.push({ type: "tab", shift: false });
+			} else if (cp === 0x03) {
+				keys.push({ type: "ctrl", key: "c" });
+			} else if (cp === 0x15) {
+				keys.push({ type: "ctrl", key: "u" });
+			} else if (cp === 0x0c) {
+				keys.push({ type: "ctrl", key: "l" });
+			} else if (cp < 0x20) {
+				// Other control characters: ignore.
+			} else {
+				keys.push({ type: "text", text: ch });
+			}
+		}
+		return keys;
+	}
+}
+
+/** Convenience: decode a complete input string. */
+export function parseKeys(input: string): Key[] {
+	const parser = new KeyParser();
+	const keys = parser.feed(input);
+	keys.push(...parser.flush());
+	return keys;
+}
+
+// ---------------------------------------------------------------------------
+// Client state helpers
+// ---------------------------------------------------------------------------
+
+export function linkKey(aId: string, bId: string): string {
+	return aId < bId ? `${aId}|${bId}` : `${bId}|${aId}`;
+}
+
+function previewOf(text: string | undefined, width = 80): string {
+	return oneLine(text ?? "", width);
+}
+
+function wirePreview(msg: WireMessage): string {
+	return previewOf(msg.preview || "");
+}
+
+function extractWireMessage(data: any): WireMessage | null {
+	const msg = data?.message ?? data;
+	if (!msg || typeof msg !== "object") return null;
+	if (typeof msg.fromId !== "string" || typeof msg.toId !== "string") return null;
+	return msg as WireMessage;
+}
+
+function applyWireToLinks(state: ClientState, msg: WireMessage): void {
+	const senderIsA = msg.fromId < msg.toId;
+	const aId = senderIsA ? msg.fromId : msg.toId;
+	const bId = senderIsA ? msg.toId : msg.fromId;
+	const key = `${aId}|${bId}`;
+	const existing = state.links[key];
+	const isNewer = !existing || msg.ts >= existing.lastTs;
+	const next: LinkState = {
+		key,
+		aId,
+		bId,
+		aName: existing?.aName ?? "",
+		bName: existing?.bName ?? "",
+		aLayer: existing?.aLayer ?? 0,
+		bLayer: existing?.bLayer ?? 0,
+		lastFrom: existing?.lastFrom ?? "a",
+		lastTs: existing?.lastTs ?? msg.ts,
+		count: (existing?.count ?? 0) + 1,
+		preview: existing?.preview ?? "",
+	};
+	if (senderIsA) {
+		if (isNewer || !existing?.aName) {
+			next.aName = msg.fromName ?? next.aName;
+			next.aLayer = typeof msg.fromLayer === "number" ? msg.fromLayer : next.aLayer;
+		}
+		if (isNewer || !existing?.bName) {
+			next.bName = msg.toName ?? next.bName;
+			next.bLayer = typeof msg.toLayer === "number" ? msg.toLayer : next.bLayer;
+		}
+	} else {
+		if (isNewer || !existing?.aName) {
+			next.aName = msg.toName ?? next.aName;
+			next.aLayer = typeof msg.toLayer === "number" ? msg.toLayer : next.aLayer;
+		}
+		if (isNewer || !existing?.bName) {
+			next.bName = msg.fromName ?? next.bName;
+			next.bLayer = typeof msg.fromLayer === "number" ? msg.fromLayer : next.bLayer;
+		}
+	}
+	if (isNewer) {
+		next.lastFrom = senderIsA ? "a" : "b";
+		next.lastTs = msg.ts;
+		next.preview = wirePreview(msg);
+	}
+	state.links[key] = next;
+}
+
+/** Remove links older than LINK_TTL_MS. Returns true if any were removed. */
+export function pruneLinks(state: ClientState, now: number = Date.now()): boolean {
+	let changed = false;
+	for (const [key, link] of Object.entries(state.links)) {
+		if (now - link.lastTs > LINK_TTL_MS) {
+			delete state.links[key];
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+export function createClientState(snapshot: SessionSnapshot): ClientState {
+	const agents: Record<string, AgentSnapshot> = {};
+	const list = Array.isArray(snapshot.agents) ? snapshot.agents : [];
+	for (const a of list) agents[a.id] = { ...a };
+
+	const logs: Record<string, LogEntry[]> = {};
+	if (snapshot.logs && typeof snapshot.logs === "object") {
+		for (const [id, entries] of Object.entries(snapshot.logs)) {
+			logs[id] = Array.isArray(entries) ? [...entries] : [];
+		}
+	}
+
+	const session = { ...snapshot.session };
+	const rootId = session.rootAgentId;
+	const selectedAgentId = agents[rootId] ? rootId : (list[0]?.id ?? rootId);
+
+	const maxAgents =
+		typeof snapshot.maxAgents === "number" && Number.isFinite(snapshot.maxAgents)
+			? snapshot.maxAgents
+			: (snapshot.slots?.max ?? 20);
+
+	const slots: SlotsInfo = {
+		running: snapshot.slots?.running ?? 0,
+		max: snapshot.slots?.max ?? maxAgents,
+		queued: snapshot.slots?.queued ?? 0,
+		totalAgents: snapshot.slots?.totalAgents ?? Object.keys(agents).length,
+		sessions: snapshot.slots?.sessions ?? 1,
+	};
+
+	const wire = Array.isArray(snapshot.wire) ? [...snapshot.wire] : [];
+
+	const state: ClientState = {
+		session,
+		agents,
+		logs,
+		wire,
+		maxAgents,
+		slots,
+		selectedAgentId,
+		input: "",
+		links: {},
+		pending: {},
+		scrollOffset: 0,
+		tick: 0,
+		banner: null,
+		connected: true,
+	};
+
+	// Reconstruct active links from recent wire history.
+	for (const msg of wire) {
+		if (!msg || typeof msg.fromId !== "string" || typeof msg.toId !== "string") continue;
+		applyWireToLinks(state, msg);
+	}
+
+	return state;
+}
+
+function ignoreScoped(state: ClientState, ev: { event: string; sessionId?: string }): boolean {
+	// slots / maxagents describe global runtime state and apply regardless of
+	// which session triggered them.
+	if (ev.event === "slots" || ev.event === "maxagents") return false;
+	return ev.sessionId != null && ev.sessionId !== state.session.id;
+}
+
+/**
+ * Apply a runtime event to the client state in place.
+ * Returns true when the state changed and a redraw is warranted.
+ */
+export function applyEvent(
+	state: ClientState,
+	ev: { event: string; sessionId?: string; data: any },
+	now: number = Date.now(),
+): boolean {
+	if (!ev || typeof ev.event !== "string") return false;
+	if (ignoreScoped(state, ev)) return false;
+
+	let changed = false;
+	const data = ev.data ?? {};
+
+	switch (ev.event) {
+		case "agent.update": {
+			const agent = data.agent ?? data;
+			if (!agent || typeof agent !== "object" || typeof agent.id !== "string") break;
+			if (typeof agent.sessionId === "string" && agent.sessionId !== state.session.id) break;
+			state.agents[agent.id] = { ...(state.agents[agent.id] ?? {}), ...agent } as AgentSnapshot;
+			if (agent.status && agent.status !== "running") delete state.pending[agent.id];
+			changed = true;
+			break;
+		}
+
+		case "agent.log": {
+			const agentId = data.agentId;
+			const entry = data.entry as LogEntry | undefined;
+			if (typeof agentId !== "string" || !entry || typeof entry !== "object") break;
+			const list = state.logs[agentId] ?? [];
+			list.push(entry);
+			if (list.length > MAX_LOGS_PER_AGENT) {
+				list.splice(0, list.length - MAX_LOGS_PER_AGENT);
+			}
+			state.logs[agentId] = list;
+			// A committed assistant log supersedes the live pending stream.
+			if (entry.type === "assistant") delete state.pending[agentId];
+			changed = true;
+			break;
+		}
+
+		case "agent.delta": {
+			const agentId = data.agentId;
+			const text = typeof data.text === "string" ? data.text : "";
+			if (typeof agentId !== "string" || text.length === 0) break;
+			const pending = state.pending[agentId] ?? { content: "", reasoning: "" };
+			if (data.kind === "reasoning") pending.reasoning += text;
+			else pending.content += text;
+			state.pending[agentId] = pending;
+			changed = true;
+			break;
+		}
+
+		case "agent.delta_end": {
+			const agentId = data.agentId;
+			if (typeof agentId !== "string") break;
+			if (agentId in state.pending) {
+				delete state.pending[agentId];
+				changed = true;
+			}
+			break;
+		}
+
+		case "message": {
+			const msg = extractWireMessage(data);
+			if (!msg) break;
+			if (
+				Array.isArray(msg.sessionIds) &&
+				msg.sessionIds.length > 0 &&
+				!msg.sessionIds.includes(state.session.id)
+			) {
+				return false;
+			}
+			state.wire.push(msg);
+			if (state.wire.length > MAX_WIRE) {
+				state.wire.splice(0, state.wire.length - MAX_WIRE);
+			}
+			applyWireToLinks(state, msg);
+			changed = true;
+			break;
+		}
+
+		case "slots": {
+			if (!data || typeof data !== "object") break;
+			state.slots = { ...state.slots, ...(data as SlotsInfo) };
+			if (typeof (data as SlotsInfo).max === "number" && Number.isFinite((data as SlotsInfo).max)) {
+				state.maxAgents = Math.max(0, Math.floor((data as SlotsInfo).max));
+			}
+			changed = true;
+			break;
+		}
+
+		case "maxagents": {
+			const raw = typeof data === "number" ? data : data.max;
+			if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) break;
+			state.maxAgents = Math.floor(raw);
+			state.slots = { ...state.slots, max: state.maxAgents };
+			changed = true;
+			break;
+		}
+
+		case "session.update": {
+			const sess = data.session ?? data;
+			if (!sess || typeof sess !== "object" || typeof sess.id !== "string") break;
+			if (sess.id !== state.session.id) break;
+			state.session = { ...state.session, ...sess };
+			changed = true;
+			break;
+		}
+
+		case "notice": {
+			const level = data.level === "error" ? "error" : "info";
+			const text = typeof data.text === "string" ? data.text : String(data.text ?? "");
+			if (!text) break;
+			state.banner = { level, text, ts: now };
+			changed = true;
+			break;
+		}
+
+		default:
+			break;
+	}
+
+	if (pruneLinks(state, now)) changed = true;
+	return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Selection / scrolling helpers
+// ---------------------------------------------------------------------------
+
+export function findAgentByName(state: ClientState, name: string): AgentSnapshot | null {
+	const q = name.trim();
+	if (!q) return null;
+	const ql = q.toLowerCase();
+	const agents = Object.values(state.agents);
+	return (
+		agents.find((a) => a.id === q) ??
+		agents.find((a) => a.name === q) ??
+		agents.find((a) => a.name.toLowerCase() === ql) ??
+		agents.find((a) => a.id.toLowerCase() === ql) ??
+		null
+	);
+}
+
+export function cycleAgent(state: ClientState, dir: 1 | -1): boolean {
+	const rows = renderTreeRows(Object.values(state.agents), state.session.rootAgentId);
+	if (rows.length === 0) return false;
+	let idx = rows.findIndex((r) => r.agentId === state.selectedAgentId);
+	if (idx === -1) idx = dir > 0 ? rows.length - 1 : 0;
+	const nextIdx = (((idx + dir) % rows.length) + rows.length) % rows.length;
+	const nextId = rows[nextIdx].agentId;
+	if (nextId === state.selectedAgentId) {
+		state.scrollOffset = 0;
+		return false;
+	}
+	state.selectedAgentId = nextId;
+	state.scrollOffset = 0;
+	return true;
+}
+
+export function scrollTranscript(state: ClientState, delta: number): boolean {
+	const next = Math.max(0, Math.min(MAX_SCROLL, state.scrollOffset + delta));
+	if (next === state.scrollOffset) return false;
+	state.scrollOffset = next;
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Slash commands / input submission
+// ---------------------------------------------------------------------------
+
+function errorMessage(err: unknown): string {
+	if (err instanceof Error) return err.message;
+	if (typeof err === "string") return err;
+	try {
+		return JSON.stringify(err);
+	} catch {
+		return String(err);
+	}
+}
+
+function setBanner(state: ClientState, level: "info" | "error", text: string, ts: number): void {
+	state.banner = { level, text, ts };
+}
+
+function extractMax(res: any, fallback: number): number {
+	if (typeof res === "number" && Number.isFinite(res)) return Math.max(0, Math.floor(res));
+	if (res && typeof res === "object") {
+		if (typeof res.max === "number" && Number.isFinite(res.max)) return Math.max(0, Math.floor(res.max));
+		if (typeof res.maxAgents === "number" && Number.isFinite(res.maxAgents)) {
+			return Math.max(0, Math.floor(res.maxAgents));
+		}
+		if (res.slots && typeof res.slots.max === "number") return Math.max(0, Math.floor(res.slots.max));
+	}
+	return fallback;
+}
+
+/**
+ * Handle a line starting with "/" if it matches a known local command.
+ * Returns true when handled locally, false when the caller should send it as a
+ * normal prompt (unknown slash commands are treated as prompt text).
+ */
+export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string): Promise<boolean> {
+	const line = rawLine.trim();
+	if (!line.startsWith("/")) return false;
+	const match = /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(line);
+	if (!match) return false;
+	const name = match[1].toLowerCase();
+	const arg = (match[2] ?? "").trim();
+	const { state, client, sessionId } = ctx;
+	const now = () => (ctx.now ? ctx.now() : Date.now());
+
+	switch (name) {
+		case "maxagents": {
+			if (!arg) {
+				try {
+					const res = await client.call("maxagents.get");
+					const max = extractMax(res, state.maxAgents);
+					state.maxAgents = max;
+					state.slots = { ...state.slots, max };
+					setBanner(state, "info", `max agents: ${max}`, now());
+				} catch (err) {
+					setBanner(state, "error", `maxagents: ${errorMessage(err)}`, now());
+				}
+				return true;
+			}
+			if (!/^\d+$/.test(arg)) {
+				setBanner(state, "error", `Usage: /maxagents [N] (N is a non-negative integer)`, now());
+				return true;
+			}
+			const n = Number.parseInt(arg, 10);
+			if (!Number.isFinite(n) || n < 0) {
+				setBanner(state, "error", `Usage: /maxagents [N] (N is a non-negative integer)`, now());
+				return true;
+			}
+			try {
+				const res = await client.call("maxagents.set", { max: n });
+				if (res && typeof res === "object" && (res.ok === false || res.error)) {
+					setBanner(state, "error", `maxagents: ${res.error ?? "failed"}`, now());
+					return true;
+				}
+				const max = extractMax(res, n);
+				state.maxAgents = max;
+				state.slots = { ...state.slots, max };
+				setBanner(state, "info", `max agents set to ${max}`, now());
+			} catch (err) {
+				setBanner(state, "error", `maxagents: ${errorMessage(err)}`, now());
+			}
+			return true;
+		}
+
+		case "help": {
+			setBanner(state, "info", HELP_TEXT, now());
+			return true;
+		}
+
+		case "cancel": {
+			if (!arg) {
+				setBanner(state, "error", "Usage: /cancel <name>", now());
+				return true;
+			}
+			const agent = findAgentByName(state, arg);
+			const target = agent ? agent.id : arg;
+			try {
+				const res = await client.call("agent.cancel", { sessionId, target });
+				if (res && typeof res === "object" && (res.ok === false || res.error)) {
+					setBanner(state, "error", `cancel ${arg}: ${res.error ?? "failed"}`, now());
+				} else {
+					const cancelled = Array.isArray(res?.cancelled) ? res.cancelled.join(", ") : "";
+					setBanner(
+						state,
+						"info",
+						cancelled ? `cancelled: ${cancelled}` : `cancel requested: ${agent?.name ?? arg}`,
+						now(),
+					);
+				}
+			} catch (err) {
+				setBanner(state, "error", `cancel ${arg}: ${errorMessage(err)}`, now());
+			}
+			return true;
+		}
+
+		case "sessions": {
+			try {
+				const res = await client.call("session.list");
+				const list: any[] = Array.isArray(res)
+					? res
+					: Array.isArray(res?.sessions)
+						? res.sessions
+						: [];
+				if (list.length === 0) {
+					setBanner(state, "info", "sessions: (none)", now());
+					return true;
+				}
+				const shown = list.slice(0, 6).map((item: any) => {
+					const sess = item?.session ?? item;
+					const id = String(sess?.id ?? item?.id ?? "?");
+					const title = String(sess?.title ?? item?.title ?? "").trim();
+					const count = item?.agentCount ?? item?.agents ?? "";
+					const running = item?.running ?? 0;
+					const queued = item?.queued ?? 0;
+					const label = id === sessionId ? `*${id}` : id;
+					const stats = [
+						title ? `"${title}"` : "",
+						count !== "" ? `agents ${count}` : "",
+						`running ${running}`,
+						`queued ${queued}`,
+					]
+						.filter(Boolean)
+						.join(" ");
+					return `${label} ${stats}`.trim();
+				});
+				const more = list.length > shown.length ? ` · +${list.length - shown.length} more` : "";
+				setBanner(state, "info", `sessions: ${shown.join(" · ")}${more}`, now());
+			} catch (err) {
+				setBanner(state, "error", `sessions: ${errorMessage(err)}`, now());
+			}
+			return true;
+		}
+
+		case "select": {
+			if (!arg) {
+				setBanner(state, "error", "Usage: /select <name>", now());
+				return true;
+			}
+			const agent = findAgentByName(state, arg);
+			if (!agent) {
+				setBanner(state, "error", `no agent named ${arg}`, now());
+				return true;
+			}
+			state.selectedAgentId = agent.id;
+			state.scrollOffset = 0;
+			setBanner(state, "info", `selected ${agent.name} [L${agent.layer}]`, now());
+			return true;
+		}
+
+		case "model": {
+			try {
+				if (!arg) {
+					const res: any = await client.call("model.get");
+					setBanner(
+						state,
+						"info",
+						`model: ${res?.model || "(none)"} · provider: ${res?.provider || "(none)"} · ${res?.baseUrl || "(no route)"} (${res?.source || "unknown"})`,
+						now(),
+					);
+				} else {
+					const res: any = await client.call("model.set", { model: arg });
+					const extra = res?.detected ? ` (auto-detected from ${res.detected} models)` : "";
+					setBanner(
+						state,
+						"info",
+						`model set to ${res?.model ?? arg}${res?.provider ? ` · provider ${res.provider}` : ""}${extra}`,
+						now(),
+					);
+				}
+			} catch (err) {
+				setBanner(state, "error", `model: ${errorMessage(err)}`, now());
+			}
+			return true;
+		}
+
+		case "models": {
+			try {
+				const params: any = {};
+				if (arg) params.provider = arg;
+				const res: any = await client.call("models.list", params);
+				const list: string[] = Array.isArray(res?.models) ? res.models : [];
+				const shown = list.slice(0, 5).join(", ");
+				const more = list.length > 5 ? ` … (+${list.length - 5} more)` : "";
+				setBanner(
+					state,
+					"info",
+					`models ${res?.provider ?? ""} (${list.length}, ${res?.source ?? "?"}): ${shown}${more}`,
+					now(),
+				);
+			} catch (err) {
+				setBanner(state, "error", `models: ${errorMessage(err)}`, now());
+			}
+			return true;
+		}
+
+		case "providers": {
+			try {
+				const res: any = await client.call("providers.list");
+				const active = res?.active;
+				const names: string[] = Array.isArray(res?.providers) ? res.providers.map((p: any) => p.name) : [];
+				setBanner(
+					state,
+					"info",
+					active
+						? `active: ${active.provider} · model ${active.model || "(none)"} · ${names.length} providers`
+						: `no active provider · ${names.length} providers available (inception providers list)`,
+					now(),
+				);
+			} catch (err) {
+				setBanner(state, "error", `providers: ${errorMessage(err)}`, now());
+			}
+			return true;
+		}
+
+		case "quit":
+		case "exit": {
+			ctx.requestExit?.();
+			return true;
+		}
+
+		default:
+			return false;
+	}
+}
+
+/**
+ * Submit an input line: run local slash commands or send it as a prompt to TO.
+ * Returns true when the line requested the TUI to exit.
+ */
+export async function submitInput(ctx: DispatchContext, raw: string): Promise<boolean> {
+	const state = ctx.state;
+	const text = raw.replace(/\r\n?/g, "\n").trim();
+	state.input = "";
+	if (!text) return false;
+
+	let exitRequested = false;
+	const wrapped: DispatchContext = ctx.requestExit
+		? {
+				...ctx,
+				requestExit: () => {
+					exitRequested = true;
+					ctx.requestExit?.();
+				},
+			}
+		: { ...ctx };
+
+	if (text.startsWith("/")) {
+		const handled = await dispatchSlashCommand(wrapped, text);
+		if (handled) return exitRequested;
+	}
+
+	// Normal prompt → TO. Clear input, select TO, scroll to bottom.
+	const rootId = state.session.rootAgentId;
+	if (rootId && state.agents[rootId]) {
+		state.selectedAgentId = rootId;
+	} else if (!state.selectedAgentId || !state.agents[state.selectedAgentId]) {
+		state.selectedAgentId = rootId;
+	}
+	state.scrollOffset = 0;
+
+	const now = () => (ctx.now ? ctx.now() : Date.now());
+	try {
+		const res: any = await ctx.client.call("session.prompt", { sessionId: ctx.sessionId, text });
+		if (res && typeof res === "object" && (res.ok === false || res.error)) {
+			setBanner(state, "error", `prompt failed: ${res.error ?? "unknown error"}`, now());
+		}
+	} catch (err) {
+		setBanner(state, "error", `prompt failed: ${errorMessage(err)}`, now());
+	}
+	return exitRequested;
+}
+
+// ---------------------------------------------------------------------------
+// Terminal loop
+// ---------------------------------------------------------------------------
+
+function dropLastCodePoint(s: string): string {
+	const chars = Array.from(s);
+	chars.pop();
+	return chars.join("");
+}
+
+/** Sanitize bracketed-paste text for the single-line input. */
+export function sanitizePaste(text: string): string {
+	return stripAnsi(text)
+		.replace(/\r\n?|\n/g, " ")
+		.replace(/[\x00-\x1f\x7f]/g, (ch) => (ch === "\t" ? " " : ""));
+}
+
+function fallbackFrame(err: unknown, width: number, height: number): string {
+	const msg = ` INCEPTION · render error: ${errorMessage(err)}`;
+	const lines: string[] = [];
+	lines.push(padAnsi(msg, width));
+	for (let i = 1; i < height; i++) lines.push(" ".repeat(width));
+	return lines.join("\n");
+}
+
+export async function runTui(opts: TuiOptions): Promise<void> {
+	const { sessionId, client, initial } = opts;
+	const state = createClientState(initial);
+	const clientConnected = (client as any)?.connected;
+	state.connected = typeof clientConnected === "boolean" ? clientConnected : true;
+
+	const parser = new KeyParser();
+	const decoder = new StringDecoder("utf8");
+	const stdin = process.stdin;
+	const stdout = process.stdout;
+	const stdinAny = stdin as any;
+	const stdoutAny = stdout as any;
+
+	let exiting = false;
+	let restored = false;
+	let screenActive = false;
+	let resolveDone!: () => void;
+	const done = new Promise<void>((resolve) => {
+		resolveDone = resolve;
+	});
+
+	let timer: ReturnType<typeof setInterval> | null = null;
+	let escTimer: ReturnType<typeof setTimeout> | null = null;
+	let unsubscribe: (() => void) | null = null;
+	const signalHandlers: Array<[string, () => void]> = [];
+
+	const termSize = () => {
+		const cols = Number(stdoutAny.columns);
+		const rows = Number(stdoutAny.rows);
+		const width = Math.max(20, Math.floor(Number.isFinite(cols) && cols > 0 ? cols : 80));
+		const height = Math.max(6, Math.floor(Number.isFinite(rows) && rows > 0 ? rows : 24));
+		return { width, height };
+	};
+
+	const redraw = (clearFirst = false) => {
+		if (exiting || restored) return;
+		const { width, height } = termSize();
+		let frame: string;
+		try {
+			frame = renderFrame(state, width, height);
+		} catch (err) {
+			frame = fallbackFrame(err, width, height);
+		}
+		const lines = String(frame ?? "").split("\n");
+		if (lines.length > height) lines.length = height;
+		while (lines.length < height) lines.push(" ".repeat(width));
+		const body = lines.join("\r\n");
+		const out = (clearFirst ? ANSI.clear : "") + ANSI.home + ANSI.syncOn + body + ANSI.syncOff;
+		try {
+			stdout.write(out);
+		} catch {
+			// Terminal went away; cleanup happens via signals/end.
+		}
+	};
+
+	const cleanup = () => {
+		if (restored) {
+			if (!exiting) {
+				exiting = true;
+				resolveDone();
+			}
+			return;
+		}
+		restored = true;
+		exiting = true;
+
+		if (timer) {
+			clearInterval(timer);
+			timer = null;
+		}
+		if (escTimer) {
+			clearTimeout(escTimer);
+			escTimer = null;
+		}
+		try {
+			unsubscribe?.();
+		} catch {
+			// ignore
+		}
+		unsubscribe = null;
+
+		try {
+			stdin.off("data", onData);
+		} catch {
+			// ignore
+		}
+		try {
+			stdin.off("end", onEnd);
+		} catch {
+			// ignore
+		}
+		try {
+			stdout.off("resize", onResize);
+		} catch {
+			// ignore
+		}
+		try {
+			process.off("exit", onProcessExit);
+		} catch {
+			// ignore
+		}
+		for (const [sig, handler] of signalHandlers) {
+			try {
+				process.off(sig as any, handler as any);
+			} catch {
+				// ignore
+			}
+		}
+		signalHandlers.length = 0;
+
+		try {
+			if (stdinAny.isTTY && typeof stdinAny.setRawMode === "function") {
+				stdinAny.setRawMode(false);
+			}
+		} catch {
+			// ignore
+		}
+		try {
+			stdin.pause();
+		} catch {
+			// ignore
+		}
+		if (screenActive) {
+			try {
+				stdout.write(
+					ANSI.bracketedPasteOff + ANSI.showCursor + ANSI.altScreenOff + ANSI.reset,
+				);
+			} catch {
+				// ignore
+			}
+			screenActive = false;
+		}
+		try {
+			(client as any)?.close?.();
+		} catch {
+			// ignore
+		}
+		resolveDone();
+	};
+
+	const requestExit = () => {
+		cleanup();
+	};
+
+	const ctx: DispatchContext = {
+		state,
+		client,
+		sessionId,
+		requestExit,
+		now: () => Date.now(),
+	};
+
+	const pageLines = () => Math.max(1, Math.floor(termSize().height / 2));
+
+	const processKeys = (keys: Key[]) => {
+		let needsRedraw = false;
+		for (const key of keys) {
+			if (exiting) return;
+			switch (key.type) {
+				case "text": {
+					state.input += key.text;
+					needsRedraw = true;
+					break;
+				}
+				case "paste": {
+					const clean = sanitizePaste(key.text);
+					if (clean) {
+						state.input += clean;
+						needsRedraw = true;
+					}
+					break;
+				}
+				case "backspace": {
+					if (state.input.length > 0) {
+						state.input = dropLastCodePoint(state.input);
+						needsRedraw = true;
+					}
+					break;
+				}
+				case "enter": {
+					const line = state.input;
+					state.input = "";
+					needsRedraw = true;
+					void submitInput(ctx, line).then(() => {
+						if (!exiting) redraw();
+					});
+					break;
+				}
+				case "esc": {
+					if (state.input.length > 0) {
+						state.input = "";
+						needsRedraw = true;
+					}
+					break;
+				}
+				case "tab": {
+					if (cycleAgent(state, key.shift ? -1 : 1)) needsRedraw = true;
+					break;
+				}
+				case "up": {
+					if (state.input === "" && cycleAgent(state, -1)) needsRedraw = true;
+					break;
+				}
+				case "down": {
+					if (state.input === "" && cycleAgent(state, 1)) needsRedraw = true;
+					break;
+				}
+				case "pgup": {
+					if (scrollTranscript(state, pageLines())) needsRedraw = true;
+					break;
+				}
+				case "pgdn": {
+					if (scrollTranscript(state, -pageLines())) needsRedraw = true;
+					break;
+				}
+				case "ctrl": {
+					if (key.key === "c") {
+						cleanup();
+						return;
+					}
+					if (key.key === "u") {
+						if (state.input.length > 0) {
+							state.input = "";
+							needsRedraw = true;
+						}
+					} else if (key.key === "l") {
+						redraw(true);
+					}
+					break;
+				}
+			}
+		}
+		if (needsRedraw && !exiting) redraw();
+	};
+
+	const onData = (chunk: Buffer | string) => {
+		if (exiting) return;
+		if (escTimer) {
+			clearTimeout(escTimer);
+			escTimer = null;
+		}
+		const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+		if (!text) return;
+		const keys = parser.feed(text);
+		if (keys.length > 0) processKeys(keys);
+		if (!exiting && parser.hasPendingEscape) {
+			escTimer = setTimeout(() => {
+				escTimer = null;
+				if (exiting) return;
+				const flushed = parser.flush();
+				if (flushed.length > 0) processKeys(flushed);
+			}, ESC_FLUSH_MS);
+		}
+	};
+
+	const onResize = () => {
+		if (!exiting) redraw(true);
+	};
+
+	const onEnd = () => {
+		cleanup();
+	};
+
+	const onProcessExit = () => {
+		if (!restored) {
+			// Last-resort restore; avoid resolving async work during exit.
+			try {
+				if (screenActive) {
+					stdout.write(
+						ANSI.bracketedPasteOff + ANSI.showCursor + ANSI.altScreenOff + ANSI.reset,
+					);
+					screenActive = false;
+				}
+			} catch {
+				// ignore
+			}
+			try {
+				if (stdinAny.isTTY && typeof stdinAny.setRawMode === "function") {
+					stdinAny.setRawMode(false);
+				}
+			} catch {
+				// ignore
+			}
+			restored = true;
+		}
+	};
+
+	const signals: string[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+	if (process.platform === "win32") signals.push("SIGBREAK");
+	for (const sig of signals) {
+		const handler = () => {
+			cleanup();
+			if (process.platform === "win32") {
+				process.exit(0);
+				return;
+			}
+			try {
+				process.kill(process.pid, sig as any);
+			} catch {
+				process.exit(1);
+			}
+		};
+		try {
+			process.on(sig as any, handler as any);
+			signalHandlers.push([sig, handler]);
+		} catch {
+			// Some signals do not exist on every platform (e.g. SIGHUP on Windows).
+		}
+	}
+
+	try {
+		if (stdinAny.isTTY && typeof stdinAny.setRawMode === "function") {
+			stdinAny.setRawMode(true);
+		}
+		if (stdoutAny.isTTY) {
+			stdout.write(
+				ANSI.altScreenOn +
+					ANSI.hideCursor +
+					ANSI.bracketedPasteOn +
+					ANSI.clear +
+					ANSI.home,
+			);
+			screenActive = true;
+		}
+		stdin.on("data", onData);
+		stdin.on("end", onEnd);
+		stdout.on("resize", onResize);
+		process.on("exit", onProcessExit);
+		try {
+			stdin.resume();
+		} catch {
+			// ignore
+		}
+		if (typeof (client as any)?.onEvent === "function") {
+			unsubscribe = client.onEvent((ev) => {
+				if (exiting) return;
+				applyEvent(state, ev);
+			});
+		}
+
+		redraw(true);
+
+		let lastSize = termSize();
+		timer = setInterval(() => {
+			if (exiting) return;
+			state.tick += 1;
+			pruneLinks(state, Date.now());
+			if (state.banner && Date.now() - state.banner.ts > BANNER_TTL_MS) {
+				state.banner = null;
+			}
+			const conn = (client as any)?.connected;
+			if (typeof conn === "boolean") state.connected = conn;
+			// Resize fallback: Windows may not deliver stdout "resize" reliably.
+			const size = termSize();
+			if (size.width !== lastSize.width || size.height !== lastSize.height) {
+				lastSize = size;
+				redraw(true);
+			} else {
+				redraw();
+			}
+		}, TICK_MS);
+	} catch (err) {
+		cleanup();
+		throw err;
+	}
+
+	await done;
+}

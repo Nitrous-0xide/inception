@@ -1,0 +1,894 @@
+import { describe, expect, test } from "bun:test";
+import {
+	KeyParser,
+	LINK_TTL_MS,
+	applyEvent,
+	createClientState,
+	cycleAgent,
+	dispatchSlashCommand,
+	findAgentByName,
+	parseKeys,
+	pruneLinks,
+	sanitizePaste,
+	scrollTranscript,
+	submitInput,
+	type CommandClient,
+	type DispatchContext,
+} from "../src/tui";
+import type {
+	AgentSnapshot,
+	ClientState,
+	LogEntry,
+	SessionSnapshot,
+	WireMessage,
+} from "../src/types";
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+function makeAgent(
+	id: string,
+	name: string,
+	layer: number,
+	parentId: string | null,
+	extra: Partial<AgentSnapshot> = {},
+): AgentSnapshot {
+	return {
+		id,
+		sessionId: "s1",
+		name,
+		layer,
+		parentId,
+		cwd: "/tmp",
+		task: `task for ${name}`,
+		context: null,
+		status: "idle",
+		createdAt: layer,
+		updatedAt: layer,
+		completedAt: null,
+		result: null,
+		error: null,
+		runs: 0,
+		turns: 0,
+		inboxCount: 0,
+		...extra,
+	};
+}
+
+function makeSnapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
+	return {
+		session: {
+			id: "s1",
+			title: "Main Session",
+			cwd: "/tmp",
+			createdAt: 1,
+			updatedAt: 2,
+			rootAgentId: "a-to",
+		},
+		agents: [
+			makeAgent("a-to", "TO", 0, null),
+			makeAgent("a-alice", "Alice", 1, "a-to"),
+			makeAgent("a-bob", "Bob", 2, "a-alice"),
+		],
+		logs: {
+			"a-to": [{ id: "L1", ts: 10, type: "user", text: "hello" }],
+			"a-alice": [],
+		},
+		wire: [],
+		maxAgents: 20,
+		slots: { running: 1, max: 20, queued: 0, totalAgents: 3, sessions: 1 },
+		...overrides,
+	};
+}
+
+function msgEvent(msg: Partial<WireMessage> & { fromId: string; toId: string }, sessionId = "s1") {
+	const full: WireMessage = {
+		id: "w1",
+		ts: 1000,
+		fromName: msg.fromId,
+		fromLayer: 1,
+		toName: msg.toId,
+		toLayer: 0,
+		kind: "message",
+		preview: "hello",
+		sessionIds: ["s1"],
+		...msg,
+	};
+	return { event: "message", sessionId, data: { message: full } };
+}
+
+class FakeClient implements CommandClient {
+	calls: Array<{ method: string; params: any }> = [];
+	connected = true;
+	private handlers = new Map<string, (params: any) => any>();
+
+	on(method: string, fn: (params: any) => any): void {
+		this.handlers.set(method, fn);
+	}
+
+	async call<T = any>(method: string, params?: any): Promise<T> {
+		this.calls.push({ method, params });
+		const fn = this.handlers.get(method);
+		if (fn) return (await fn(params)) as T;
+		return {} as T;
+	}
+
+	onEvent(): () => void {
+		return () => {};
+	}
+}
+
+function makeCtx(overrides: Partial<DispatchContext> = {}) {
+	const state = createClientState(makeSnapshot());
+	const client = new FakeClient();
+	let exits = 0;
+	const ctx: DispatchContext = {
+		state,
+		client,
+		sessionId: "s1",
+		requestExit: () => {
+			exits += 1;
+		},
+		now: () => 5000,
+		...overrides,
+	};
+	return { state, client, ctx, exitCount: () => exits };
+}
+
+// ---------------------------------------------------------------------------
+// createClientState
+// ---------------------------------------------------------------------------
+
+describe("createClientState", () => {
+	test("initializes defaults, maps agents/logs and selects TO", () => {
+		const snapshot = makeSnapshot();
+		const state = createClientState(snapshot);
+
+		expect(state.session).toEqual(snapshot.session);
+		expect(state.session).not.toBe(snapshot.session);
+		expect(Object.keys(state.agents).sort()).toEqual(["a-alice", "a-bob", "a-to"]);
+		expect(state.agents["a-to"].name).toBe("TO");
+		expect(state.logs["a-to"]).toHaveLength(1);
+		expect(state.logs["a-to"]).not.toBe(snapshot.logs["a-to"]);
+		expect(state.logs["a-bob"]).toBeUndefined();
+		expect(state.wire).toEqual([]);
+		expect(state.maxAgents).toBe(20);
+		expect(state.slots).toEqual(snapshot.slots);
+		expect(state.selectedAgentId).toBe("a-to");
+		expect(state.input).toBe("");
+		expect(state.links).toEqual({});
+		expect(state.pending).toEqual({});
+		expect(state.scrollOffset).toBe(0);
+		expect(state.tick).toBe(0);
+		expect(state.banner).toBeNull();
+		expect(state.connected).toBe(true);
+	});
+
+	test("does not mutate the input snapshot when state changes", () => {
+		const snapshot = makeSnapshot();
+		const state = createClientState(snapshot);
+		state.logs["a-to"].push({ id: "L2", ts: 11, type: "info", text: "x" });
+		state.agents["a-to"].status = "running";
+		expect(snapshot.logs["a-to"]).toHaveLength(1);
+		expect(snapshot.agents[0].status).toBe("idle");
+	});
+
+	test("reconstructs links from wire history with sorted pair keys", () => {
+		const wire: WireMessage[] = [
+			{
+				id: "w1",
+				ts: 1000,
+				fromId: "a-alice",
+				fromName: "Alice",
+				fromLayer: 1,
+				toId: "a-to",
+				toName: "TO",
+				toLayer: 0,
+				kind: "message",
+				preview: "first",
+				sessionIds: ["s1"],
+			},
+			{
+				id: "w2",
+				ts: 2000,
+				fromId: "a-to",
+				fromName: "TO",
+				fromLayer: 0,
+				toId: "a-alice",
+				toName: "Alice",
+				toLayer: 1,
+				kind: "message",
+				preview: "reply",
+				sessionIds: ["s1"],
+			},
+		];
+		const state = createClientState(makeSnapshot({ wire }));
+		const link = state.links["a-alice|a-to"];
+		expect(link).toBeDefined();
+		expect(link.aId).toBe("a-alice");
+		expect(link.bId).toBe("a-to");
+		expect(link.aName).toBe("Alice");
+		expect(link.bName).toBe("TO");
+		expect(link.aLayer).toBe(1);
+		expect(link.bLayer).toBe(0);
+		expect(link.count).toBe(2);
+		expect(link.lastFrom).toBe("b");
+		expect(link.lastTs).toBe(2000);
+		expect(link.preview).toBe("reply");
+		expect(Object.keys(state.links)).toHaveLength(1);
+	});
+
+	test("falls back gracefully for sparse snapshots", () => {
+		const snap = {
+			session: { id: "s9", title: "", cwd: "/", createdAt: 0, updatedAt: 0, rootAgentId: "missing" },
+			agents: [],
+			logs: {},
+			wire: [],
+			maxAgents: 5,
+			slots: { running: 0, max: 5, queued: 0, totalAgents: 0, sessions: 1 },
+		} as SessionSnapshot;
+		const state = createClientState(snap);
+		expect(state.selectedAgentId).toBe("missing");
+		expect(state.logs).toEqual({});
+		expect(state.maxAgents).toBe(5);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// applyEvent
+// ---------------------------------------------------------------------------
+
+describe("applyEvent", () => {
+	test("agent.update adds/updates agents", () => {
+		const state = createClientState(makeSnapshot());
+		const changed = applyEvent(state, {
+			event: "agent.update",
+			sessionId: "s1",
+			data: { agent: makeAgent("a-carol", "Carol", 1, "a-to", { status: "running" }) },
+		});
+		expect(changed).toBe(true);
+		expect(state.agents["a-carol"].name).toBe("Carol");
+		expect(state.agents["a-carol"].status).toBe("running");
+
+		const changed2 = applyEvent(state, {
+			event: "agent.update",
+			sessionId: "s1",
+			data: { agent: makeAgent("a-carol", "Carol", 1, "a-to", { status: "idle" }) },
+		});
+		expect(changed2).toBe(true);
+		expect(state.agents["a-carol"].status).toBe("idle");
+	});
+
+	test("ignores events scoped to other sessions", () => {
+		const state = createClientState(makeSnapshot());
+		const before = JSON.stringify(state.agents);
+		expect(
+			applyEvent(state, {
+				event: "agent.update",
+				sessionId: "s2",
+				data: { agent: makeAgent("a-x", "X", 1, "a-to", { sessionId: "s2", status: "running" }) },
+			}),
+		).toBe(false);
+		expect(JSON.stringify(state.agents)).toBe(before);
+		expect(state.agents["a-x"]).toBeUndefined();
+
+		expect(
+			applyEvent(state, { event: "agent.log", sessionId: "s2", data: { agentId: "a-to", entry: { id: "L", ts: 1, type: "info", text: "nope" } } }),
+		).toBe(false);
+		expect(state.logs["a-to"]).toHaveLength(1);
+
+		expect(
+			applyEvent(state, { event: "notice", sessionId: "s2", data: { level: "error", text: "other" } }),
+		).toBe(false);
+		expect(state.banner).toBeNull();
+
+		expect(
+			applyEvent(state, { event: "session.update", sessionId: "s2", data: { session: { id: "s2", title: "Other" } } }),
+		).toBe(false);
+		expect(state.session.title).toBe("Main Session");
+	});
+
+	test("agent.log appends entries and assistant logs supersede pending", () => {
+		const state = createClientState(makeSnapshot());
+		applyEvent(state, {
+			event: "agent.log",
+			sessionId: "s1",
+			data: { agentId: "a-to", entry: { id: "L2", ts: 20, type: "assistant", text: "hi" } },
+		});
+		expect(state.logs["a-to"]).toHaveLength(2);
+		expect(state.logs["a-to"][1].text).toBe("hi");
+
+		applyEvent(state, {
+			event: "agent.delta",
+			sessionId: "s1",
+			data: { agentId: "a-to", kind: "content", text: "streaming" },
+		});
+		expect(state.pending["a-to"].content).toBe("streaming");
+
+		applyEvent(state, {
+			event: "agent.log",
+			sessionId: "s1",
+			data: { agentId: "a-to", entry: { id: "L3", ts: 21, type: "assistant", text: "final" } },
+		});
+		expect(state.pending["a-to"]).toBeUndefined();
+	});
+
+	test("agent.delta accumulates content and reasoning; delta_end clears", () => {
+		const state = createClientState(makeSnapshot());
+		expect(
+			applyEvent(state, {
+				event: "agent.delta",
+				sessionId: "s1",
+				data: { agentId: "a-to", kind: "content", text: "Hel" },
+			}),
+		).toBe(true);
+		applyEvent(state, {
+			event: "agent.delta",
+			sessionId: "s1",
+			data: { agentId: "a-to", kind: "content", text: "lo" },
+		});
+		applyEvent(state, {
+			event: "agent.delta",
+			sessionId: "s1",
+			data: { agentId: "a-to", kind: "reasoning", text: "think" },
+		});
+		expect(state.pending["a-to"]).toEqual({ content: "Hello", reasoning: "think" });
+
+		expect(
+			applyEvent(state, { event: "agent.delta_end", sessionId: "s1", data: { agentId: "a-to" } }),
+		).toBe(true);
+		expect(state.pending["a-to"]).toBeUndefined();
+		expect(
+			applyEvent(state, { event: "agent.delta_end", sessionId: "s1", data: { agentId: "a-to" } }),
+		).toBe(false);
+	});
+
+	test("empty delta text does not create pending state", () => {
+		const state = createClientState(makeSnapshot());
+		expect(
+			applyEvent(state, {
+				event: "agent.delta",
+				sessionId: "s1",
+				data: { agentId: "a-to", kind: "content", text: "" },
+			}),
+		).toBe(false);
+		expect(state.pending["a-to"]).toBeUndefined();
+	});
+
+	test("agent.update to a non-running status clears pending streams", () => {
+		const state = createClientState(makeSnapshot());
+		applyEvent(state, {
+			event: "agent.delta",
+			sessionId: "s1",
+			data: { agentId: "a-to", kind: "content", text: "x" },
+		});
+		expect(state.pending["a-to"]).toBeDefined();
+		applyEvent(state, {
+			event: "agent.update",
+			sessionId: "s1",
+			data: { agent: makeAgent("a-to", "TO", 0, null, { status: "idle" }) },
+		});
+		expect(state.pending["a-to"]).toBeUndefined();
+	});
+
+	test("message appends wire, counts both directions, and builds links", () => {
+		const state = createClientState(makeSnapshot());
+		expect(applyEvent(state, msgEvent({ fromId: "a-alice", toId: "a-to", preview: "ping" }, "s1"), 1000)).toBe(
+			true,
+		);
+		expect(state.wire).toHaveLength(1);
+		let link = state.links["a-alice|a-to"];
+		expect(link.lastFrom).toBe("a");
+		expect(link.count).toBe(1);
+		expect(link.preview).toBe("ping");
+
+		expect(applyEvent(state, msgEvent({ id: "w2", ts: 1500, fromId: "a-to", toId: "a-alice", preview: "pong" }, "s1"), 1500)).toBe(
+			true,
+		);
+		link = state.links["a-alice|a-to"];
+		expect(link.count).toBe(2);
+		expect(link.lastFrom).toBe("b");
+		expect(link.lastTs).toBe(1500);
+		expect(link.preview).toBe("pong");
+		expect(state.wire).toHaveLength(2);
+	});
+
+	test("message events for other sessions or sessions not listing ours are ignored", () => {
+		const state = createClientState(makeSnapshot());
+		expect(applyEvent(state, msgEvent({ fromId: "a-alice", toId: "a-to" }, "s2"), 1000)).toBe(false);
+		expect(state.wire).toHaveLength(0);
+		expect(state.links).toEqual({});
+
+		const ev = msgEvent({ fromId: "a-alice", toId: "a-to" }, "s1");
+		ev.data.message.sessionIds = ["s2"];
+		expect(applyEvent(state, ev, 1000)).toBe(false);
+		expect(state.wire).toHaveLength(0);
+	});
+
+	test("links are pruned after the 12s TTL", () => {
+		const state = createClientState(makeSnapshot());
+		applyEvent(state, msgEvent({ fromId: "a-alice", toId: "a-to", ts: 1000 }, "s1"), 1000);
+		expect(Object.keys(state.links)).toHaveLength(1);
+		expect(pruneLinks(state, 1000 + LINK_TTL_MS)).toBe(false);
+		expect(Object.keys(state.links)).toHaveLength(1);
+		expect(pruneLinks(state, 1000 + LINK_TTL_MS + 1)).toBe(true);
+		expect(state.links).toEqual({});
+		expect(pruneLinks(state, 1000 + LINK_TTL_MS + 2)).toBe(false);
+	});
+
+	test("applyEvent prunes stale links and reports the change", () => {
+		const state = createClientState(makeSnapshot());
+		applyEvent(state, msgEvent({ fromId: "a-alice", toId: "a-to", ts: 1000 }, "s1"), 1000);
+		expect(
+			applyEvent(
+				state,
+				{ event: "slots", data: { running: 0, max: 20, queued: 0, totalAgents: 3, sessions: 1 } },
+				1000 + LINK_TTL_MS + 1,
+			),
+		).toBe(true);
+		expect(state.links).toEqual({});
+	});
+
+	test("slots and maxagents update global state (even with another sessionId)", () => {
+		const state = createClientState(makeSnapshot());
+		expect(
+			applyEvent(state, {
+				event: "slots",
+				sessionId: "s2",
+				data: { running: 3, max: 12, queued: 2, totalAgents: 8, sessions: 4 },
+			}),
+		).toBe(true);
+		expect(state.slots).toEqual({ running: 3, max: 12, queued: 2, totalAgents: 8, sessions: 4 });
+		expect(state.maxAgents).toBe(12);
+
+		expect(applyEvent(state, { event: "maxagents", data: { max: 7 } })).toBe(true);
+		expect(state.maxAgents).toBe(7);
+		expect(state.slots.max).toBe(7);
+	});
+
+	test("session.update applies only to our session", () => {
+		const state = createClientState(makeSnapshot());
+		expect(
+			applyEvent(state, {
+				event: "session.update",
+				sessionId: "s1",
+				data: { session: { ...state.session, title: "Renamed" } },
+			}),
+		).toBe(true);
+		expect(state.session.title).toBe("Renamed");
+
+		expect(
+			applyEvent(state, {
+				event: "session.update",
+				sessionId: "s1",
+				data: { session: { ...state.session, id: "s2", title: "Wrong" } },
+			}),
+		).toBe(false);
+		expect(state.session.title).toBe("Renamed");
+	});
+
+	test("notice sets banner with level, text and timestamp", () => {
+		const state = createClientState(makeSnapshot());
+		expect(
+			applyEvent(state, { event: "notice", sessionId: "s1", data: { level: "error", text: "boom" } }, 4242),
+		).toBe(true);
+		expect(state.banner).toEqual({ level: "error", text: "boom", ts: 4242 });
+		expect(applyEvent(state, { event: "notice", data: { level: "info", text: "ok" } }, 4243)).toBe(true);
+		expect(state.banner).toEqual({ level: "info", text: "ok", ts: 4243 });
+		expect(applyEvent(state, { event: "notice", data: { level: "info", text: "" } }, 4244)).toBe(false);
+	});
+
+	test("unknown events are ignored", () => {
+		const state = createClientState(makeSnapshot());
+		expect(applyEvent(state, { event: "weird.event", data: { x: 1 } })).toBe(false);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Key parsing
+// ---------------------------------------------------------------------------
+
+describe("key parsing", () => {
+	test("decodes printable ASCII and unicode code points", () => {
+		expect(parseKeys("ab")).toEqual([
+			{ type: "text", text: "a" },
+			{ type: "text", text: "b" },
+		]);
+		expect(parseKeys("é中😀")).toEqual([
+			{ type: "text", text: "é" },
+			{ type: "text", text: "中" },
+			{ type: "text", text: "😀" },
+		]);
+	});
+
+	test("decodes control keys", () => {
+		expect(parseKeys("\r")).toEqual([{ type: "enter" }]);
+		expect(parseKeys("\n")).toEqual([{ type: "enter" }]);
+		expect(parseKeys("\x7f")).toEqual([{ type: "backspace" }]);
+		expect(parseKeys("\x08")).toEqual([{ type: "backspace" }]);
+		expect(parseKeys("\t")).toEqual([{ type: "tab", shift: false }]);
+		expect(parseKeys("\x03")).toEqual([{ type: "ctrl", key: "c" }]);
+		expect(parseKeys("\x15")).toEqual([{ type: "ctrl", key: "u" }]);
+		expect(parseKeys("\x0c")).toEqual([{ type: "ctrl", key: "l" }]);
+		// Other control characters (e.g. Ctrl+A) are ignored.
+		expect(parseKeys("\x01")).toEqual([]);
+	});
+
+	test("decodes escape sequences", () => {
+		expect(parseKeys("\x1b[A")).toEqual([{ type: "up" }]);
+		expect(parseKeys("\x1b[B")).toEqual([{ type: "down" }]);
+		expect(parseKeys("\x1bOA")).toEqual([{ type: "up" }]);
+		expect(parseKeys("\x1bOB")).toEqual([{ type: "down" }]);
+		expect(parseKeys("\x1b[Z")).toEqual([{ type: "tab", shift: true }]);
+		expect(parseKeys("\x1b[5~")).toEqual([{ type: "pgup" }]);
+		expect(parseKeys("\x1b[6~")).toEqual([{ type: "pgdn" }]);
+		// Unknown CSI and Alt+key are ignored.
+		expect(parseKeys("\x1b[1;5C")).toEqual([]);
+		expect(parseKeys("\x1ba")).toEqual([]);
+		expect(parseKeys("\x1b[2~")).toEqual([]);
+	});
+
+	test("lone ESC flushes as Esc", () => {
+		const p = new KeyParser();
+		expect(p.feed("\x1b")).toEqual([]);
+		expect(p.hasPendingEscape).toBe(true);
+		expect(p.flush()).toEqual([{ type: "esc" }]);
+		expect(p.hasPendingEscape).toBe(false);
+		expect(p.pendingLength).toBe(0);
+	});
+
+	test("handles escape sequences split across chunks", () => {
+		const p = new KeyParser();
+		expect(p.feed("\x1b[")).toEqual([]);
+		expect(p.hasPendingEscape).toBe(false);
+		expect(p.feed("A")).toEqual([{ type: "up" }]);
+
+		expect(p.feed("\x1b")).toEqual([]);
+		expect(p.hasPendingEscape).toBe(true);
+		expect(p.feed("[5~")).toEqual([{ type: "pgup" }]);
+
+		expect(p.feed("\x1bO")).toEqual([]);
+		expect(p.feed("B")).toEqual([{ type: "down" }]);
+
+		expect(p.feed("\x1b[")).toEqual([]);
+		expect(p.feed("1;5C")).toEqual([]);
+
+		// Multi-byte UTF-8 chunks are decoded by the stream decoder, but the
+		// parser itself also handles code points split at string boundaries.
+		expect(p.feed("x\x1b[Z")).toEqual([
+			{ type: "text", text: "x" },
+			{ type: "tab", shift: true },
+		]);
+	});
+
+	test("handles bracketed paste, including split markers", () => {
+		const p = new KeyParser();
+		expect(p.feed("\x1b[200~hello")).toEqual([]);
+		expect(p.feed(" world\x1b[201~")).toEqual([{ type: "paste", text: "hello world" }]);
+		expect(p.pendingLength).toBe(0);
+
+		// End marker split across chunks.
+		expect(p.feed("\x1b[200~data\x1b[20")).toEqual([]);
+		expect(p.feed("1~")).toEqual([{ type: "paste", text: "data" }]);
+
+		// Text after the paste end marker is parsed normally.
+		expect(p.feed("\x1b[200~abc\x1b[201~x")).toEqual([
+			{ type: "paste", text: "abc" },
+			{ type: "text", text: "x" },
+		]);
+
+		// Paste containing control characters (e.g. newlines) stays raw in the
+		// parser and is sanitized separately.
+		expect(p.feed("\x1b[200~a\nb\x1b[201~")).toEqual([{ type: "paste", text: "a\nb" }]);
+	});
+
+	test("mixed text and sequences in one chunk preserve order", () => {
+		expect(parseKeys("hi\x1b[Ab\x1b[5~")).toEqual([
+			{ type: "text", text: "h" },
+			{ type: "text", text: "i" },
+			{ type: "up" },
+			{ type: "text", text: "b" },
+			{ type: "pgup" },
+		]);
+	});
+
+	test("sanitizePaste flattens lines and strips control/ANSI sequences", () => {
+		expect(sanitizePaste("a\nb\r\nc\td")).toBe("a b c d");
+		expect(sanitizePaste("\x1b[31mred\x1b[0m")).toBe("red");
+		expect(sanitizePaste("plain")).toBe("plain");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Navigation helpers
+// ---------------------------------------------------------------------------
+
+describe("cycleAgent / scrollTranscript / findAgentByName", () => {
+	test("cycles selected agent in tree order and resets scroll", () => {
+		const state = createClientState(makeSnapshot());
+		expect(state.selectedAgentId).toBe("a-to");
+		state.scrollOffset = 3;
+		expect(cycleAgent(state, 1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-alice");
+		expect(state.scrollOffset).toBe(0);
+		expect(cycleAgent(state, 1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-bob");
+		expect(cycleAgent(state, 1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-to");
+		expect(cycleAgent(state, -1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-bob");
+	});
+
+	test("handles an unknown selected agent and empty agent lists", () => {
+		const state = createClientState(makeSnapshot());
+		state.selectedAgentId = "ghost";
+		expect(cycleAgent(state, 1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-to");
+
+		const empty = createClientState(makeSnapshot({ agents: [] }));
+		expect(cycleAgent(empty, 1)).toBe(false);
+	});
+
+	test("scrollTranscript clamps at zero", () => {
+		const state = createClientState(makeSnapshot());
+		expect(scrollTranscript(state, 5)).toBe(true);
+		expect(state.scrollOffset).toBe(5);
+		expect(scrollTranscript(state, 5)).toBe(true);
+		expect(state.scrollOffset).toBe(10);
+		expect(scrollTranscript(state, -4)).toBe(true);
+		expect(state.scrollOffset).toBe(6);
+		expect(scrollTranscript(state, -100)).toBe(true);
+		expect(state.scrollOffset).toBe(0);
+		expect(scrollTranscript(state, -1)).toBe(false);
+		expect(state.scrollOffset).toBe(0);
+	});
+
+	test("findAgentByName matches id/name case-insensitively", () => {
+		const state = createClientState(makeSnapshot());
+		expect(findAgentByName(state, "Alice")?.id).toBe("a-alice");
+		expect(findAgentByName(state, "bob")?.id).toBe("a-bob");
+		expect(findAgentByName(state, "a-to")?.id).toBe("a-to");
+		expect(findAgentByName(state, "A-TO")?.id).toBe("a-to");
+		expect(findAgentByName(state, "nobody")).toBeNull();
+		expect(findAgentByName(state, "   ")).toBeNull();
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Slash commands / submitInput
+// ---------------------------------------------------------------------------
+
+describe("slash command dispatch", () => {
+	test("non-slash lines are not handled by dispatchSlashCommand", async () => {
+		const { ctx, client } = makeCtx();
+		expect(await dispatchSlashCommand(ctx, "hello")).toBe(false);
+		expect(await dispatchSlashCommand(ctx, "")).toBe(false);
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("/help sets a banner and makes no RPC calls", async () => {
+		const { ctx, state, client } = makeCtx();
+		const exit = await submitInput(ctx, "/help");
+		expect(exit).toBe(false);
+		expect(client.calls).toHaveLength(0);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("/maxagents");
+		expect(state.banner?.text).toContain("/cancel");
+		expect(state.banner?.ts).toBe(5000);
+	});
+
+	test("/maxagents with a number calls maxagents.set and updates state", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("maxagents.set", (p) => ({ running: 0, max: p.max, queued: 0, totalAgents: 3, sessions: 1 }));
+
+		await submitInput(ctx, "/maxagents 5");
+		expect(client.calls).toEqual([{ method: "maxagents.set", params: { max: 5 } }]);
+		expect(state.maxAgents).toBe(5);
+		expect(state.slots.max).toBe(5);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("5");
+	});
+
+	test("/maxagents without an argument queries maxagents.get", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("maxagents.get", () => ({ max: 12 }));
+
+		await submitInput(ctx, "/maxagents");
+		expect(client.calls).toEqual([{ method: "maxagents.get", params: undefined }]);
+		expect(state.maxAgents).toBe(12);
+		expect(state.slots.max).toBe(12);
+		expect(state.banner?.text).toContain("12");
+	});
+
+	test("/maxagents rejects invalid arguments without an RPC call", async () => {
+		const { ctx, state, client } = makeCtx();
+		for (const bad of ["/maxagents abc", "/maxagents -1", "/maxagents 1.5"]) {
+			await submitInput(ctx, bad);
+			expect(state.banner?.level).toBe("error");
+			expect(state.banner?.text.toLowerCase()).toContain("usage");
+		}
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("/maxagents 0 is accepted", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("maxagents.set", (p) => ({ running: 0, max: p.max, queued: 0, totalAgents: 3, sessions: 1 }));
+		await submitInput(ctx, "/maxagents 0");
+		expect(client.calls[0].params).toEqual({ max: 0 });
+		expect(state.maxAgents).toBe(0);
+	});
+
+	test("/maxagents reports RPC errors in the banner", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("maxagents.set", () => {
+			throw new Error("denied");
+		});
+		await submitInput(ctx, "/maxagents 4");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("denied");
+		// State is not mutated on failure.
+		expect(state.maxAgents).toBe(20);
+	});
+
+	test("/cancel resolves agent names and calls agent.cancel", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("agent.cancel", () => ({ ok: true, cancelled: ["a-alice"] }));
+
+		const exit = await submitInput(ctx, "/cancel alice");
+		expect(exit).toBe(false);
+		expect(client.calls).toEqual([
+			{ method: "agent.cancel", params: { sessionId: "s1", target: "a-alice" } },
+		]);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("a-alice");
+	});
+
+	test("/cancel passes through unknown names and reports failures", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("agent.cancel", (p) => ({ ok: false, error: `no such agent ${p.target}` }));
+
+		await submitInput(ctx, "/cancel Nobody");
+		expect(client.calls[0].params).toEqual({ sessionId: "s1", target: "Nobody" });
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("no such agent Nobody");
+	});
+
+	test("/cancel without argument shows usage and makes no call", async () => {
+		const { ctx, state, client } = makeCtx();
+		await submitInput(ctx, "/cancel");
+		expect(client.calls).toHaveLength(0);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("Usage");
+	});
+
+	test("/sessions lists sessions from session.list", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.list", () => [
+			{ session: { id: "s1", title: "Main Session" }, agentCount: 3, running: 1, queued: 0 },
+			{ session: { id: "s2", title: "Side Quest" }, agentCount: 2, running: 0, queued: 1 },
+		]);
+		await submitInput(ctx, "/sessions");
+		expect(client.calls).toEqual([{ method: "session.list", params: undefined }]);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("*s1");
+		expect(state.banner?.text).toContain("Main Session");
+		expect(state.banner?.text).toContain("s2");
+		expect(state.banner?.text).toContain("queued 1");
+	});
+
+	test("/sessions accepts a {sessions:[...]} response shape", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.list", () => ({ sessions: [{ id: "s9", title: "Wrapped" }] }));
+		await submitInput(ctx, "/sessions");
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("s9");
+		expect(state.banner?.text).toContain("Wrapped");
+	});
+
+	test("/sessions reports RPC errors", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.list", () => {
+			throw new Error("daemon down");
+		});
+		await submitInput(ctx, "/sessions");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("daemon down");
+	});
+
+	test("/select switches the selected agent and resets scroll", async () => {
+		const { ctx, state } = makeCtx();
+		state.scrollOffset = 9;
+		const exit = await submitInput(ctx, "/select bob");
+		expect(exit).toBe(false);
+		expect(state.selectedAgentId).toBe("a-bob");
+		expect(state.scrollOffset).toBe(0);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("Bob");
+
+		await submitInput(ctx, "/select ghost");
+		expect(state.selectedAgentId).toBe("a-bob");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("ghost");
+	});
+
+	test("/select without argument shows usage", async () => {
+		const { ctx, state } = makeCtx();
+		await submitInput(ctx, "/select");
+		expect(state.selectedAgentId).toBe("a-to");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("Usage");
+	});
+
+	test("/quit and /exit request exit and make no RPC calls", async () => {
+		const { ctx, client, exitCount } = makeCtx();
+		expect(await submitInput(ctx, "/quit")).toBe(true);
+		expect(exitCount()).toBe(1);
+		expect(await submitInput(ctx, "/exit")).toBe(true);
+		expect(exitCount()).toBe(2);
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("unknown slash commands are sent as prompts", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.prompt", () => ({ ok: true }));
+		await submitInput(ctx, "/unknown arg");
+		expect(client.calls).toEqual([
+			{ method: "session.prompt", params: { sessionId: "s1", text: "/unknown arg" } },
+		]);
+		expect(state.input).toBe("");
+	});
+});
+
+describe("submitInput prompt path", () => {
+	test("sends prompt text, clears input, selects TO and scrolls to bottom", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.prompt", () => ({ ok: true }));
+		state.input = "hello";
+		state.selectedAgentId = "a-bob";
+		state.scrollOffset = 12;
+
+		const exit = await submitInput(ctx, "  hello world  ");
+		expect(exit).toBe(false);
+		expect(client.calls).toEqual([
+			{ method: "session.prompt", params: { sessionId: "s1", text: "hello world" } },
+		]);
+		expect(state.input).toBe("");
+		expect(state.selectedAgentId).toBe("a-to");
+		expect(state.scrollOffset).toBe(0);
+		expect(state.banner).toBeNull();
+	});
+
+	test("empty input makes no RPC call", async () => {
+		const { ctx, state, client } = makeCtx();
+		state.input = "ignored";
+		await submitInput(ctx, "   ");
+		expect(state.input).toBe("");
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("prompt failure responses and exceptions set an error banner", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.prompt", () => ({ ok: false, error: "busy" }));
+		await submitInput(ctx, "first");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("busy");
+
+		client.on("session.prompt", () => {
+			throw new Error("socket closed");
+		});
+		await submitInput(ctx, "second");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("socket closed");
+	});
+
+	test("a slash command that errors locally is not sent as a prompt", async () => {
+		const { ctx, client } = makeCtx();
+		await submitInput(ctx, "/cancel");
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+	});
+});
+
+// Silence unused import lint in editors (LogEntry used in type annotations above).
+const _typeCheck: LogEntry | null = null;
+void _typeCheck;

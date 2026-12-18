@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# INCEPTION CLI launcher (symlink-safe)
+set -euo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+exec bun "$DIR/src/cli.ts" "$@"

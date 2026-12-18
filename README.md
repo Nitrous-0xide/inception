@@ -1,0 +1,327 @@
+# INCEPTION
+
+**Layered, autonomous, high-concurrency CLI agent harness** — Bun/TypeScript, zero runtime dependencies.
+
+INCEPTION runs a live family tree of LLM agents that work in parallel on your machine. You talk to **TO** (**The Orchestrator**, layer 0). TO delegates to layer 1 agents, they spawn layer 2 agents, and so on — with no depth limit. Agents run autonomously in a background daemon, keep working after you close the UI, and coordinate through a shared round table.
+
+> Terminology: **TO** is the layer 0 orchestrator. Children are **layer N agents** (or lower-layer agents) — never "subagents". A **session** is one independent conversation tree rooted at a TO agent.
+
+---
+
+## Architecture
+
+```
+┌────────────┐   Unix socket / TCP (NDJSON) ┌──────────────────────────────┐
+│ CLI / TUI  │ ◄──────────────────────────► │  inception daemon            │
+│ (client)   │    calls + broadcast events  │  • runtime & agent graph     │
+└────────────┘                              │  • LLM loop / tools          │
+                                            │  • global slot scheduler     │
+                                            │  • persistence (sessions)    │
+                                            └──────────────┬───────────────┘
+                                                           │
+                                       $INCEPTION_HOME/sessions/<id>.json
+                                       $INCEPTION_HOME/prompts|skills|tools
+```
+
+- **The daemon** (`src/daemon.ts`) owns all runtime state: agents, sessions, the global concurrency cap, provider selection, persistence, and LLM calls. It exposes newline-delimited JSON RPC over a **Unix socket** on POSIX (`$INCEPTION_HOME/daemon.sock`) or a **loopback TCP listener with a random auth token** on Windows; both write a discovery file `$INCEPTION_HOME/daemon.json` (mode 0600; `INCEPTION_TRANSPORT=tcp` forces TCP on POSIX). Runtime events (`agent.update`, `agent.log`, `agent.delta`, `message`, `slots`, …) are broadcast to every connected client.
+- **CLI / TUI** (`src/cli.ts`, `src/tui.ts`, `src/render.ts`) is a thin client. It auto-starts the daemon when needed, then attaches over the discovered endpoint. Closing the UI (`Ctrl+C`, `/quit`) only detaches — agents keep running, messages keep flowing, and results are persisted.
+- **Persistence** (`src/store.ts`) atomically writes each session (agents, transcripts, inboxes, wire traffic) to `$INCEPTION_HOME/sessions/<id>.json`. On daemon restart, sessions are reloaded; agents that were running/queued are restored as idle.
+- **Idle lifecycle:** the daemon exits on its own after 15 minutes with no connected clients and no running or queued agents.
+
+Source layout:
+
+| Path | Role |
+| --- | --- |
+| `src/cli.ts` | argument parsing, daemon auto-start, TUI / print / daemon / maxagents / sessions / providers / models commands |
+| `src/daemon.ts`, `src/protocol.ts`, `src/endpoint.ts` | RPC server/client (Unix socket or authenticated loopback TCP), endpoint discovery, daemon lifecycle |
+| `src/providers.ts` | built-in provider presets (~29), custom provider routes, auto model detection (`/models` + `/v1` probing), model cache, provider resolution |
+| `src/runtime.ts` | agent graph, scheduler, messaging rules, agent loop, tool dispatch, persistence hooks |
+| `src/tools.ts`, `src/library.ts`, `src/prompts.ts` | built-in/custom tools, skills, prompt MD files, system prompt composition |
+| `src/llm.ts` | OpenAI-compatible streaming client (SSE, tool calls, retries/backoff) |
+| `src/tui.ts`, `src/render.ts`, `src/tree.ts`, `src/format.ts` | interactive TUI, deterministic ANSI frame renderer, tree helpers |
+| `src/store.ts`, `src/config.ts`, `src/fsutil.ts`, `src/print.ts`, `src/types.ts` | persistence, paths/config, atomic cross-platform file writes, one-shot print mode, shared types |
+
+---
+
+## Install & run
+
+Requires [Bun](https://bun.sh). No external runtime dependencies.
+
+```bash
+cd /path/to/inception
+bun install                 # dev deps only (types + test runner)
+bun src/cli.ts              # or: ./bin/inception
+```
+
+`./bin/inception` is a launcher around `bun src/cli.ts "$@"`. To call it from anywhere:
+
+```bash
+ln -s "$PWD/bin/inception" ~/.local/bin/inception   # or any directory on your PATH
+# then simply:
+inception
+```
+
+### Windows
+
+INCEPTION runs on Windows with [Bun for Windows](https://bun.sh) (no WSL required).
+
+```powershell
+# PowerShell
+.\bin\inception.ps1
+.\bin\inception.ps1 --version
+
+# Command Prompt
+bin\inception.cmd --version
+
+# Or invoke Bun directly
+bun bin\inception.mjs
+bun src\cli.ts
+```
+
+- **Data directory:** `%USERPROFILE%\.inception` (same layout as `~/.inception`; override with `INCEPTION_HOME`).
+- **Daemon transport:** on Windows the daemon uses a loopback TCP endpoint with an auth token and a JSON discovery file (`daemon.json`) under `%USERPROFILE%\.inception` instead of a Unix socket. This is automatic; CLI/TUI clients discover it without configuration.
+- **Shell tool:** `shell` runs PowerShell by default on Windows (`powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand <base64 UTF-16LE>`, with UTF-8 output encoding forced so redirected output is not mojibake). Set `INCEPTION_SHELL=cmd` for `cmd.exe`, `INCEPTION_SHELL=pwsh` for PowerShell 7+, or `INCEPTION_SHELL=bash` if Git Bash/WSL bash is on `PATH`. Idle/timed-out shell commands are killed as a process tree (`taskkill /T /F`) on Windows.
+- **Custom tools:** `create_tool` supports `powershell` (`.ps1`), `python` (`.py`), and `node` (`.js`) on Windows; `bash` works only when a `bash` executable is available. Override executable lookup with `INCEPTION_POWERSHELL`, `INCEPTION_PYTHON`, `INCEPTION_NODE`, or `INCEPTION_BASH`.
+- **Terminal:** use Windows Terminal (or another ANSI-capable terminal); the legacy `cmd.exe` console may render the TUI colors and box drawing incorrectly.
+- **Providers:** the provider commands and preset/custom endpoints described under [Configuration & provider resolution](#configuration--provider-resolution) work the same on Windows; API keys can come from environment variables set via `setx` or PowerShell `$env:NAME = "..."`.
+
+### Commands
+
+```bash
+inception                       # open the TUI with a new session
+inception --resume <sessionId>  # open the TUI on an existing session
+inception -p "<message>"        # one-shot: ask TO, wait for completion, print result
+inception maxagents [N]         # show or set the global concurrent agent cap
+inception sessions              # list sessions (--json for machine output)
+inception daemon [run|start|stop|status]
+
+inception providers [list]      # list built-in + custom providers, active marker
+inception providers add <name> --url <route> [--key KEY | --key-env VAR] [--model ID] [--no-detect] [--no-use]
+inception providers use <name> [--model ID|auto] [--key KEY] [--url <route>]
+inception providers detect --url <route> [--key KEY]     # detect models without saving
+inception providers remove <name>
+inception models [provider] [--refresh] [--json]         # list models for a provider
+inception model [model-id|auto]                          # show or set the active model
+```
+
+Options:
+
+| Flag | Meaning |
+| --- | --- |
+| `-C, --cwd <dir>` | working directory for the session (default: current dir) |
+| `--title <text>` | session title (otherwise derived from the first prompt) |
+| `--timeout <ms>` | print-mode timeout (default `600000`) |
+| `--no-wait-agents` | print mode returns as soon as TO's turn ends, without waiting for descendants |
+| `--json` | JSON output for `sessions` / `maxagents` |
+| `-h, --help`, `-v, --version` | help / version |
+
+`inception "message"` is shorthand for print mode. In print mode, TO's assistant output streams to stdout while concise tool/agent activity goes to stderr; it waits for TO and (by default) all agents in the session, and exits `0` on success or `1` on failure/timeout.
+
+### Configuration & providers
+
+Everything lives under `$INCEPTION_HOME` (default `~/.inception`). Override it to run isolated instances:
+
+```bash
+INCEPTION_HOME=/tmp/inception-dev ./bin/inception
+```
+
+INCEPTION works with any **OpenAI-compatible** endpoint (`POST <baseUrl>/chat/completions`). Provider settings are managed while the daemon runs — changes take effect on the next model call, no restart needed.
+
+#### Built-in providers
+
+29 presets ship in `src/providers.ts`: `openai`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `deepinfra`, `mistral`, `xai`, `perplexity`, `cerebras`, `sambanova`, `nebius`, `hyperbolic`, `novita`, `siliconflow`, `moonshot`, `zhipu`, `dashscope` (Qwen), `ark` (Volcengine), `gemini` (Google AI Studio), `github`, `huggingface`, `requesty`, `openkodo`, plus local `ollama`, `lmstudio`, `llamacpp`, `vllm`. Each reads its standard API-key environment variable (e.g. `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `HF_TOKEN`/`HUGGINGFACE_TOKEN`, …). Local presets need no key.
+
+```bash
+export OPENROUTER_API_KEY=...                 # auto-selected when no provider is configured
+inception providers list                      # shows configured status, active marker, models
+inception providers use openrouter --model auto   # auto-detect and pick a model
+inception providers use openrouter --model anthropic/claude-sonnet-4
+inception model                               # show active provider/model/baseUrl
+inception models openrouter                   # list models (live /models, cached fallback)
+inception model openai/gpt-4o-mini            # switch model id directly (no validation)
+```
+
+#### Custom providers & auto model detection
+
+Add any OpenAI-compatible API route; INCEPTION probes `<route>/models` (and `<route>/v1/models` if needed), parses OpenAI/Ollama-style model lists, picks a sensible chat model, stores the provider, and activates it:
+
+```bash
+inception providers add myapi --url https://api.example.com/v1 --key sk-... 
+inception providers add myapi --url https://api.example.com --key-env MY_API_KEY   # key from env
+inception providers add local --url http://localhost:11434                  # bare host -> probes /models then /v1/models
+inception providers add local --url http://localhost:11434 --model llama3.2 --no-detect   # add by model id only
+inception providers detect --url https://api.example.com/v1 --key sk-...    # inspect without saving
+inception providers remove myapi
+```
+
+- `--url` accepts a base URL, a bare host (scheme defaults to `https://`, `http://` for localhost/LAN), or a full `…/v1/chat/completions` route (normalized); version suffixes like `/v1`, `/v1beta/openai`, `/api/paas/v4`, `/api/v3`, `/compatibility/v1`, `/v3/openai` are preserved.
+- With `--model <id>`, that model id is used directly and added to the provider's model list; detection still runs best-effort unless `--no-detect` is passed. If detection fails and no `--model` was given, you get a clear error telling you to pass `--model <id>`.
+- Extra headers: `--header "Name: Value"` (repeatable). API keys can be stored in `config.json` (mode 0600) via `--key` or referenced from the environment via `--key-env VAR`; custom providers also check `INCEPTION_<NAME>_API_KEY` and `<NAME>_API_KEY`.
+- Detected model lists are cached in `$INCEPTION_HOME/models-cache.json`; `inception models` falls back to cache/static lists with a warning when the route is unreachable.
+- An explicit model id always wins over detection. `inception model <id>` sets the active model for the current provider; `inception model auto` re-detects and picks one.
+
+#### Resolution order
+
+1. `INCEPTION_PROVIDER` (provider name) + optional `INCEPTION_BASE_URL` / `INCEPTION_API_KEY` / `INCEPTION_MODEL` overrides
+2. `provider` field in `$INCEPTION_HOME/config.json` (+ `model`, `providers.<name>` entry or built-in preset)
+3. Legacy direct route: `INCEPTION_BASE_URL` / `OPENAI_BASE_URL` / `config.json` `baseUrl` + `apiKey` + `model`
+4. Auto-select the first built-in provider whose env key is set (static default/cached model, or live detection if no model is known yet — then persisted to config)
+5. First configured custom provider in `config.json` `providers`
+6. First provider in `~/.pi/agent/models.json`
+7. `~/.config/openkodo/config.json`
+
+`config.json` is written atomically with mode `0600` when settings change. Never commit or paste real API keys into issues or docs.
+
+Config fields: `maxAgents` (default 20, or `INCEPTION_MAX_AGENTS`), `provider`, `model`, `providers` (custom routes), legacy `baseUrl`/`apiKey`, `maxTokens`, `maxSteps` (default 80 LLM steps per run), `defaultCwd`.
+
+---
+
+## How INCEPTION works
+
+### Rules
+
+- **You ↔ TO only.** The user talks only to TO (layer 0); TO talks only to the user.
+- **TO ↔ layer 1 only.** Only layer 1 agents may exchange direct messages with TO, in both directions. TO may only `send_message` to layer 1 agents.
+- **Escalation.** Layer ≥2 agents cannot message TO directly. `escalate_to_to` delivers to their **layer 1 ancestor** (for a layer 1 agent it goes straight to TO), and that ancestor relays to TO when needed.
+- **Round table.** Every other pair of agents — any layer, any branch — may message each other directly with `send_message`.
+- **Global slots.** `/maxagents N` (or `inception maxagents N`) sets the maximum number of concurrently running agents **across all sessions** (default 20, persisted in `config.json`; `0` is allowed). TO is never blocked by the cap. Layer ≥1 agents that need to run while the cap is full are queued **FIFO** and start automatically when a slot frees.
+- **Aggressive delegation.** System prompts include live slot counts and explicitly push agents to spawn lower-layer agents whenever free slots exist, even if extra agents will queue.
+- **Naming.** The spawning agent assigns each child a unique name within the session (reserved names like `TO`, `user`, `system` are rejected).
+- **Limits.** Messages are capped at 16,000 chars and 120/minute per sender; inboxes hold 100 pending messages; the spawn queue holds 500 waiting agents. Each agent run ends after `maxSteps` LLM turns (default 80).
+
+### Agent tools
+
+All agents:
+
+`read`, `write`, `shell`, `web_search`, `spawn_agent`, `list_agents`, `send_message`, `escalate_to_to`, `wait_for_agents`, `cancel_agent`
+
+Layer 0 and layer 1 only:
+
+`create_skill`, `create_tool`
+
+TO (layer 0) only:
+
+`read_agent_md`, `update_agent_md`
+
+Plus any custom tools in the shared library (`$INCEPTION_HOME/tools`), which appear in every agent's tool list. Tools unavailable to a layer are not offered to it, and the runtime enforces the same restrictions server-side.
+
+Notes:
+- `spawn_agent` creates a child in the layer directly below the caller; it starts immediately or queues FIFO. The child's final result is delivered back to its parent's inbox.
+- `wait_for_agents` blocks until targets (default: direct children) finish or a new message arrives, up to 300s.
+- `cancel_agent` cancels a descendant (optionally a whole subtree).
+- `web_search` uses DuckDuckGo Lite (`INCEPTION_SEARCH_ENDPOINT` overrides the endpoint).
+- `shell` runs bash in the agent's working directory with a default 120s timeout (max 600s). On Windows it runs PowerShell unless `INCEPTION_SHELL` is set (see [Windows](#windows)).
+- `read`/`write` resolve relative paths against the agent's working directory and `~`.
+
+### Skills, custom tools, and prompt MD files
+
+**Prompt MD files** (`$INCEPTION_HOME/prompts/`): `to.md`, `layer1.md`, `layer.md` — the role instructions for TO, layer 1 agents, and layer ≥2 agents respectively. Defaults are created on first start. **Only TO may edit them**, via `read_agent_md` / `update_agent_md`; edits take effect on every agent's next turn. Each agent's system prompt is composed from the relevant MD file, runtime-enforced contact rules, the live slots count, the live agent tree, and the skills list.
+
+**Skills** (`$INCEPTION_HOME/skills/<slug>/SKILL.md`): reusable playbooks listed in every agent's system prompt with name, description, and file path. Agents are instructed to `read` the `SKILL.md` before using a skill. TO and layer 1 agents can create them with `create_skill`; you can also add one by hand:
+
+```markdown
+---
+name: Release Checklist
+description: Steps to verify and tag a release
+---
+
+1. Run the test suite...
+```
+
+**Custom tools** (`$INCEPTION_HOME/tools/`): metadata JSON `<slug>.json` plus an executable script `<slug>.sh|.py|.js|.ps1`. TO and layer 1 agents can create them with `create_tool` (name, description, JSON-Schema `parameters`, script, interpreter `bash|python|node|powershell`). At call time the tool receives its arguments as JSON on **stdin** and in `$INCEPTION_TOOL_ARGS`, with `INCEPTION_AGENT_NAME`, `INCEPTION_AGENT_ID`, `INCEPTION_LAYER`, `INCEPTION_SESSION_ID`, `INCEPTION_CWD` also set; it prints its result to stdout and times out after 60s. Invalid entries on disk are ignored.
+
+---
+
+## The TUI
+
+Layout (wide terminals):
+
+- **Header:** `INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents <total>`
+- **Left — conversation pane:** transcript of the selected agent (default TO), colored by entry type, with live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up.
+- **Right — agent tree:** vertical family tree with `[L0]`/`[L1]`/… labels, spawner-assigned names, status glyphs, tasks, and `⇄ peers` markers while talking. Selected row is highlighted; rows window to keep selection visible.
+- **Right — live links:** active agent-to-agent conversations as animated wires (`NameA[L1] ━━●━━⇄━━ NameB[L2] "preview"`), with a dot moving toward the receiver.
+- **Right — round table:** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
+- **Bottom:** input line `> …█`, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away).
+
+Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the tree pane stacks above the conversation.
+
+### Slash commands
+
+| Command | Effect |
+| --- | --- |
+| `/maxagents [N]` | show or set the global concurrent agent cap (non-negative integer) |
+| `/model [id\|auto]` | show the active provider/model, or switch model id (or auto-detect one) |
+| `/models [provider]` | list models for the active or named provider |
+| `/providers` | show the active provider and available provider count |
+| `/help` | list commands and keys in the banner |
+| `/cancel <name>` | cancel an agent (or interrupt TO's current run if you name TO) |
+| `/select <name>` | switch the conversation pane to that agent |
+| `/sessions` | list sessions in the banner (current one marked `*`) |
+| `/quit` / `/exit` | exit the UI — daemon and agents keep running |
+
+Unknown `/…` input is sent to TO as ordinary prompt text.
+
+### Key bindings
+
+| Key | Action |
+| --- | --- |
+| `Enter` | send to TO (or run a slash command); the pane jumps to TO and scrolls to bottom |
+| `Tab` / `Shift-Tab` | switch the selected agent (tree order) |
+| `Up` / `Down` | switch agent when the input is empty |
+| `PgUp` / `PgDn` | scroll the conversation transcript |
+| `Backspace` | delete a character |
+| `Esc` | clear input |
+| `Ctrl+U` | clear input |
+| `Ctrl+L` | force redraw |
+| `Ctrl+C` | detach/exit (agents keep running) |
+
+Bracketed paste is supported. The TUI redraws at ~10 fps for link/status animations and handles resize cleanly.
+
+---
+
+## Files under `$INCEPTION_HOME` (default `~/.inception`)
+
+```
+daemon.sock            Unix socket for CLI/TUI clients (POSIX)
+daemon.json            daemon discovery endpoint (Unix path, or TCP host/port + auth token on Windows; mode 0600)
+daemon.pid             daemon PID
+daemon.log             daemon stdout/stderr (startup + runtime errors)
+config.json            maxAgents, provider/model selection, custom providers, maxSteps, defaultCwd (mode 0600)
+models-cache.json      cached model lists per provider from live auto-detection
+sessions/<id>.json     persisted sessions: agent defs, transcripts, inboxes, wire traffic
+prompts/to.md          TO role prompt (layer 0)
+prompts/layer1.md      layer 1 role prompt
+prompts/layer.md       layer ≥2 role prompt
+skills/<slug>/SKILL.md reusable skill playbooks
+tools/<slug>.json      custom tool metadata (name, description, parameters, interpreter, scriptPath)
+tools/<slug>.sh|.py|.js|.ps1  custom tool script
+```
+
+Session IDs look like `s<hex>`; agent IDs look like `A01`, `A02`, … (TO is the session's root agent).
+
+---
+
+## Testing & development
+
+```bash
+bun test               # unit tests in test/ (no network; mock chat/mock servers)
+bun run typecheck      # tsc --noEmit
+bun src/daemon.ts      # run the daemon in the foreground for debugging
+```
+
+Tests use temporary `INCEPTION_HOME` directories so they never touch your real sessions or config. `bun run start` is an alias for `bun src/cli.ts`; `bun run daemon` runs `src/daemon.ts`.
+
+---
+
+## Troubleshooting
+
+- **Daemon won't start / "Could not start the INCEPTION daemon":** the CLI prints the tail of `$INCEPTION_HOME/daemon.log`. Check provider variables and permissions on `$INCEPTION_HOME`, then run `bun src/daemon.ts` in the foreground to see full output.
+- **Check status:** `inception daemon status` (returns JSON with `ok`, `version`, `pid`, `maxAgents`, `slots`). Stop with `inception daemon stop`.
+- **Stale endpoint/pid:** `inception daemon stop` waits for the endpoint to disappear; if the process was killed hard, remove `$INCEPTION_HOME/daemon.pid` and `daemon.json` (plus `daemon.sock` on POSIX) or use a fresh `INCEPTION_HOME`. The next daemon start overwrites the discovery file automatically.
+- **Daemon exits when idle:** expected after 15 minutes with no connected clients and no running/queued agents; the next CLI command auto-starts it and reloads persisted sessions.
+- **UI detached but work continues:** reattach with `inception --resume <sessionId>` (see `inception sessions`).
+- **Agent appears stuck queued:** the global cap is full — check `slots r/m` in the header or `inception maxagents`; raise the cap with `/maxagents N` or wait for running agents to finish. TO itself is never queued.
+- **Provider errors:** run `inception providers list`, `inception model`, and `inception models <provider> --json` to check the active route/key/model. HTTP failures surface in agent logs and the TUI banner. Verify the endpoint is OpenAI-compatible (the harness posts to `<baseUrl>/chat/completions`). Add or fix a route with `inception providers add` / `inception providers use`; override a single model with `inception model <id>`.
+- **Windows: no window flash / daemon survives terminal close:** the daemon is spawned detached with `windowsHide` and ignores `SIGHUP`; `/quit` or closing the TUI leaves agents running. To force-stop, use `inception daemon stop`.
+- **Windows: a custom tool fails with "bash interpreter not available":** create tools with `powershell`, `python`, or `node` on Windows (or install Git Bash and ensure `bash` is on `PATH`).
+- **Clean slate:** point `INCEPTION_HOME` at a new directory; existing `~/.inception` data is left untouched.
