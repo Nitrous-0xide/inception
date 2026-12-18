@@ -12,8 +12,8 @@
  */
 
 import { StringDecoder } from "node:string_decoder";
-import { statSync } from "node:fs";
-import { homedir } from "node:os";
+import { statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import {
 	buildPalette,
@@ -26,6 +26,8 @@ import { ANSI, oneLine, padAnsi, stripAnsi } from "./format";
 import { renderFrame } from "./render";
 import type { RpcClient } from "./protocol";
 import { renderTreeRows } from "./tree";
+import { compareSemver, parseSemver } from "./update";
+import { VERSION } from "./version";
 import type {
 	AgentSnapshot,
 	ClientState,
@@ -49,8 +51,8 @@ const MAX_LOGS_PER_AGENT = 1000;
 const MAX_SCROLL = 50_000;
 
 export const HELP_TEXT =
-	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit · " +
-	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+C: detach";
+	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste · " +
+	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+C: detach";
 
 // ---------------------------------------------------------------------------
 // TUI options / minimal client contracts
@@ -90,7 +92,7 @@ export type Key =
 	| { type: "pgup" }
 	| { type: "pgdn" }
 	| { type: "esc" }
-	| { type: "ctrl"; key: "c" | "u" | "l" | "t" };
+	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" };
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -237,6 +239,8 @@ export class KeyParser {
 				keys.push({ type: "ctrl", key: "l" });
 			} else if (cp === 0x14) {
 				keys.push({ type: "ctrl", key: "t" });
+			} else if (cp === 0x01) {
+				keys.push({ type: "ctrl", key: "a" });
 			} else if (cp < 0x20) {
 				// Other control characters: ignore.
 			} else {
@@ -385,6 +389,7 @@ export function createClientState(snapshot: SessionSnapshot): ClientState {
 		connected: true,
 		palette: null,
 		collapsed: false,
+		mapFullscreen: false,
 	};
 
 	// Reconstruct active links from recent wire history.
@@ -581,6 +586,17 @@ export function toggleCollapsed(state: ClientState): boolean {
 	return state.collapsed;
 }
 
+/**
+ * Toggle the full-screen agent map (Ctrl+A). Returns the new value of
+ * `state.mapFullscreen`. The renderer decides how to draw it; this is only the
+ * flag. Selection and scroll position are left alone so toggling back restores
+ * the previous view.
+ */
+export function toggleMapFullscreen(state: ClientState): boolean {
+	state.mapFullscreen = !state.mapFullscreen;
+	return Boolean(state.mapFullscreen);
+}
+
 // ---------------------------------------------------------------------------
 // Image attachments (/image)
 // ---------------------------------------------------------------------------
@@ -661,6 +677,205 @@ export function clearComposer(state: ClientState): boolean {
 
 
 // ---------------------------------------------------------------------------
+// Clipboard images (/paste)
+// ---------------------------------------------------------------------------
+
+/** Result of a clipboard read: the temp PNG path, or why there is none. */
+export type ClipboardImageResult =
+	| { ok: true; path: string }
+	| { ok: false; error: string };
+
+/** Exit code the platform helpers use for "the clipboard holds no image". */
+const NO_IMAGE_EXIT = 3;
+/** Exit code the platform helpers use for "the clipboard holds text, not an image". */
+const TEXT_NOT_IMAGE_EXIT = 4;
+/**
+ * How long a single clipboard probe may take before we give up. Generous on
+ * purpose: a warm powershell.exe answers in ~0.5-1.3s, but the first call after
+ * boot (cold System.Drawing load) has been measured at ~11s.
+ */
+const CLIPBOARD_TIMEOUT_MS = 30_000;
+
+/** True when the clipboard error means "there is text, not an image". */
+export function isTextNotImageError(error: string | undefined): boolean {
+	return /text, not an image/i.test(String(error ?? ""));
+}
+
+interface ClipboardCommand {
+	cmd: string[];
+	env?: Record<string, string>;
+}
+
+/**
+ * The per-platform commands that write the clipboard image to `dest`.
+ *
+ * Every variant must exit 0 and write `dest` on success, `NO_IMAGE_EXIT` when
+ * the clipboard holds no image at all, and `TEXT_NOT_IMAGE_EXIT` when it holds
+ * text (so the banner can say so).
+ *
+ *  - win32: PowerShell + System.Windows.Forms.Clipboard. `-Sta` is required,
+ *    the clipboard APIs need a single-threaded apartment.
+ *  - darwin: `pngpaste` (brew) if installed, else `osascript` asking for the
+ *    «class PNGf» flavour of the clipboard.
+ *  - linux: `wl-paste` (Wayland) then `xclip` (X11); both write raw bytes.
+ */
+export function clipboardImageCommands(dest: string): ClipboardCommand[] {
+	if (process.platform === "win32") {
+		// Single quotes are safe inside the double-quoted -Command argument:
+		// PowerShell does not interpolate a single-quoted literal.
+		const ps = [
+			// $ProgressPreference=SilentlyContinue stops powershell.exe writing a
+			// CLIXML progress record to stderr on the first Add-Type, which would
+			// otherwise look like an error on the success path.
+			"$ProgressPreference='SilentlyContinue';",
+			"Add-Type -AssemblyName System.Drawing;",
+			"Add-Type -AssemblyName System.Windows.Forms;",
+			"$img=[System.Windows.Forms.Clipboard]::GetImage();",
+			// GetImage() alone decides: a clipboard that carries BOTH text and an
+			// image (a browser or Word copy) must still paste the image, so text is
+			// only consulted to pick a better error message. $null on the left is
+			// the safe comparison idiom.
+			`if($null -eq $img){ if([System.Windows.Forms.Clipboard]::ContainsText()){ exit ${TEXT_NOT_IMAGE_EXIT} } exit ${NO_IMAGE_EXIT} };`,
+			`$img.Save('${dest.replace(/'/g, "''")}',[System.Drawing.Imaging.ImageFormat]::Png);`,
+		].join(" ");
+		return [
+			{
+				cmd: [
+					"powershell.exe",
+					"-NoProfile",
+					"-NonInteractive",
+					"-Sta",
+					"-Command",
+					ps,
+				],
+			},
+		];
+	}
+	if (process.platform === "darwin") {
+		return [
+			{ cmd: ["pngpaste", dest] },
+			{
+				cmd: [
+					"osascript",
+					"-e",
+					`write (the clipboard as «class PNGf») to (POSIX file "${dest}")`,
+				],
+			},
+		];
+	}
+	// linux / bsd: Wayland first, then X11.
+	return [
+		{ cmd: ["wl-paste", "--type", "image/png", "--no-newline"] },
+		{ cmd: ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"] },
+	];
+}
+
+/** Run a command and collect its exit code (never throws). */
+async function runClipboardCommand(
+	spec: ClipboardCommand,
+	timeoutMs: number,
+): Promise<{ code: number; stdout: Uint8Array; stderr: string; missing: boolean }> {
+	let proc: ReturnType<typeof Bun.spawn>;
+	try {
+		proc = Bun.spawn(spec.cmd, {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			windowsHide: true,
+			env: spec.env ? { ...(process.env as any), ...spec.env } : (process.env as any),
+		});
+	} catch (err: any) {
+		// ENOENT etc: this variant is simply not installed.
+		return { code: 127, stdout: new Uint8Array(), stderr: String(err?.message ?? err), missing: true };
+	}
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		try {
+			proc.kill();
+		} catch {
+			// ignore
+		}
+	}, timeoutMs);
+	try {
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(proc.stdout as ReadableStream).arrayBuffer(),
+			new Response(proc.stderr as ReadableStream).text(),
+			proc.exited,
+		]);
+		return {
+			code: timedOut ? 124 : (code ?? 1),
+			stdout: new Uint8Array(stdout),
+			stderr: timedOut ? `timed out after ${timeoutMs}ms` : stderr,
+			missing: false,
+		};
+	} catch (err: any) {
+		return { code: 1, stdout: new Uint8Array(), stderr: String(err?.message ?? err), missing: false };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Temp file a clipboard image is written to (never inside the repo). */
+export function clipboardTempPath(nowMs: number = Date.now()): string {
+	return join(tmpdir(), `inception-paste-${nowMs}.png`);
+}
+
+/**
+ * Read an image off the OS clipboard and write it to a temp PNG.
+ *
+ * Never throws: the caller gets `{ ok: false, error }` and can show a banner.
+ * `error` is one of `"no image on the clipboard"`,
+ * `"clipboard has text, not an image — use Ctrl+V"`, or a short reason.
+ */
+export async function readClipboardImage(
+	timeoutMs: number = CLIPBOARD_TIMEOUT_MS,
+): Promise<ClipboardImageResult> {
+	const dest = clipboardTempPath();
+	const variants = clipboardImageCommands(dest);
+	let lastReason = "no image on the clipboard";
+	for (const spec of variants) {
+		let res: Awaited<ReturnType<typeof runClipboardCommand>>;
+		try {
+			res = await runClipboardCommand(spec, timeoutMs);
+		} catch {
+			continue;
+		}
+		if (res.code === 0) {
+			// Windows/macOS helpers write the file themselves; the linux ones
+			// stream the PNG to stdout instead.
+			if (res.stdout.length > 0) {
+				try {
+					writeFileSync(dest, res.stdout);
+				} catch (err: any) {
+					return { ok: false, error: String(err?.message ?? err) };
+				}
+			}
+			let size = 0;
+			try {
+				size = statSync(dest).size;
+			} catch {
+				size = 0;
+			}
+			if (size > 0) return { ok: true, path: dest };
+			lastReason = "no image on the clipboard";
+			continue;
+		}
+		if (res.code === TEXT_NOT_IMAGE_EXIT) {
+			return { ok: false, error: "clipboard has text, not an image — use Ctrl+V" };
+		}
+		if (res.code === NO_IMAGE_EXIT) {
+			lastReason = "no image on the clipboard";
+			continue;
+		}
+		if (res.missing) continue; // this platform tool is not installed
+		const detail = oneLine(res.stderr ?? "", 120);
+		if (detail) lastReason = detail;
+	}
+	return { ok: false, error: lastReason };
+}
+
+// ---------------------------------------------------------------------------
 // Slash commands / input submission
 // ---------------------------------------------------------------------------
 
@@ -672,6 +887,39 @@ function errorMessage(err: unknown): string {
 	} catch {
 		return String(err);
 	}
+}
+
+/** True when `daemon` (version string from ping) is OLDER than `cli` (this CLI's VERSION). */
+function isOlderVersion(daemon: string, cli: string): boolean {
+	const a = parseSemver(daemon);
+	const b = parseSemver(cli);
+	if (!a || !b) return false;
+	return compareSemver(a, b) < 0;
+}
+
+/**
+ * A daemon older than this CLI answers "Unknown RPC method: X" — e.g. after a
+ * self-update that could not stop a busy daemon. Rewrite that failure into
+ * something actionable and remember the stale-daemon condition. Returns false
+ * (caller keeps its own message) for every other error.
+ */
+function warnStaleDaemonRpc(
+	state: ClientState,
+	what: string,
+	method: string,
+	err: unknown,
+	ts: number,
+): boolean {
+	const detail = errorMessage(err);
+	if (!/unknown rpc method/i.test(detail)) return false;
+	state.daemonOutdated = true;
+	setBanner(
+		state,
+		"error",
+		`${what}: the running daemon is older than this CLI (v${VERSION}) and has no ${method} — restart inception to enable it`,
+		ts,
+	);
+	return true;
 }
 
 function setBanner(state: ClientState, level: "info" | "error", text: string, ts: number): void {
@@ -706,6 +954,64 @@ export function selectPaletteCommand(state: ClientState, name: string): boolean 
 	if (idx < 0) return false;
 	state.palette = { ...state.palette, selected: idx };
 	return true;
+}
+
+/**
+ * Queue one image for the next prompt — the shared tail of /image and /paste.
+ * Returns true when the image ended up queued (attached, or already attached).
+ * Every outcome sets the banner, so callers do nothing else.
+ */
+export function queueImageAttachment(state: ClientState, imgPath: string, now: number): boolean {
+	const cwd = state.session?.cwd || process.cwd();
+	const queued = pendingAttachments(state);
+	if (queued.some((q) => sameImage(q, imgPath, cwd))) {
+		setBanner(
+			state,
+			"info",
+			`already attached ${imageBaseName(imgPath)} (${queued.length}/${MAX_ATTACHMENTS})`,
+			now,
+		);
+		return true;
+	}
+	if (queued.length >= MAX_ATTACHMENTS) {
+		setBanner(state, "error", `image: max ${MAX_ATTACHMENTS} attachments per message`, now);
+		return false;
+	}
+	const checked = checkImagePath(imgPath, cwd);
+	if (!checked.ok) {
+		setBanner(state, "error", `image: ${checked.reason}`, now);
+		return false;
+	}
+	state.attachments = [...queued, checked.path];
+	setBanner(
+		state,
+		"info",
+		`attached ${imageBaseName(checked.path)} (${state.attachments.length}/${MAX_ATTACHMENTS}) — it will be sent with your next message`,
+		now,
+	);
+	return true;
+}
+
+/**
+ * If a bracketed paste is exactly one existing image file path, queue it as an
+ * attachment (same banner as /image) and return true, so the caller does not
+ * also type the path into the input. Returns false for everything else — the
+ * caller then appends the paste as usual.
+ *
+ * Safety comes from checkImagePath: the text has to be an image extension that
+ * actually stat()s to a regular file under 5 MB. Prose, several paths, or a
+ * non-image file all fail that check and keep the plain append behaviour.
+ */
+export function tryAttachPastedImage(state: ClientState, pasted: string, now: number): boolean {
+	let text = String(pasted ?? "").trim();
+	if (!text) return false;
+	// Explorer's "Copy as path" wraps the path in double quotes.
+	if (text.length > 2 && text.startsWith('"') && text.endsWith('"')) text = text.slice(1, -1).trim();
+	const cwd = state.session?.cwd || process.cwd();
+	if (!checkImagePath(text, cwd).ok) return false;
+	// queueImageAttachment sets the banner either way; when it refuses (the
+	// 4-image cap) fall through so the text still lands in the input.
+	return queueImageAttachment(state, text, now);
 }
 
 /**
@@ -781,7 +1087,9 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 				state.links = {};
 				setBanner(state, "info", `cleared the round table (${res?.cleared ?? 0} messages)`, now());
 			} catch (err) {
-				setBanner(state, "error", `cleanup: ${errorMessage(err)}`, now());
+				if (!warnStaleDaemonRpc(state, "cleanup", "wire.clear", err, now())) {
+					setBanner(state, "error", `cleanup: ${errorMessage(err)}`, now());
+				}
 			}
 			return true;
 		}
@@ -996,35 +1304,25 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 			}
 
 			// Anything else is a path to attach. Duplicates are skipped, not stacked.
-			const imgPath = arg;
-			if (queued.some((q) => sameImage(q, imgPath, cwd))) {
-				setBanner(
-					state,
-					"info",
-					`already attached ${imageBaseName(imgPath)} (${queued.length}/${MAX_ATTACHMENTS})`,
-					now(),
-				);
-				return true;
-			}
-			if (queued.length >= MAX_ATTACHMENTS) {
-				setBanner(state, "error", `image: max ${MAX_ATTACHMENTS} attachments per message`, now());
-				return true;
-			}
-			const checked = checkImagePath(imgPath, cwd);
-			if (!checked.ok) {
-				setBanner(state, "error", `image: ${checked.reason}`, now());
-				return true;
-			}
-			state.attachments = [...queued, checked.path];
-			setBanner(
-				state,
-				"info",
-				`attached ${imageBaseName(checked.path)} (${state.attachments.length}/${MAX_ATTACHMENTS}) — it will be sent with your next message`,
-				now(),
-			);
+			// queueImageAttachment owns the validation and the banner wording, so
+			// /image and /paste stay byte-identical.
+			queueImageAttachment(state, arg, now());
 			return true;
 		}
 
+
+		case "paste": {
+			// /paste takes no arguments (any text after it is ignored) and never
+			// falls through to a prompt: it either attaches a clipboard image or
+			// explains, in the banner, why it could not.
+			const res = await readClipboardImage();
+			if (!res.ok) {
+				setBanner(state, "error", `paste: ${res.error}`, now());
+				return true;
+			}
+			queueImageAttachment(state, res.path, now());
+			return true;
+		}
 
 		case "quit":
 		case "exit": {
@@ -1102,7 +1400,9 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 			state.attachments = [];
 		}
 	} catch (err) {
-		setBanner(state, "error", `prompt failed: ${errorMessage(err)}`, now());
+		if (!warnStaleDaemonRpc(state, "prompt", "image attachments", err, now())) {
+			setBanner(state, "error", `prompt failed: ${errorMessage(err)}`, now());
+		}
 	}
 	return exitRequested;
 }
@@ -1299,11 +1599,19 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 				}
 				case "paste": {
 					const clean = sanitizePaste(key.text);
-					if (clean) {
-						state.input += clean;
-						syncCommandPalette(state);
+					if (!clean) break;
+					// A bracketed paste whose entire payload is ONE existing image file
+					// (a file copied in Explorer, or a path pasted on its own) becomes an
+					// attachment instead of being typed into the composer: a path sitting
+					// in the input would just be sent to TO as text. Everything else —
+					// prose, several paths, a non-image file — keeps the plain append.
+					if (tryAttachPastedImage(state, clean, ctx.now?.() ?? Date.now())) {
 						needsRedraw = true;
+						break;
 					}
+					state.input += clean;
+					syncCommandPalette(state);
+					needsRedraw = true;
 					break;
 				}
 				case "backspace": {
@@ -1412,6 +1720,10 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						redraw(true);
 					} else if (key.key === "t") {
 						toggleCollapsed(state);
+						needsRedraw = true;
+					} else if (key.key === "a") {
+						// Ctrl+A toggles the full-screen agent map.
+						toggleMapFullscreen(state);
 						needsRedraw = true;
 					}
 					break;
@@ -1527,6 +1839,34 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		}
 
 		redraw(true);
+
+		// A daemon older than this CLI means an update could not restart it (it was
+		// busy): RPCs added since its build (wire.clear, session.prompt images, …)
+		// fail. Ping once, non-blocking, and warn in the footer — never fatal.
+		try {
+			const pingClient = client as any;
+			if (typeof pingClient?.call === "function") {
+				void Promise.resolve(pingClient.call("ping", {}, 800))
+					.then((ping: any) => {
+						if (exiting) return;
+						const dv = String(ping?.version ?? "").trim().replace(/^v/i, "");
+						if (!dv || !isOlderVersion(dv, VERSION)) return;
+						state.daemonOutdated = true;
+						state.daemonVersion = dv;
+						setBanner(
+							state,
+							"info",
+							`daemon v${dv} is older than this CLI v${VERSION} — restart inception to enable new commands`,
+							Date.now(),
+						);
+					})
+					.catch(() => {
+						// ping unsupported or unreachable — never fatal
+					});
+			}
+		} catch {
+			// ignore
+		}
 
 		let lastSize = termSize();
 		timer = setInterval(() => {

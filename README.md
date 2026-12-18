@@ -55,7 +55,7 @@ curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/i
 
 - Installs `/usr/local/bin/inception` (plus a `/usr/bin/inception` symlink so even minimal `PATH`s find it).
 - Detects `x86_64` → `inception-linux-x64`, `aarch64` → `inception-linux-arm64`.
-- Optional env overrides: `INCEPTION_VERSION=v0.1.5`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
+- Optional env overrides: `INCEPTION_VERSION=v0.1.6`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
 
 ### Windows (PowerShell 5.1+)
 
@@ -79,8 +79,9 @@ Installed standalone binaries **check for a newer release on every start** and u
    - If the install directory is not writable (e.g. system-wide `/usr/local/bin` or `Program Files` installed by root/admin), the update is stored in `$INCEPTION_HOME/bin/inception[.exe]` with a `.version` sidecar and executed from there on this and all future starts — the original system binary stays untouched and re-execs the cached update.
 4. Re-executes the new binary with the same arguments. If an older daemon is running with **no active agents**, it is stopped first so the updated daemon starts; a daemon with running/queued agents is left alone so autonomous work is never interrupted.
 5. Prints `inception: updated to vX.Y.Z — restarting` to stderr only when a new binary was downloaded/installed; up-to-date starts are silent.
+6. While the asset downloads, one live progress line goes to **stderr** (never stdout, which would corrupt `-p` print mode and the TUI): `inception: downloading vX.Y.Z — 42% [██████░░░░░░░░░░] 48.1/115.8 MB`. On a TTY it is redrawn in place with `\r` at most 10×/s; when stderr is redirected only the start line, every 10% step and the final 100% line are printed. Without a `Content-Length` the bar is omitted (`inception: downloading vX.Y.Z — 48.1 MB`). It is followed by `inception: verifying checksum…`, and a failure prints `inception: update failed (<reason>)` (never suppressed).
 
-Disable or customize with env vars: `INCEPTION_NO_UPDATE=1` (skip checks), `INCEPTION_UPDATE_BASE=<url>` (mirror/repo base), `INCEPTION_RELEASE_URL=<url>` (download base), `INCEPTION_UPDATE_TIMEOUT_MS=<ms>` (latest-check timeout), `INCEPTION_UPDATE_DEBUG=1` (diagnostics). Auto-update is skipped in development/source mode (`bun src/cli.ts`) and in the internal `--daemon` child. The internal `INCEPTION_JUST_UPDATED` guard prevents re-update loops.
+Disable or customize with env vars: `INCEPTION_NO_UPDATE=1` (skip checks), `INCEPTION_UPDATE_BASE=<url>` (mirror/repo base), `INCEPTION_RELEASE_URL=<url>` (download base), `INCEPTION_UPDATE_TIMEOUT_MS=<ms>` (latest-check timeout), `INCEPTION_UPDATE_DEBUG=1` (diagnostics), `INCEPTION_UPDATE_QUIET=1` (silence the download-progress output; failures still print). Auto-update is skipped in development/source mode (`bun src/cli.ts`) and in the internal `--daemon` child. The internal `INCEPTION_JUST_UPDATED` guard prevents re-update loops.
 
 ### Manual download
 
@@ -291,16 +292,16 @@ Layout (wide terminals):
 
 - **Header:** `INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents <total>`
 - **Left — conversation pane (~66% of the width):** transcript of the selected agent (default TO), with assistant output rendered as styled Markdown (headings, bold, italic, inline code, fenced code blocks, bullet and ordered lists, blockquotes, horizontal rules, links), live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up. Each entry opens with a speaker label (`YOU`, or the agent's / peer's name with `←`/`→`) and every line of a user/assistant/message block carries a colored gutter bar (`▌ `) — magenta for you, cyan for agent output, green for incoming, blue for outgoing; tool rows have no bar, and one blank line separates entries from different speakers. `Ctrl+T` collapses thinking and tool-call/tool-result detail to single compact lines; press again to expand. A user message that carried attached images closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line.
-- **Right — agent map:** hierarchical agent rows with `[L0]`/`[L1]`/… labels, spawner-assigned names, status glyphs, and tasks; each active link is drawn inline on its sender's row as a connector (`══●══⇄══`) with an animated dot, the peer's name, and a message preview. Selected row is highlighted; rows window to keep selection visible. The map shows **live work only**: TO is always shown; every other agent appears only while its status is `running`, `queued` or `error`, plus the currently selected agent even while `idle`; `cancelled` agents (including dismissed ones) are always hidden — cancelled wins over selected — and links to hidden agents are dropped. The `◆ AGENT MAP` header counts only the visible agents and surviving links (`2 agents · 1 link`), while the top session header still counts every agent in the session (`slots.totalAgents`).
+- **Right — agent map:** the agent family laid out around an **invisible** ellipse (no outline is drawn): visible layer-1 agents are 5×3 robot faces (`╭───╮` / `│o_o│` / `╰───╯`) labelled `<glyph><Name>`, TO sits alone on the top row outside the ring, and every visible layer-2+ agent is a single-cell dot (`o` / `∘` / `•`) orbiting its nearest visible ancestor — one full lap per 12 ticks. Each active link is a dotted path with one animated `●`. When the pane is too small or too crowded (width < 30, height < 10, no agents, only TO visible, more faces than the area-based slot cap `clamp(floor(w*(h-4)/220), 8, 20)`, faces that cannot keep 7 columns / 5 rows apart, or a link dot that cannot be placed) the map falls back to the hierarchical row view, where the link is drawn inline on its sender's row as a connector (`══●══⇄══`) with the peer's name and a message preview; there the selected row is highlighted and rows window to keep it visible. The map shows **live work only**: TO is always shown; every other agent appears only while its status is `running`, `queued` or `error`, plus the currently selected agent even while `idle`; `cancelled` agents (including dismissed ones) are always hidden — cancelled wins over selected — and links to hidden agents are dropped. The `◆ AGENT MAP` header counts only the visible agents and surviving links (`2 agents · 1 link`), while the top session header still counts every agent in the session (`slots.totalAgents`). `Ctrl+A` expands the map to the full body — the conversation pane, the divider and the round-table feed are hidden while it is on, and the map header reads `◆ AGENT MAP — full screen (Ctrl+A to exit)`.
 - **Right — round table (below the agent map):** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
 - **Bottom:** input line `> …█` that wraps across up to 4 lines (tail-windowed) instead of scrolling horizontally, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away). When images are queued with `/image`, a `📎 N attached: a.png, b.jpg  (Ctrl+U clears)` row is drawn directly above the input rule.
-- **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description. Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close.
+- **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description. Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close. The list is capped at 12 rows (a header plus up to 11 commands) and windows with the selection, so at a typical terminal height a few of the older commands are scrolled out of view; the header shows which entry is selected (`3/13`).
 
 Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the map pane stacks above the conversation.
 
 ### Slash commands
 
-Type `/` to open the command palette (all commands listed, filtered as you type, `↑/↓` select, `Tab` complete, `Enter` run, `Esc` close).
+Type `/` to open the command palette (every command is in the list, filtered as you type, `↑/↓` select, `Tab` complete, `Enter` run, `Esc` close; the visible rows are capped and scroll with the selection).
 
 | Command | Effect |
 | --- | --- |
@@ -309,6 +310,7 @@ Type `/` to open the command palette (all commands listed, filtered as you type,
 | `/models [provider]` | list models for the active or named provider |
 | `/providers` | show the active provider and available provider count |
 | `/image <path\|clear>` | queue an image (alias `/img`) for the next prompt, list what is queued, or clear/remove them — see [Image attachments](#image-attachments-in-chat) |
+| `/paste` | attach the image on the OS clipboard to the next prompt (no arguments) — see [Image attachments](#image-attachments-in-chat) |
 | `/cleanup` | clear the round-table (wire) history for this session |
 | `/help` | list commands and keys in the banner |
 | `/cancel <name>` | cancel an agent (or interrupt TO's current run if you name TO) |
@@ -316,7 +318,7 @@ Type `/` to open the command palette (all commands listed, filtered as you type,
 | `/sessions` | list sessions in the banner (current one marked `*`) |
 | `/quit` / `/exit` | exit the UI — daemon and agents keep running |
 
-`/help` prints `HELP_TEXT` in the banner: the command list (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit`) plus the key help (`Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+C: detach`).
+`/help` prints `HELP_TEXT` in the banner: the command list (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste`) plus the key help (`Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+C: detach`).
 
 Bare `/model` prints the active model and provider, then the active provider's model list taken from the `models.list` RPC: `model: <id> · provider: <name> · 42 models (live): <first 5 ids> … (+37 more)`. The source in the model list is `live`, `cache`, or `static` (an empty list renders as `0 models (<source>)` with no ids). If `models.list` fails, the banner keeps the model/provider line and instead shows the active route's base URL and its resolution source (e.g. `(config)`, `(no route)`, `(unknown)`), followed by `models unavailable: <error>`. `/model <id>` and `/model auto` switch the model, and `/models [provider]` still lists a provider's models explicitly.
 
@@ -337,6 +339,19 @@ Queued images show on a `📎 N attached: a.png, b.jpg  (Ctrl+U clears)` row abo
 
 Under the hood: `ClientState.attachments` holds the queued paths, `session.prompt` carries them as `images: string[]`, `runtime.prompt(sessionId, text, images?)` validates and queues them with the prompt, and `buildUserContent()` in `src/llm.ts` turns the message into OpenAI multimodal content — `[{type:"text",text:"…"},{type:"image_url",image_url:{url:"data:image/png;base64,…"}}]` — with each file inlined by the daemon (`imageMimeFromPath` picks the MIME type, `isImageDataUrl` validates the shape). Base64 stays server-side: snapshots, events and `LogEntry.images` carry the file paths only, and `sanitizeMessages` keeps the multimodal parts on load so attached images survive a daemon restart.
 
+`/paste` takes no arguments: it reads an image off the OS clipboard, writes it to a temp PNG (`inception-paste-<epoch-ms>.png` in `os.tmpdir()`) and queues it through the same attachment machinery as `/image`, so it shows on the `📎 N attached:` row and rides the next prompt. Nothing is sent to TO, and an unreadable clipboard never falls through as prompt text.
+
+| Outcome | Banner |
+| --- | --- |
+| image copied | `attached inception-paste-1720000000000.png (1/4) — it will be sent with your next message` |
+| clipboard holds text | `paste: clipboard has text, not an image — use Ctrl+V` |
+| nothing to paste | `paste: no image on the clipboard` |
+| 4 already queued | `image: max 4 attachments per message` (shared with `/image`) |
+
+The read is per platform: Windows runs `powershell.exe -NoProfile -NonInteractive -Sta -Command` with `[System.Windows.Forms.Clipboard]::GetImage()`, macOS uses `pngpaste` when installed and otherwise `osascript`, and Linux tries `wl-paste` then `xclip`; each probe times out after 30s (a cold `powershell.exe` can take ~11s to load; exit codes 3 = no image, 4 = the clipboard holds text, which is what produces the `use Ctrl+V` hint). A file copied in Explorer arrives as a file list rather than text, so it reports `no image on the clipboard` — copy the image itself (or paste its path, below).
+
+Bracketed paste attaches too: a paste whose entire payload is exactly one existing image file path (quotes stripped, so Explorer's "Copy as path" works) is queued as an attachment and is not typed into the input. Prose, several paths, a non-image file, or an image over 5 MB are appended to the input exactly as before.
+
 ### Key bindings
 
 | Key | Action |
@@ -346,13 +361,14 @@ Under the hood: `ClientState.attachments` holds the queued paths, `session.promp
 | `Up` / `Down` | move the command-palette selection when it is open; switch agent when the input is empty |
 | `PgUp` / `PgDn` | scroll the conversation transcript |
 | `Ctrl+T` | collapse/expand thinking and tool-call/tool-result detail to single compact lines |
+| `Ctrl+A` | toggle the full-screen agent map (the map takes the whole body; the conversation pane, the divider and the round-table feed are hidden while it is on) |
 | `Backspace` | delete a character |
 | `Esc` | clear input |
 | `Ctrl+U` | clear input (also drops the slash palette and any queued image attachments) |
 | `Ctrl+L` | force redraw |
 | `Ctrl+C` | detach/exit (agents keep running) |
 
-Bracketed paste is supported. The TUI redraws at ~10 fps for link/status animations and handles resize cleanly.
+Bracketed paste is supported, and a paste that is exactly one existing image path is attached instead of typed (see [Image attachments](#image-attachments-in-chat)). The TUI redraws at ~10 fps and every animation is a pure function of `state.tick` — the `◆` brand/section marks pulse, `● connected` / `○ offline` breathe, a saturated slots counter shimmers, queued/error statuses breathe, the map's link dot pulses while a ping travels along the dotted paths, the `⇄` marker breathes, the newest round-table row shimmers and the streaming cursor `▍` blinks off for one frame in six. Resize is handled cleanly.
 
 ---
 
@@ -410,6 +426,7 @@ bun test
 - **Stale endpoint/pid:** `inception daemon stop` waits for the endpoint to disappear; if the process was killed hard, remove `$INCEPTION_HOME/daemon.pid` and `daemon.json` (plus `daemon.sock` on POSIX) or use a fresh `INCEPTION_HOME`. The next daemon start overwrites the discovery file automatically.
 - **Daemon exits when idle:** expected after 15 minutes with no connected clients and no running/queued agents; the next CLI command auto-starts it and reloads persisted sessions.
 - **UI detached but work continues:** reattach with `inception --resume <sessionId>` (see `inception sessions`).
+- **"older than this CLI" / unknown RPC method:** after a self-update the old daemon can survive while it is busy, so the fresh CLI/TUI attaches to it and newer RPCs (`wire.clear`, image prompts) fail. The update prints `inception: daemon vX.Y.Z is still running (busy) — new features need it restarted; it will exit when idle`; the TUI shows `daemon vX.Y.Z is older than this CLI vA.B.C — restart inception to enable new commands` on connect, and `/cleanup` or an image prompt reports `cleanup: the running daemon is older than this CLI (vA.B.C) and has no wire.clear — restart inception to enable it` (or `prompt: … has no image attachments …`). Restart inception once the agents finish; nothing is lost.
 - **Agent appears stuck queued:** the global cap is full — check `slots r/m` in the header or `inception maxagents`; raise the cap with `/maxagents N` or wait for running agents to finish. TO itself is never queued.
 - **Provider errors:** run `inception providers list`, `inception model`, and `inception models <provider> --json` to check the active route/key/model. HTTP failures surface in agent logs and the TUI banner. Verify the endpoint is OpenAI-compatible (the harness posts to `<baseUrl>/chat/completions`). Add or fix a route with `inception providers add` / `inception providers use`; override a single model with `inception model <id>`.
 - **Windows: no window flash / daemon survives terminal close:** the daemon is spawned detached with `windowsHide` and ignores `SIGHUP`; `/quit` or closing the TUI leaves agents running. To force-stop, use `inception daemon stop`.

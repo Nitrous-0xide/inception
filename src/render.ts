@@ -109,14 +109,72 @@ function layerColor(layer: number): number {
 	return LAYER_COLORS[Math.floor(layer)] ?? 75;
 }
 
-function statusColor(status: AgentStatus): number {
+// ---------------------------------------------------------------------------
+// Tick-driven animation (COLOUR ONLY)
+//
+// `renderFrame()` must stay a pure function of (state, width, height): every
+// animation below is derived from `state.tick` alone (the TUI bumps it once per
+// 100 ms frame — TICK_MS in src/tui.ts), so the same state always renders the
+// same bytes. Animations change COLOUR choices only, plus the one glyph that was
+// already tick-dependent (the streaming cursor blinks off for a single frame) —
+// the plain text of a line is otherwise untouched, so the width invariant and
+// the literal-text assertions in the tests hold at every tick.
+// ---------------------------------------------------------------------------
+
+/** The `◆` brand mark: magenta → pink → bright pink → pink. */
+const BRAND_PULSE: readonly number[] = [213, 215, 219, 215];
+/** The `●` dot travelling along a link (round canvas and row view). */
+const DOT_PULSE: readonly number[] = [213, 215, 219, 215];
+/** Ticks the streaming cursor stays drawn before it blinks dark for one frame. */
+const CURSOR_BLINK_PERIOD = 6;
+
+/** Integer tick; a missing/NaN tick behaves like 0. */
+function tickOf(state: ClientState): number {
+	return Number.isFinite(state.tick) ? Math.floor(state.tick) : 0;
+}
+
+/** 0-based frame of a `period`-tick animation (safe for negative ticks). */
+function animPhase(tick: unknown, period: number, offset = 0): number {
+	const p = Math.max(1, Math.floor(period));
+	const t = Number.isFinite(tick as number) ? Math.floor(tick as number) : 0;
+	const o = Number.isFinite(offset) ? Math.floor(offset) : 0;
+	return (((t + o) % p) + p) % p;
+}
+
+/** Colour `colors[phase]` for the given tick. */
+function cycleColor(tick: unknown, colors: readonly number[], offset = 0): number {
+	if (colors.length === 0) return 245;
+	return colors[animPhase(tick, colors.length, offset) % colors.length]!;
+}
+
+/**
+ * Ping-pong "breathe" between two colours: dim → bright → dim over `period`
+ * ticks. At tick 0 it returns `dim`, so the palette at tick 0 is exactly the
+ * pre-animation palette.
+ */
+function breatheColor(tick: unknown, dim: number, bright: number, period = 8, offset = 0): number {
+	const p = Math.max(2, Math.floor(period));
+	const phase = animPhase(tick, p, offset);
+	const half = p / 2;
+	const k = phase <= half ? phase / half : (p - phase) / half;
+	const steps = Math.max(2, Math.ceil(half) + 1);
+	const idx = Math.round(k * (steps - 1));
+	return Math.round(dim + ((bright - dim) * idx) / (steps - 1));
+}
+
+/**
+ * Status colour, animated by tick: a running agent keeps its steady green (its
+ * glyph is already the spinner), queued and error breathe in intensity, and
+ * idle / cancelled agents stay static.
+ */
+function statusColor(status: AgentStatus, tick?: number): number {
 	switch (status) {
 		case "running":
 			return 114;
 		case "queued":
-			return 220;
+			return breatheColor(tick, 220, 214, 8);
 		case "error":
-			return 203;
+			return breatheColor(tick, 203, 196, 6);
 		case "cancelled":
 			return 244;
 		case "idle":
@@ -266,10 +324,14 @@ function renderHeader(state: ClientState, W: number): string {
 	const max = Number.isFinite(slots.max) ? slots.max : state.maxAgents ?? 0;
 	const queued = Number.isFinite(slots.queued) ? slots.queued : 0;
 	const total = Number.isFinite(slots.totalAgents) ? slots.totalAgents : Object.keys(agentsMap).length;
-	const loadColor = max > 0 && running >= max ? 203 : max > 0 && running / max >= 0.75 ? 220 : 114;
+	const tick = tickOf(state);
+	const full = max > 0 && running >= max;
+	const loadColor = full ? 203 : max > 0 && running / max >= 0.75 ? 220 : 114;
+	// Saturated pool: the slot counter shimmers red instead of sitting still.
+	const slotsColor = full ? breatheColor(tick, 203, 196, 6) : loadColor;
 
 	const segs: Seg[] = [
-		{ text: " ◆ ", codes: [ANSI.bold, fg(213)] },
+		{ text: " ◆ ", codes: [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))] },
 		{ text: "INCEPTION", codes: [ANSI.bold, fg(231)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "session ", codes: [fg(245)] },
@@ -278,7 +340,7 @@ function renderHeader(state: ClientState, W: number): string {
 	const restSegs: Seg[] = [
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "slots ", codes: [fg(245)] },
-		{ text: `${running}/${max}`, codes: [ANSI.bold, fg(loadColor)] },
+		{ text: `${running}/${max}`, codes: [ANSI.bold, fg(slotsColor)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "queued ", codes: [fg(245)] },
 		{ text: `${queued}`, codes: queued > 0 ? [ANSI.bold, fg(220)] : [fg(242)] },
@@ -291,10 +353,18 @@ function renderHeader(state: ClientState, W: number): string {
 		? [{ text: " · ", codes: [fg(240)] }, { text: title, codes: [ANSI.bold, fg(255)] }]
 		: [];
 
-	const conn = state.connected
-		? { text: "● connected ", codes: [ANSI.bold, fg(114)] }
-		: { text: "○ offline ", codes: [ANSI.bold, fg(203)] };
-	const right = renderSegs([conn], base);
+	// The connection dot breathes (green while linked, red when offline); the
+	// words stay static so the literal "● connected" assertion is untouched.
+	const connSegs: Seg[] = state.connected
+		? [
+				{ text: "●", codes: [ANSI.bold, fg(breatheColor(tick, 114, 120, 8))] },
+				{ text: " connected ", codes: [ANSI.bold, fg(114)] },
+			]
+		: [
+				{ text: "○", codes: [ANSI.bold, fg(breatheColor(tick, 203, 196, 6))] },
+				{ text: " offline ", codes: [ANSI.bold, fg(203)] },
+			];
+	const right = renderSegs(connSegs, base);
 	const rw = strWidth(right);
 	const leftWith = renderSegs([...segs, ...titleSegs, ...restSegs], base);
 	const leftWithout = renderSegs([...segs, ...restSegs], base);
@@ -672,8 +742,14 @@ function pendingLines(
 	showTs: boolean,
 	running: boolean,
 	collapsed: boolean,
+	tick = 0,
 ): string[] {
 	if (!pending) return [];
+	// Streaming cursor: blinks — one dark frame in every CURSOR_BLINK_PERIOD — and
+	// brightens with the tick. While dark the cell is simply omitted, so the line
+	// keeps its width (the caller pads with fitLine()).
+	const cursorOn = animPhase(tick, CURSOR_BLINK_PERIOD) !== CURSOR_BLINK_PERIOD - 1;
+	const cursorColor = cycleColor(tick, [213, 219]);
 	const reasoning = singleLine(pending.reasoning ?? "");
 	const content = cleanMultiline(pending.content ?? "");
 	if (!reasoning && !content.trim() && !running) return [];
@@ -716,18 +792,19 @@ function pendingLines(
 				segs.push({ text: " ".repeat(gutterW + 2), codes: [] });
 			}
 			for (const s of body[i] ?? []) segs.push(s);
-			if (i === body.length - 1) segs.push({ text: STREAM_CURSOR, codes: [ANSI.bold, fg(213)] });
+			if (i === body.length - 1 && cursorOn) {
+				segs.push({ text: STREAM_CURSOR, codes: [ANSI.bold, fg(cursorColor)] });
+			}
 			out.push(renderSegs(segs));
 		}
 	} else {
 		// Reasoning only, or waiting for the first token: show a cursor line.
-		out.push(
-			renderSegs([
-				{ text: BAR, codes: SPEAKER_BAR.assistant },
-				{ text: " ".repeat(gutterW + 2), codes: [] },
-				{ text: STREAM_CURSOR, codes: [ANSI.bold, fg(213)] },
-			]),
-		);
+		const waitSegs: Seg[] = [
+			{ text: BAR, codes: SPEAKER_BAR.assistant },
+			{ text: " ".repeat(gutterW + 2), codes: [] },
+		];
+		if (cursorOn) waitSegs.push({ text: STREAM_CURSOR, codes: [ANSI.bold, fg(cursorColor)] });
+		out.push(renderSegs(waitSegs));
 	}
 	return out;
 }
@@ -736,6 +813,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	if (h <= 0) return [];
 	if (w <= 0) return Array.from({ length: h }, () => "");
 
+	const tick = tickOf(state);
 	const collapsed = state.collapsed === true;
 	const agentId = state.selectedAgentId;
 	const agent = agentId ? state.agents?.[agentId] : undefined;
@@ -758,7 +836,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 			prevBucket = bucket;
 		}
 		allLines.push(
-			...pendingLines(state.pending?.[agentId], w, showTs, agent.status === "running", collapsed),
+			...pendingLines(state.pending?.[agentId], w, showTs, agent.status === "running", collapsed, tick),
 		);
 	}
 
@@ -780,11 +858,14 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 			{ text: prune(agent.name, Math.max(3, Math.min(24, w - 8))), codes: [ANSI.bold, fg(lc)] },
 			{ text: ` [L${agent.layer}]`, codes: [fg(244)] },
 			{ text: "  ", codes: [] },
-			{ text: statusGlyph(st, state.tick), codes: [ANSI.bold, fg(statusColor(st))] },
-			{ text: ` ${statusLabel(st)}`, codes: [fg(statusColor(st))] },
+			// The running spinner (statusGlyph) already moves with the tick; queued
+			// and error glyphs now breathe in colour alongside it.
+			{ text: statusGlyph(st, tick), codes: [ANSI.bold, fg(statusColor(st, tick))] },
+			{ text: ` ${statusLabel(st)}`, codes: [fg(statusColor(st, tick))] },
 		];
 		if ((agent.inboxCount ?? 0) > 0) {
-			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(220)] });
+			// Unread mail breathes so it catches the eye without moving the text.
+			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(breatheColor(tick, 220, 214, 8))] });
 		}
 		const left = renderSegs(segs);
 		const rights: string[] = [];
@@ -844,21 +925,38 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 
 /**
  * `renderRoundMap()` returns a plain-text canvas (no ANSI) plus `nodes[]`
- * describing where each agent's robot icon and label ended up. This module turns
- * that into one styled line per row: cells inside a node's icon box or label run
- * take that node's layer colour (bold + fg 231 + bg 236 when selected), the
- * animated `●` dot is highlighted, communication paths are dim, and the ring /
- * arc glyphs are drawn as structure. The plain text of the result is identical to
- * the canvas line, so widths never change.
+ * describing where each agent ended up. This module turns that into one styled
+ * line per row: cells inside a node's robot-face box, or inside its label run,
+ * take that node's layer colour (bold + fg 231 + bg 236 when selected); an orbit
+ * node is a single dot cell coloured the same way; the animated `●` link dot is
+ * highlighted; communication paths stay dim. The plain text of the result is
+ * identical to the canvas line, so widths never change.
+ *
+ * Colouring precedence (later passes never overwrite an earlier one):
+ * robot-face boxes > orbit dot cells > label runs > link dot > path > structure.
  */
 
-/** Ring / arc glyphs drawn by the canvas: structure, never text. */
+/**
+ * Structure glyphs the canvas may draw that are never text. The map no longer
+ * draws a ring, so only legacy arc/box glyphs remain in this set; anything the
+ * canvas actually puts here is dimmed rather than coloured as a label.
+ */
 const ROUND_RING_GLYPHS = new Set([..."─│╱╲╭╮╰╯┼┬┴├┤┌┐└┘═"]);
 /** Dotted communication path body. */
 const ROUND_PATH_GLYPH = "·";
 /** Animated dot travelling along a path. */
 const ROUND_DOT_GLYPH = "●";
-/** Robot icon block: `╭───╮` / `│o_o│` / `╰───╯`. */
+/**
+ * Orbit glyphs: a layer >= 2 agent is drawn as a single dot circling its
+ * supervisor's face (`o` at the cardinals, `∘` on the diagonals, `•` elsewhere).
+ *
+ * They are ONLY ever located through `nodes[]` (a `kind: "orbit"` node is a 1x1
+ * cell at its `(x, y)`), never by glyph: `·` is also the path body, and "o" is an
+ * ordinary letter that appears inside labels such as `◒Scout`. Kept here purely
+ * as documentation of the canvas vocabulary.
+ */
+const ROUND_ORBIT_GLYPHS = new Set([..."o∘•"]);
+/** Robot face block: `╭───╮` / `│o_o│` / `╰───╯`. */
 const ROUND_ICON_W = 5;
 const ROUND_ICON_H = 3;
 /** How far a text run may sit from a node's label anchor and still be its label. */
@@ -867,13 +965,23 @@ const ROUND_LABEL_REACH = 14;
 interface RoundZone {
 	layer: number;
 	selected: boolean;
-	/** Icon box: rows [iconRow, iconRow + ROUND_ICON_H - 1], columns [col, col + ROUND_ICON_W - 1]. */
+	/** The agent's display name, as the canvas drew it (used to find orbit labels). */
+	name: string;
+	/**
+	 * "face" → a 5x3 robot face at (col, iconRow) with a label;
+	 * "orbit" → a SINGLE dot cell at (col, iconRow); no box, no label.
+	 */
+	kind: "face" | "orbit";
+	/** Icon box: rows [iconRow, iconRow + ROUND_ICON_H - 1], columns [col, col + ROUND_DOT_W - 1]. */
 	iconRow: number;
 	col: number;
 	/** Row carrying the node's name/status label, and the column it is centred on. */
 	labelRow: number;
 	labelCol: number;
 }
+
+/** Width of the box a node's icon occupies: a face is 5 wide, an orbit dot 1. */
+const ROUND_DOT_W = 1;
 
 /** One canvas cell: its text, its start column and its display width. */
 interface RoundCell {
@@ -897,7 +1005,48 @@ function isRoundStructure(text: string): boolean {
 	return ROUND_RING_GLYPHS.has(text) || text === ROUND_PATH_GLYPH || text === ROUND_DOT_GLYPH;
 }
 
-/** Where each node's icon box and label live, derived from `nodes[]`. */
+/** Width of a zone's icon footprint: 5 columns for a face, 1 cell for an orbit dot. */
+function roundZoneW(zone: RoundZone): number {
+	return zone.kind === "orbit" ? ROUND_DOT_W : ROUND_ICON_W;
+}
+
+/** Height of a zone's icon footprint: 3 rows for a face, 1 row for an orbit dot. */
+function roundZoneH(zone: RoundZone): number {
+	return zone.kind === "orbit" ? 1 : ROUND_ICON_H;
+}
+
+/**
+ * Does a canvas text run belong to this node?
+ *
+ * Face labels are located geometrically (they sit on a known row). An ORBIT
+ * agent is only a single dot cell — its label is placed wherever the canvas has
+ * room, so the only reliable handle is the agent's own name. The canvas may
+ * prefix the run with a status glyph (`◒Scout`) and may truncate it with an
+ * ellipsis (`测试者-…`), so compare on the bare letters too.
+ */
+function roundRunMatches(zone: RoundZone, runText: string): boolean {
+	const name = zone.name;
+	if (!name) return false;
+	const variants = [runText, runText.replace(/^[^\p{L}\p{N}]+/u, "")];
+	for (const raw of variants) {
+		if (!raw) continue;
+		const bare = raw.replace(/[… ]+$/u, "");
+		if (!bare) continue;
+		if (name === bare || name === raw) return true;
+		if (name.startsWith(bare)) return true; // truncated with an ellipsis
+		// A 1-2 character name would match far too much inside other words.
+		if (bare.length >= 3 && name.length >= 3 && raw.includes(name)) return true;
+	}
+	return false;
+}
+
+/**
+ * Where each node's icon and label live, derived from `nodes[]`.
+ *
+ * `node.kind` (when the canvas emits it) is the discriminator: "orbit" is a
+ * single dot cell with no box and no label, "face" is a 5x3 robot face. Older
+ * canvases without `kind` are treated as faces, which is what they all were.
+ */
 function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 	const zones: RoundZone[] = [];
 	for (const node of Array.isArray(nodes) ? nodes : []) {
@@ -906,13 +1055,30 @@ function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 		const iconRow = Math.trunc(Number(node.y));
 		if (!Number.isFinite(col) || !Number.isFinite(iconRow)) continue;
 		const layer = Number.isFinite(node.layer) ? node.layer : 0;
-		// TO is drawn OUTSIDE the ring (slot -1): its label sits to the right of the
-		// icon on the icon's middle row. Ring agents have their label one row below
-		// the icon block, centred under it.
+		const kind: "face" | "orbit" = (node as { kind?: string }).kind === "orbit" ? "orbit" : "face";
+		if (kind === "orbit") {
+			// A 1x1 dot circling its supervisor's face: no box, no label row.
+			zones.push({
+				layer,
+				selected: node.selected === true,
+				name: String(node.name ?? ""),
+				kind,
+				iconRow,
+				col,
+				labelRow: Number.NaN,
+				labelCol: Number.NaN,
+			});
+			continue;
+		}
+		// TO is drawn OUTSIDE the arrangement (slot -1): its label sits to the right
+		// of the face on the face's middle row. Face agents with a slot have their
+		// label one row below the face, centred under it.
 		const onRing = Number.isFinite(node.slot) && node.slot >= 0;
 		zones.push({
 			layer,
 			selected: node.selected === true,
+			name: String(node.name ?? ""),
+			kind,
 			iconRow,
 			col,
 			labelRow: onRing ? iconRow + ROUND_ICON_H : iconRow + 1,
@@ -923,23 +1089,29 @@ function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 }
 
 /** Style one plain canvas line: same characters, same width, colours added. */
-function colourRoundLine(line: string, row: number, zones: RoundZone[], w: number): string {
+function colourRoundLine(line: string, row: number, zones: RoundZone[], w: number, tick = 0): string {
 	const cells = roundCells(String(line ?? ""));
-	// 1. Cells that fall inside a robot icon box.
+	// 1. Cells that fall inside a node's footprint: a 5x3 face box, or the single
+	//    cell of an orbit dot. Faces win over orbit dots when they overlap.
 	const iconZone = new Array<number>(cells.length).fill(-1);
-	for (let i = 0; i < cells.length; i++) {
-		const c = cells[i]!;
-		if (c.text === " ") continue;
-		for (let z = 0; z < zones.length; z++) {
-			const zone = zones[z]!;
-			if (
-				row >= zone.iconRow &&
-				row < zone.iconRow + ROUND_ICON_H &&
-				c.col >= zone.col &&
-				c.col < zone.col + ROUND_ICON_W
-			) {
-				iconZone[i] = z;
-				break;
+	for (let pass = 0; pass < 2; pass++) {
+		const wantKind: "face" | "orbit" = pass === 0 ? "face" : "orbit";
+		for (let i = 0; i < cells.length; i++) {
+			if (iconZone[i] !== -1) continue;
+			const c = cells[i]!;
+			if (c.text === " " || c.w <= 0) continue;
+			for (let z = 0; z < zones.length; z++) {
+				const zone = zones[z]!;
+				if (zone.kind !== wantKind) continue;
+				if (
+					row >= zone.iconRow &&
+					row < zone.iconRow + roundZoneH(zone) &&
+					c.col >= zone.col &&
+					c.col < zone.col + roundZoneW(zone)
+				) {
+					iconZone[i] = z;
+					break;
+				}
 			}
 		}
 	}
@@ -965,11 +1137,24 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 		let bestD = Infinity;
 		for (let z = 0; z < zones.length; z++) {
 			const zone = zones[z]!;
+			if (zone.kind !== "face") continue; // orbit dots carry no label
 			if (zone.labelRow !== row) continue;
 			const d = Math.abs(centre - zone.labelCol);
 			if (d <= ROUND_LABEL_REACH && d < bestD) {
 				bestD = d;
 				best = z;
+			}
+		}
+		if (best === -1) {
+			// No face label on this row: it may be an orbit agent's label (or a
+			// status glyph attached to one). Fall back to matching the node name.
+			let text = "";
+			for (let k = i; k <= j; k++) text += cells[k]!.text;
+			for (let z = 0; z < zones.length; z++) {
+				if (roundRunMatches(zones[z]!, text)) {
+					best = z;
+					break;
+				}
 			}
 		}
 		for (let k = i; k <= j; k++) runZone[k] = best;
@@ -1010,9 +1195,14 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 		} else if (c.text === " ") {
 			codes = [];
 		} else if (c.text === ROUND_DOT_GLYPH) {
-			codes = [ANSI.bold, fg(213)];
+			// The travelling dot pulses magenta → pink → bright pink → pink.
+			codes = [ANSI.bold, fg(cycleColor(tick, DOT_PULSE))];
 		} else if (c.text === ROUND_PATH_GLYPH) {
-			codes = [fg(240)];
+			// Ping along every dotted path: a two-cell bright front that slides one
+			// column per tick (offset by the row so the wave reads as movement).
+			// Plain text is unchanged, so the canvas geometry is untouched.
+			const wave = animPhase(tick, 8, -(c.col + row * 2));
+			codes = wave === 0 ? [ANSI.bold, fg(219)] : wave === 1 ? [ANSI.bold, fg(213)] : [fg(240)];
 		} else if (ROUND_RING_GLYPHS.has(c.text)) {
 			codes = [fg(238)];
 		} else {
@@ -1028,8 +1218,11 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 // Right pane: AGENT MAP / ROUND TABLE
 // ---------------------------------------------------------------------------
 
-function sectionHeader(title: string, right: string | null, w: number, color: number): string {
-	const left = paint(`◆ ${title}`, [ANSI.bold, fg(color)]);
+function sectionHeader(title: string, right: string | null, w: number, color: number, tick = 0): string {
+	// The `◆` brand mark pulses; the section title keeps its own colour. The
+	// plain text is still exactly `◆ <title>`.
+	const left =
+		paint("◆", [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))]) + paint(` ${title}`, [ANSI.bold, fg(color)]);
 	const lw = strWidth(left);
 	const rightStr = right ? paint(right, [fg(242)]) : "";
 	const rw = rightStr ? strWidth(rightStr) : 0;
@@ -1046,7 +1239,7 @@ function sectionHeader(title: string, right: string | null, w: number, color: nu
 }
 
 /** Map a `MapSpan` role onto ANSI codes (selection-aware). */
-function mapSpanCodes(span: MapSpan, selected: boolean): string[] {
+function mapSpanCodes(span: MapSpan, selected: boolean, tick = 0): string[] {
 	const layer = typeof span?.layer === "number" && Number.isFinite(span.layer) ? span.layer : 0;
 	switch (span?.role) {
 		case "prefix":
@@ -1056,11 +1249,14 @@ function mapSpanCodes(span: MapSpan, selected: boolean): string[] {
 		case "name":
 			return [ANSI.bold, fg(selected ? 231 : layerColor(layer))];
 		case "status":
-			return [ANSI.bold, fg(statusColor(span.status ?? "idle"))];
+			return [ANSI.bold, fg(statusColor(span.status ?? "idle", tick))];
 		case "wire":
 			return [fg(240)];
 		case "dot":
-			return span.text === "⇄" ? [ANSI.bold, fg(215)] : [ANSI.bold, fg(213)];
+			// The travelling `●` pulses; the `⇄` direction marker breathes more gently.
+			return span.text === "⇄"
+				? [ANSI.bold, fg(breatheColor(tick, 215, 221, 8))]
+				: [ANSI.bold, fg(cycleColor(tick, DOT_PULSE))];
 		case "peer":
 			return [ANSI.bold, fg(215)];
 		case "task":
@@ -1076,14 +1272,14 @@ function mapSpanCodes(span: MapSpan, selected: boolean): string[] {
  * Colour one `MapRow`. Selection highlights the whole row (bg 236) and marks it
  * with a `▸ ` in place of the leading two-column pad; talking rows get bg 235.
  */
-function mapRowLine(row: MapRow, w: number): string {
+function mapRowLine(row: MapRow, w: number, tick = 0): string {
 	const selected = row?.selected === true;
 	const base = selected ? bg(236) : row?.talking ? bg(235) : "";
 	const spans = Array.isArray(row?.spans) ? row.spans : [];
 	const segs: Seg[] = [];
 	for (const span of spans) {
 		if (!span || typeof span.text !== "string" || span.text === "") continue;
-		segs.push({ text: span.text, codes: mapSpanCodes(span, selected) });
+		segs.push({ text: span.text, codes: mapSpanCodes(span, selected, tick) });
 	}
 
 	// The map layout does not carry the selection marker itself: put `▸ ` in the
@@ -1106,7 +1302,7 @@ function mapRowLine(row: MapRow, w: number): string {
 }
 
 /** One ROUND TABLE row: `HH:MM A[L1] → B[L2]: preview`. */
-function wireLine(msg: WireMessage, w: number): string {
+function wireLine(msg: WireMessage, w: number, tick = 0, newest = false): string {
 	const showChips = w >= 38;
 	const ts = safeClock(msg.ts) + " ";
 	const fromName = clean(msg.fromName ?? "?");
@@ -1122,16 +1318,21 @@ function wireLine(msg: WireMessage, w: number): string {
 	const previewW = w - used;
 
 	const segs: Seg[] = [
-		{ text: ts, codes: [fg(240)] },
+		// The newest entry is alive: its clock, arrow and preview shimmer with the
+		// tick while the older rows stay dim. Text and width are unchanged.
+		{ text: ts, codes: [fg(newest ? breatheColor(tick, 240, 248, 8) : 240)] },
 		{ text: from, codes: [ANSI.bold, fg(layerColor(fl))] },
 	];
 	if (showChips) segs.push({ text: `[L${fl}]`, codes: [fg(242)] });
-	segs.push({ text: " → ", codes: [fg(244)] });
+	segs.push({
+		text: " → ",
+		codes: newest ? [ANSI.bold, fg(cycleColor(tick, [215, 219, 215, 250]))] : [fg(244)],
+	});
 	segs.push({ text: to, codes: [ANSI.bold, fg(layerColor(tl))] });
 	if (showChips) segs.push({ text: `[L${tl}]`, codes: [fg(242)] });
 	if (previewW >= 2) {
 		const pv = oneLine(clean(msg.preview ?? ""), previewW);
-		if (pv) segs.push({ text: `: ${pv}`, codes: [fg(245)] });
+		if (pv) segs.push({ text: `: ${pv}`, codes: [fg(newest ? breatheColor(tick, 245, 252, 8) : 245)] });
 	}
 	return fitLine(renderSegs(segs), w);
 }
@@ -1169,9 +1370,11 @@ function allocateRight(h: number, mapN: number, wireN: number): RightAlloc {
 	return { mapH, wireH };
 }
 
-function renderRightPane(state: ClientState, w: number, h: number): string[] {
+function renderRightPane(state: ClientState, w: number, h: number, fullscreen = false): string[] {
 	if (h <= 0) return [];
 	if (w <= 0) return Array.from({ length: h }, () => "");
+
+	const tick = tickOf(state);
 
 	// Every known agent, before any filtering: this decides whether the pane shows
 	// the "no agents" placeholder at all.
@@ -1213,7 +1416,11 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 		.filter(Boolean)
 		.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0) || String(a.id ?? "").localeCompare(String(b.id ?? "")));
 
-	const { mapH, wireH } = allocateRight(h, agents.length, wire.length); // visible agents only
+	// Full screen (Ctrl+A): the map owns the whole body and the ROUND TABLE feed
+	// is not shown at all — every row goes to the map.
+	const { mapH, wireH } = fullscreen
+		? { mapH: h, wireH: 0 }
+		: allocateRight(h, agents.length, wire.length); // visible agents only
 	const mapOut: string[] = [];
 	const wireOut: string[] = [];
 
@@ -1225,7 +1432,8 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 		const agentsN = agents.length;
 		const linksN = links.length;
 		const rightText = `${agentsN} agent${agentsN === 1 ? "" : "s"} · ${linksN} link${linksN === 1 ? "" : "s"}`;
-		mapOut.push(sectionHeader("AGENT MAP", rightText, w, 51));
+		const mapTitle = fullscreen ? "AGENT MAP — full screen (Ctrl+A to exit)" : "AGENT MAP";
+		mapOut.push(sectionHeader(mapTitle, rightText, w, 51, tick));
 		if (contentH > 0) {
 			// "No agents at all" is the only case that shows the placeholder; a session
 			// whose agents were all cancelled still renders the TO-only map.
@@ -1236,7 +1444,7 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 				const mapOpts = {
 					width: w,
 					height: contentH,
-					tick: Number.isFinite(state.tick) ? state.tick : 0,
+					tick,
 					selectedAgentId: String(state.selectedAgentId ?? ""),
 					rootAgentId: rootId,
 					showTask: true,
@@ -1254,7 +1462,7 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 						const zones = roundZones(Array.isArray(round.nodes) ? round.nodes : []);
 						const canvas = round.lines.slice(0, contentH);
 						for (let i = 0; i < canvas.length; i++) {
-							body.push(colourRoundLine(canvas[i]!, i, zones, w));
+							body.push(colourRoundLine(canvas[i]!, i, zones, w, tick));
 						}
 					}
 				} catch {
@@ -1268,7 +1476,7 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 						rows = [];
 					}
 					const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
-					for (const row of shown) body.push(mapRowLine(row, w));
+					for (const row of shown) body.push(mapRowLine(row, w, tick));
 				}
 				for (let i = 0; i < contentH; i++) mapOut.push(body[i] ?? fitLine("", w));
 			}
@@ -1278,7 +1486,7 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 	// ---- ROUND TABLE (anchored to the bottom of the pane)
 	if (wireH >= 1) {
 		const count = wire.length > 0 ? `${wire.length} msg${wire.length === 1 ? "" : "s"}` : "empty";
-		wireOut.push(sectionHeader("ROUND TABLE", count, w, 114));
+		wireOut.push(sectionHeader("ROUND TABLE", count, w, 114, tick));
 		const rows = Math.max(0, wireH - 1);
 		if (rows > 0) {
 			if (wire.length === 0) {
@@ -1287,7 +1495,9 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 			} else {
 				const shown = wire.slice(Math.max(0, wire.length - rows)); // newest at bottom
 				for (let i = 0; i < rows - shown.length; i++) wireOut.push(fitLine("", w));
-				for (const msg of shown) wireOut.push(wireLine(msg, w));
+				for (let i = 0; i < shown.length; i++) {
+					wireOut.push(wireLine(shown[i]!, w, tick, i === shown.length - 1));
+				}
 			}
 		}
 	}
@@ -1553,6 +1763,7 @@ function fullWidthLine(segs: Seg[], base: string, W: number): string {
 
 function renderCommandPalette(state: ClientState, W: number, rows: number): string[] {
 	if (W <= 0 || rows <= 0) return [];
+	const tick = tickOf(state);
 	const pal = state.palette;
 	const items = Array.isArray(pal?.items) ? pal!.items : [];
 	const selected = items.length ? Math.max(0, Math.min(items.length - 1, Math.floor(pal?.selected ?? 0))) : 0;
@@ -1562,7 +1773,7 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 	const countText = items.length ? `${selected + 1}/${items.length}` : "0";
 	const headerLeft: Seg[] = [
 		{ text: " ", codes: [] },
-		{ text: "◆", codes: [ANSI.bold, fg(213)] },
+		{ text: "◆", codes: [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))] },
 		{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
 		{ text: "↑/↓ select", codes: [ANSI.bold, fg(250)] },
 		{ text: " · ", codes: [fg(240)] },
@@ -1591,7 +1802,7 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 		header = fullWidthLine(
 			[
 				{ text: " ", codes: [] },
-				{ text: "◆", codes: [ANSI.bold, fg(213)] },
+				{ text: "◆", codes: [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))] },
 				{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
 				{ text: `${countText}`, codes: [ANSI.bold, fg(51)] },
 			],
@@ -1650,6 +1861,15 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
  * Returns exactly `height` lines joined by "\n" (no trailing newline); each
  * line has display width exactly `width` and ends with an SGR reset.
  */
+/**
+ * True when Ctrl+A has expanded the AGENT MAP to the whole body. Read
+ * defensively so a state without the field (an older caller, a test fixture)
+ * simply means "off".
+ */
+function isMapFullscreen(state: ClientState): boolean {
+	return (state as ClientState & { mapFullscreen?: boolean }).mapFullscreen === true;
+}
+
 export function renderFrame(state: ClientState, width: number, height: number): string {
 	const W = Math.max(1, Math.floor(Number.isFinite(width) ? width : 80));
 	const H = Math.max(0, Math.floor(Number.isFinite(height) ? height : 24));
@@ -1699,7 +1919,12 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	}
 	const bodyH = Math.max(0, H - chromeH - inputH - paletteH - attachH);
 
-	if (W < 30) {
+	if (isMapFullscreen(state)) {
+		// Ctrl+A: the AGENT MAP takes the entire body — no conversation pane, no
+		// divider, and no ROUND TABLE feed. Header, rule, input, footer and palette
+		// keep their rows, so the frame is still exactly H lines of W columns.
+		for (const l of renderRightPane(state, W, bodyH, true)) lines.push(l);
+	} else if (W < 30) {
 		// Very narrow terminal: stack the map pane above the conversation.
 		const rightH = bodyH >= 2 ? Math.max(1, Math.floor(bodyH * 0.55)) : 0;
 		const leftH = bodyH - rightH;

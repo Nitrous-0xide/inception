@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { ensureDirs, getPaths } from "./config";
 import { readEndpointFile, toRpcEndpoint } from "./endpoint";
 import { RpcClient } from "./protocol";
-import { maybeSelfUpdate } from "./update";
+import { isProgressQuiet, maybeSelfUpdate } from "./update";
 import { VERSION } from "./version";
 import type { SessionSnapshot, SessionSummary, SlotsInfo } from "./types";
 
@@ -688,6 +688,19 @@ async function stopIdleOutdatedDaemon(newVersion?: string): Promise<void> {
 					if (!again) break;
 					again.close();
 				}
+			} else if (!isProgressQuiet()) {
+				// The old daemon is mid-flight (agents running/queued), so it survives
+				// the update while the fresh binary re-execs. Say so: the new CLI/TUI
+				// attaches to that older daemon, and RPCs added since its build
+				// (e.g. wire.clear) fail until it is restarted.
+				// Part of the update conversation, so INCEPTION_UPDATE_QUIET silences it.
+				try {
+					process.stderr.write(
+						`inception: daemon v${norm(daemonVer)} is still running (busy) — new features need it restarted; it will exit when idle\n`,
+					);
+				} catch {
+					// ignore
+				}
 			}
 		}
 	} catch {
@@ -715,7 +728,15 @@ async function runSelfUpdate(rawArgs: string[]): Promise<number | null> {
 		return null;
 	}
 	if (!res.updated || !res.exePath) return null;
-	if (!res.alreadyCached) {
+	// The download progress bar, the "verifying checksum…" line, the failure
+	// reason and the cached-update line are all emitted by src/update.ts on
+	// stderr. This "restarting" line is the only update message owned by the
+	// CLI, so nothing is printed twice.
+	// INCEPTION_UPDATE_QUIET silences the update conversation — the progress
+	// output (src/update.ts), this line and the busy-daemon notice in
+	// stopIdleOutdatedDaemon. Failures are still reported ("update failed",
+	// "could not restart"): quiet never hides a broken update.
+	if (!res.alreadyCached && !isProgressQuiet()) {
 		try {
 			process.stderr.write(`inception: updated to v${res.version ?? "latest"} — restarting\n`);
 		} catch {

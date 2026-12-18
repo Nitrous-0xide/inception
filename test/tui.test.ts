@@ -18,10 +18,14 @@ import {
 	pendingAttachments,
 	pruneLinks,
 	sanitizePaste,
+	clipboardTempPath,
+	queueImageAttachment,
 	scrollTranscript,
 	submitInput,
 	syncCommandPalette,
 	toggleCollapsed,
+	toggleMapFullscreen,
+	tryAttachPastedImage,
 	type CommandClient,
 	type DispatchContext,
 } from "../src/tui";
@@ -174,6 +178,7 @@ describe("createClientState", () => {
 		expect(state.banner).toBeNull();
 		expect(state.connected).toBe(true);
 		expect(state.collapsed).toBe(false);
+		expect(state.mapFullscreen).toBe(false);
 	});
 
 	test("does not mutate the input snapshot when state changes", () => {
@@ -523,15 +528,18 @@ describe("key parsing", () => {
 		expect(parseKeys("\x15")).toEqual([{ type: "ctrl", key: "u" }]);
 		expect(parseKeys("\x0c")).toEqual([{ type: "ctrl", key: "l" }]);
 		expect(parseKeys("\x14")).toEqual([{ type: "ctrl", key: "t" }]);
-		// Other control characters (e.g. Ctrl+A) are ignored.
-		expect(parseKeys("\x01")).toEqual([]);
-		// Ctrl+T survives a mixed chunk in order, alongside the other ctrl keys.
-		expect(parseKeys("\x03\x15\x0c\x14")).toEqual([
+		// Ctrl+A toggles the full-screen agent map.
+		expect(parseKeys("\x01")).toEqual([{ type: "ctrl", key: "a" }]);
+		// The ctrl keys survive a mixed chunk in order.
+		expect(parseKeys("\x03\x15\x0c\x14\x01")).toEqual([
 			{ type: "ctrl", key: "c" },
 			{ type: "ctrl", key: "u" },
 			{ type: "ctrl", key: "l" },
 			{ type: "ctrl", key: "t" },
+			{ type: "ctrl", key: "a" },
 		]);
+		// other control characters (e.g. Ctrl+B) are still ignored
+		expect(parseKeys("\x02")).toEqual([]);
 	});
 
 	test("decodes escape sequences", () => {
@@ -1194,6 +1202,136 @@ describe("toggleCollapsed", () => {
 		expect(toggleCollapsed(state)).toBe(false);
 		expect(state.selectedAgentId).toBe("a-bob");
 		expect(state.scrollOffset).toBe(7);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Full-screen agent map (Ctrl+A)
+// ---------------------------------------------------------------------------
+
+describe("toggleMapFullscreen", () => {
+	test("flips the flag and returns the new value", () => {
+		const state = createClientState(makeSnapshot());
+		expect(state.mapFullscreen).toBe(false);
+		expect(toggleMapFullscreen(state)).toBe(true);
+		expect(state.mapFullscreen).toBe(true);
+		expect(toggleMapFullscreen(state)).toBe(false);
+		expect(state.mapFullscreen).toBe(false);
+	});
+
+	test("treats an undefined flag as off and leaves the rest of the state alone", () => {
+		const state = createClientState(makeSnapshot());
+		state.selectedAgentId = "a-bob";
+		state.scrollOffset = 7;
+		state.collapsed = true;
+		state.input = "draft";
+		toggleMapFullscreen(state);
+		expect(state.selectedAgentId).toBe("a-bob");
+		expect(state.scrollOffset).toBe(7);
+		expect(state.collapsed).toBe(true);
+		expect(state.input).toBe("draft");
+
+		// a bare state whose mapFullscreen was never initialised still yields a real boolean
+		const bare: any = { collapsed: false };
+		expect(toggleMapFullscreen(bare)).toBe(true);
+		expect(bare.mapFullscreen).toBe(true);
+		expect(toggleMapFullscreen(bare)).toBe(false);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// /paste — clipboard images
+// ---------------------------------------------------------------------------
+
+describe("/paste", () => {
+	test("is registered, has no aliases and narrows the palette", async () => {
+		const { state, ctx } = makeCtx();
+		state.input = "/pa";
+		syncCommandPalette(state);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["paste"]);
+		const item = state.palette!.items[0]!;
+		expect(item.usage).toBe("/paste");
+		expect(item.description).toBe("Attach an image from the clipboard to the next prompt");
+		expect(item.takesArgs).toBe(false);
+		// "/p" matches providers (registered first) then paste
+		state.input = "/p";
+		syncCommandPalette(state);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["providers", "paste"]);
+		// /help documents both new keys and the /paste command
+		await dispatchSlashCommand(ctx, "/help");
+		expect(state.banner?.text).toContain("/help /quit /paste");
+		expect(state.banner?.text).toContain("Ctrl+A: full-screen map");
+		expect(state.banner?.text).toContain("Ctrl+U: clear input + images");
+	});
+
+	// /paste shells out to the platform clipboard helper (powershell.exe +
+	// System.Drawing + Windows.Forms on win32): ~1-2.5s warm, longer on a cold
+	// first load, so the bun default 5s budget is not enough.
+	const PASTE_TIMEOUT_MS = 30_000;
+	test("is always handled and never sent as a prompt, whatever the clipboard holds", async () => {
+		const { state, client, ctx } = makeCtx();
+		expect(await dispatchSlashCommand(ctx, "/paste")).toBe(true);
+		expect(client.calls).toHaveLength(0);
+		// it always lands on an error or info banner (a headless box has no image on the clipboard)
+		expect(state.banner).not.toBeNull();
+		expect(state.banner!.level === "error" || state.banner!.level === "info").toBe(true);
+		expect(state.banner!.text.startsWith("paste:") || state.banner!.text.startsWith("attached ")).toBe(true);
+		// arguments are ignored, and it never reaches session.prompt
+		expect(await dispatchSlashCommand(ctx, "/paste now please")).toBe(true);
+		expect(client.calls).toHaveLength(0);
+	}, PASTE_TIMEOUT_MS);
+
+	test("queueImageAttachment shares /image's banner literals and the 4-slot cap", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		expect(queueImageAttachment(state, img.png, 5000)).toBe(true);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("attached one.png (1/4) — it will be sent with your next message");
+		expect(state.banner?.ts).toBe(5000);
+		expect(state.attachments).toEqual([img.png]);
+
+		// duplicate path -> "already attached"
+		expect(queueImageAttachment(state, img.png, 5000)).toBe(true);
+		expect(state.banner?.text).toBe("already attached one.png (1/4)");
+		expect(state.attachments).toEqual([img.png]);
+
+		// fill up to the cap, then overflow
+		state.attachments = [img.jpg, img.gif, img.webp];
+		expect(queueImageAttachment(state, img.fifth, 5000)).toBe(true);
+		expect(state.attachments).toHaveLength(4);
+		expect(state.banner?.text).toBe("attached five.png (4/4) — it will be sent with your next message");
+		const extra = join(img.dir, "six.png");
+		writeFileSync(extra, "x".repeat(64));
+		queueImageAttachment(state, extra, 5000);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("image: max 4 attachments per message");
+		expect(state.attachments).toHaveLength(4);
+	});
+
+	test("tryAttachPastedImage consumes a single pasted image path and nothing else", () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		// a single image path -> attached (consumed)
+		expect(tryAttachPastedImage(state, img.png, 5000)).toBe(true);
+		expect(state.banner?.text).toBe("attached one.png (1/4) — it will be sent with your next message");
+		expect(state.attachments).toEqual([img.png]);
+		// Explorer's "Copy as path" quotes are stripped
+		expect(tryAttachPastedImage(state, `"${img.jpg}"`, 5000)).toBe(true);
+		expect(state.attachments).toEqual([img.png, img.jpg]);
+
+		// everything else is NOT consumed (the caller appends it to the input)
+		expect(tryAttachPastedImage(state, "hello world", 5000)).toBe(false);
+		expect(tryAttachPastedImage(state, img.txt, 5000)).toBe(false);
+		expect(tryAttachPastedImage(state, `${img.png} ${img.jpg}`, 5000)).toBe(false);
+		expect(tryAttachPastedImage(state, join(img.dir, "nope.png"), 5000)).toBe(false);
+		expect(tryAttachPastedImage(state, img.folderPng, 5000)).toBe(false);
+		expect(state.attachments).toEqual([img.png, img.jpg]);
+	});
+
+	test("clipboardTempPath returns a timestamped png under the temp dir", () => {
+		const p = clipboardTempPath(1234);
+		expect(p.endsWith("inception-paste-1234.png")).toBe(true);
+		expect(p).toContain("1234");
 	});
 });
 

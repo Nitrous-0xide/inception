@@ -46,6 +46,12 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 		takesArgs: true,
 	},
 	{
+		name: "paste",
+		usage: "/paste",
+		description: "Attach an image from the clipboard to the next prompt",
+		takesArgs: false,
+	},
+	{
 		name: "cleanup",
 		usage: "/cleanup",
 		description: "Clear the round-table message history for this session",

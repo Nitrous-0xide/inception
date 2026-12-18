@@ -388,6 +388,12 @@ export interface ClientState {
 	palette?: CommandPaletteState | null;
 	/** True when reasoning ("thinking") and tool-call details are collapsed (Ctrl+T). */
 	collapsed: boolean;
+	/** True when the agent map is shown full-screen (Ctrl+A). */
+	mapFullscreen?: boolean;
 	/** Image paths attached to the next prompt (see /image). */
 	attachments?: string[];
+	/** True when the daemon is older than this CLI (it survived an update because busy). */
+	daemonOutdated?: boolean;
+	/** Version string reported by the daemon's "ping" RPC, when known. */
+	daemonVersion?: string;
 }

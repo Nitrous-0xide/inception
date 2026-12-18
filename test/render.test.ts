@@ -1011,6 +1011,110 @@ describe("user log entries with images", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Full-screen agent map (Ctrl+A)
+// ---------------------------------------------------------------------------
+
+describe("full-screen agent map", () => {
+	// mapFullscreen is an optional ClientState field; mkState() has no default for it,
+	// so each fixture sets it explicitly.
+	const fsState = (over: Partial<ClientState> = {}) => mkState({ mapFullscreen: true, ...over });
+	const normal = renderFrame(STATE, 120, 30);
+	const full = renderFrame(fsState(), 120, 30);
+
+	test("the map takes the whole body: no divider column, no conversation pane", () => {
+		assertDims(full, 120, 30);
+		const plain = plainText(full);
+		// the conversation pane and its speaker bars are gone
+		expect(plain).not.toContain("▌");
+		expect(plain).not.toContain("YOU:");
+		expect(plain).not.toContain("Please inspect the repo");
+		// no divider column at the 66% split position
+		const lw = Math.floor(120 * LEFT_FRACTION);
+		for (const row of plainLines(full).slice(2, -3)) {
+			expect(row[lw]).not.toBe("│");
+		}
+		// …while the normal frame has all of those
+		expect(plainText(normal)).toContain("▌");
+		expect(plainLines(normal).slice(2, -3).every((r) => r[lw] === "│")).toBe(true);
+	});
+
+	test("the section title advertises the mode and the round table is dropped", () => {
+		const plain = plainText(full);
+		expect(plain).toContain("◆ AGENT MAP — full screen (Ctrl+A to exit)");
+		expect(plain).toContain("agents ·");
+		expect(plain).toContain("links");
+		// no round table feed in full screen
+		expect(plain).not.toContain("ROUND TABLE");
+		expect(plain).not.toContain("(no messages yet)");
+		// the normal frame still has the pair of sections
+		const normalPlain = plainText(normal);
+		expect(normalPlain).toContain("◆ ROUND TABLE");
+		expect(normalPlain).toContain("◆ AGENT MAP");
+		expect(normalPlain).not.toContain("full screen");
+	});
+
+	test("header, rule, input and footer keep their rows", () => {
+		const lines = plainLines(full);
+		expect(lines[0]).toContain("INCEPTION");
+		expect(lines[0]).toContain("session s1");
+		expect(lines[lines.length - 3]).toMatch(/^─+$/);
+		expect(lines[lines.length - 2]).toContain("> please run the tests█");
+		expect(lines[lines.length - 1]).toContain("send → TO");
+		expect(lines[lines.length - 1]).toContain("Tab");
+	});
+
+	test("the map is centred on the whole frame, not confined to the right pane", () => {
+		// the root face is centred on the FULL width, which would be off-frame if the
+		// map were still confined to the 34% right pane
+		for (const [w, h] of [
+			[120, 30],
+			[200, 30],
+		] as const) {
+			const f = renderFrame(fsState(), w, h);
+			assertDims(f, w, h);
+			const rows = plainLines(f);
+			const faceRow = rows.find((r) => r.includes("│o_o│"));
+			expect(faceRow).toBeDefined();
+			const centre = faceRow!.indexOf("│o_o│") + 2;
+			expect(Math.abs(centre - Math.floor(w / 2))).toBeLessThanOrEqual(1);
+			// in the normal split the same face sits inside the right pane instead
+			const split = plainLines(renderFrame(STATE, w, 30)).find((r) => r.includes("│o_o│"));
+			expect(split).toBeDefined();
+			expect(split!.indexOf("│o_o│")).toBeGreaterThan(Math.floor(w * LEFT_FRACTION));
+		}
+	});
+
+	test("toggling back restores the normal frame byte-for-byte", () => {
+		const off = renderFrame(mkState({ mapFullscreen: false }), 120, 30);
+		expect(off).toBe(normal);
+		const unset = renderFrame(mkState(), 120, 30);
+		expect(unset).toBe(normal);
+		expect(renderFrame(fsState(), 120, 30)).not.toBe(normal);
+	});
+
+	test("full screen keeps exact geometry at every size", () => {
+		for (const [w, h] of [
+			[120, 40],
+			[80, 24],
+			[60, 15],
+			[40, 10],
+			[20, 10],
+			[2, 2],
+			[1, 1],
+		] as const) {
+			assertDims(renderFrame(fsState(), w, h), w, h);
+		}
+	});
+
+	test("full screen still renders the attachment row and the palette", () => {
+		const withAtt = renderFrame(fsState({ attachments: ["/shots/a.png"] } as Partial<ClientState>), 100, 24);
+		assertDims(withAtt, 100, 24);
+		expect(plainText(withAtt)).toContain("📎 1 attached: a.png  (Ctrl+U clears)");
+		expect(plainText(withAtt)).not.toContain("ROUND TABLE");
+	});
+});
+
+// ---------------------------------------------------------------------------
 // Scrolling
 // ---------------------------------------------------------------------------
 
@@ -1062,44 +1166,41 @@ describe("transcript scrolling", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Agent map — the radial round map canvas (the row/tree view is the fallback)
+// Agent map — the round map canvas (the row/tree view is the fallback)
 // ---------------------------------------------------------------------------
 
 /**
- * Only LIVE work (running / queued / error) is shown on the map, plus TO and
- * the selected agent — so the STATE fixture shows 6 of its 8 agents (Renée is
- * idle, Relay is cancelled) and the ring seats them all.
- *
- * ROW_STATE adds nine more LIVE workers (layers 1..5, mixed running/queued/
- * error), which pushes the map past the ring's TO + 8-slot capacity and forces
- * the row/tree fallback at every frame size. Used to exercise the fallback.
+ * Nine extra live workers, all LAYER 1, so they all get a robot face. With more
+ * than the canvas can seat (its slot cap scales with the pane area, but the
+ * separation gate needs faces >= 7 cols / >= 5 rows apart) the round map returns
+ * `fallback: true` and the row/tree map renders instead — at any frame size.
  */
-const LIVE_EXTRAS: Array<[string, string, number, AgentSnapshot["status"]]> = [
-	["Harper", "Harper", 1, "running"],
-	["Quill", "Quill", 2, "queued"],
-	["Indigo", "Indigo", 3, "error"],
-	["Juno", "Juno", 4, "running"],
-	["Kite", "Kite", 5, "running"],
-	["Lark", "Lark", 1, "running"],
-	["Moss", "Moss", 2, "running"],
-	["Nova", "Nova", 3, "running"],
-	["Opal", "Opal", 4, "running"],
+const ROW_EXTRAS: Array<[string, number, AgentSnapshot["status"]]> = [
+	["Workers0", 1, "running"],
+	["Workers1", 1, "queued"],
+	["Workers2", 1, "error"],
+	["Workers3", 1, "running"],
+	["Workers4", 1, "queued"],
+	["Workers5", 1, "error"],
+	["Workers6", 1, "running"],
+	["Workers7", 1, "queued"],
+	["Workers8", 1, "running"],
 ];
 
 const ROW_STATE = mkState({
 	agents: {
 		...STATE.agents,
 		...Object.fromEntries(
-			LIVE_EXTRAS.map(([id, name, layer, status], i) => [
+			ROW_EXTRAS.map(([id, layer, status], idx) => [
 				id,
 				mkAgent({
 					id,
-					name,
+					name: id,
 					layer,
 					parentId: "a0",
 					status,
-					task: `Extra worker for ${name}`,
-					createdAt: 10 + i,
+					task: `Extra worker ${idx}`,
+					createdAt: 20 + idx,
 				}),
 			]),
 		),
@@ -1123,11 +1224,26 @@ function mapPane(frame: string, width: number): string {
 	return (end > start ? rows.slice(start + 1, end) : rows.slice(start + 1)).join("\n");
 }
 
+/** The map band INCLUDING its section header (for header assertions). */
+function mapBand(frame: string, width: number): string {
+	const rows = rightText(frame, width);
+	const start = rows.findIndex((r) => r.includes("◆ AGENT MAP"));
+	const end = rows.findIndex((r) => r.includes("◆ ROUND TABLE"));
+	expect(start).toBeGreaterThanOrEqual(0);
+	return (end > start ? rows.slice(start, end) : rows.slice(start)).join("\n");
+}
+
+/** Robot faces drawn on the canvas (TO + visible layer-1 agents only). */
+function faceCount(map: string): number {
+	return (map.match(/│o_o│/g) ?? []).length;
+}
+
 describe("agent map", () => {
-	const frame = renderFrame(STATE, 120, 40);
+	const frame = renderFrame(STATE, 120, 30);
 	const rows = plainLines(frame);
 	const plain = plainText(frame);
-	// 10 agents -> the row view, so every tree/chip assertion is observable
+	const map = mapPane(frame, 120);
+	// 9 extra layer-1 workers force the row/tree fallback at any frame size
 	const rowFrame = renderFrame(ROW_STATE, 200, 40);
 	const rowPane = mapPane(rowFrame, 200);
 
@@ -1139,20 +1255,24 @@ describe("agent map", () => {
 		expect(plain).not.toContain("LIVE LINKS");
 	});
 
-	test("the radial canvas is the default map when the pane is wide enough", () => {
-		const map = mapPane(frame, 120);
+	test("the round map canvas is the default map when the pane is wide enough", () => {
 		expect(map).toContain("│o_o│");
 		// the canvas is not the row view
 		expect(map).not.toContain("├─");
 		expect(map).not.toContain("⇄");
+		// and it draws no ring outline: no box-drawing glyphs outside the robot faces
+		const withoutFaces = map.replace(/╭───╮|│o_o│|╰───╯/g, "");
+		for (const glyph of ["─", "│", "╱", "╲", "╭", "╮", "╰", "╯"]) {
+			expect(withoutFaces).not.toContain(glyph);
+		}
 	});
 
 	test("row fallback shows all visible agents with layer labels and tree connectors", () => {
-		for (const label of ["[L0]", "[L1]", "[L2]", "[L3]", "[L4]", "[L5]"]) {
+		for (const label of ["[L0]", "[L1]", "[L2]", "[L3]", "[L5]"]) {
 			expect(rowPane).toContain(label);
 		}
 		// TO + every live agent + every live worker
-		for (const name of ["TO", "Scout", "Scribe", "Fixer", "Deep", "Verifier", ...LIVE_EXTRAS.map(([, n]) => n)]) {
+		for (const name of ["TO", "Scout", "Scribe", "Fixer", "Deep", "Verifier", "Workers0", "Workers8"]) {
 			expect(rowPane).toContain(name);
 		}
 		// hidden: the cancelled Relay and the idle Renée (neither is selected)
@@ -1164,18 +1284,17 @@ describe("agent map", () => {
 		// nesting: Scribe is a child of Scout, so its connector carries the │ column
 		expect(rightRow(rowFrame, 200, "├─ [L2] Scribe")).toBeDefined();
 		expect(rightRow(rowFrame, 200, "│  │  └─ [L3] Fixer")).toBeDefined();
-		expect(rightRow(rowFrame, 200, "└─ [L4] Opal")).toBeDefined();
+		expect(rightRow(rowFrame, 200, "└─ [L1] Workers8")).toBeDefined();
 	});
 
 	test("layer labels sit in the row map with the right layer colors", () => {
-		// 213 (L0), 51 (L1), 114 (L2), 220 (L3), 141 (L4), 75 (L5+)
-		for (const c of [213, 51, 114, 220, 141, 75]) {
+		// 213 (L0), 51 (L1), 114 (L2), 220 (L3), 75 (L5+); L4 (141) has no visible agent
+		for (const c of [213, 51, 114, 220, 75]) {
 			expect(rowFrame).toContain(`\x1b[38;5;${c}m`);
 		}
 	});
 
 	test("row fallback renders status glyphs and labels", () => {
-		// only live statuses are on the map
 		for (const label of ["running", "queued", "error"]) {
 			expect(rowPane).toContain(label);
 		}
@@ -1202,19 +1321,19 @@ describe("agent map", () => {
 		expect(scribeRow).toContain("⇄");
 		expect(scribeRow).toContain("Scout");
 		// a non-talking (but visible) agent gets no connector at all
-		const harperRow = rightRow(rowFrame, 200, "[L1] Harper")!;
-		expect(harperRow).toBeDefined();
-		expect(harperRow).not.toContain("⇄");
-		expect(harperRow).not.toContain("●");
+		const quietRow = rightRow(rowFrame, 200, "[L1] Workers1")!;
+		expect(quietRow).toBeDefined();
+		expect(quietRow).not.toContain("⇄");
+		expect(quietRow).not.toContain("●");
 		// the cancelled Relay and the idle Renée are filtered out entirely
 		expect(rowPane).not.toContain("Relay");
 		expect(rowPane).not.toContain("Renée");
 	});
 
 	test("the link preview rides along on a wide row map", () => {
-		// 66% left pane leaves 95 columns on the right at width 280
-		const wide = renderFrame(ROW_STATE, 280, 40);
-		assertDims(wide, 280, 40);
+		// a short frame at 280 cols keeps the row fallback AND leaves room for the preview
+		const wide = renderFrame(ROW_STATE, 280, 16);
+		assertDims(wide, 280, 16);
 		const rightWide = mapPane(wide, 280);
 		expect(rightWide).toContain('"inspect the repository layout"');
 		expect(rightWide).toContain('"draft the implementation plan"');
@@ -1227,17 +1346,16 @@ describe("agent map", () => {
 		expect(rowFrame).toContain("\x1b[48;5;235m"); // talking row background
 		// selected background appears on the TO row line specifically
 		expect(rawLineHas(rowFrame, "[L0] TO", "\x1b[48;5;236m")).toBe(true);
-		expect(rawLineHas(rowFrame, "[L1] Harper", "\x1b[48;5;236m")).toBe(false);
+		expect(rawLineHas(rowFrame, "[L1] Workers1", "\x1b[48;5;236m")).toBe(false);
 	});
 
 	test("map text stays within its pane and names are readable", () => {
-		// 280 columns -> 95-column right pane: the task snippet fits next to the connector
-		const wide = renderFrame(ROW_STATE, 280, 40);
-		assertDims(wide, 280, 40);
+		// a short frame at 280 cols keeps the row fallback with the task snippet visible
+		const wide = renderFrame(ROW_STATE, 280, 16);
+		assertDims(wide, 280, 16);
 		const toRow = rightRow(wide, 280, "[L0] TO")!;
 		expect(toRow).toContain("Orchestrate");
-		// a visible layer-4 worker stands in for Renée (who is idle -> hidden)
-		expect(rightRow(wide, 280, "[L4] Juno")).toBeDefined();
+		expect(rightRow(wide, 280, "[L1] Workers0")).toBeDefined();
 		// the map never pushes the pane divider around in the body rows
 		const lw = Math.floor(280 * LEFT_FRACTION);
 		for (const raw of wide.split("\n").slice(1, -3)) {
@@ -1253,7 +1371,7 @@ describe("agent map", () => {
 	});
 
 	test("map window keeps the selected row visible when rows overflow", () => {
-		// Add 24 workers under TO so the map cannot fit in a 20-row body.
+		// 24 live workers under TO so the row map cannot fit in a 20-row body
 		const workers: Record<string, AgentSnapshot> = {};
 		for (let i = 0; i < 24; i++) {
 			workers[`w${i}`] = mkAgent({
@@ -1261,7 +1379,7 @@ describe("agent map", () => {
 				name: `Worker${i}`,
 				layer: 1,
 				parentId: "a0",
-				status: "running", // idle agents are hidden from the map now
+				status: "running", // idle agents are hidden from the map
 				task: `Handle job ${i}`,
 				createdAt: 100 + i,
 			});
@@ -1274,8 +1392,8 @@ describe("agent map", () => {
 		expect(selectedTreeRow).toBeDefined();
 		// the map is windowed: the selected row is shown, the earliest workers scroll out
 		expect(lines.some((r) => r.includes("◆ AGENT MAP"))).toBe(true);
-		expect(plainText(f)).not.toContain("Worker0");
-		expect(plainText(f)).not.toContain("Worker9");
+		expect(plainText(f)).not.toContain("Worker0 ");
+		expect(plainText(f)).not.toContain("Worker5 ");
 		// selecting the root instead windows back to the top
 		const top = renderFrame({ ...big, selectedAgentId: "a0" }, 80, 24);
 		assertDims(top, 80, 24);
@@ -1293,22 +1411,24 @@ describe("agent map", () => {
 	});
 
 	test("cancelled and idle agents are hidden from the map; TO is never hidden", () => {
-		// 8 agents in the fixture: Relay cancelled, Renée idle -> 6 on the map
-		const visible = mapPane(frame, 120);
-		expect((visible.match(/│o_o│/g) ?? []).length).toBe(6);
-		expect(visible).not.toContain("Relay");
-		expect(visible).not.toContain("Renée");
-		expect(plainText(frame)).toContain("6 agents");
-		// re-activating Relay brings it back (7 faces)
+		// 8 agents in the fixture: Relay cancelled, Renée idle -> 6 visible
+		expect(mapBand(frame, 120)).toContain("6 agents");
+		for (const name of ["TO", "Scout", "Scribe", "Fixer", "Deep", "Verifier"]) {
+			expect(map).toContain(name);
+		}
+		expect(map).not.toContain("Relay");
+		expect(map).not.toContain("Renée");
+		// re-activating Relay brings it back (7 visible, now a layer-1 face too)
 		const revived = renderFrame(
 			mkState({ agents: { ...STATE.agents, a7: { ...STATE.agents.a7!, status: "running" } } }),
 			120,
 			40,
 		);
 		assertDims(revived, 120, 40);
-		expect((mapPane(revived, 120).match(/│o_o│/g) ?? []).length).toBe(7);
+		expect(mapBand(revived, 120)).toContain("7 agents");
+		expect(faceCount(mapPane(revived, 120))).toBe(3); // TO + Scout + Relay
 		expect(mapPane(revived, 120)).toContain("Relay");
-		// TO stays on the map even when TO is cancelled
+		// a cancelled TO keeps TO on the map
 		const toCancelled = renderFrame(
 			mkState({ agents: { ...STATE.agents, a0: { ...STATE.agents.a0!, status: "cancelled" } } }),
 			120,
@@ -1316,7 +1436,8 @@ describe("agent map", () => {
 		);
 		assertDims(toCancelled, 120, 40);
 		expect(mapPane(toCancelled, 120)).toContain("TO");
-		// when only TO is left, the map still renders (row view)
+		expect(faceCount(mapPane(toCancelled, 120))).toBe(2);
+		// with only TO visible the map still renders (row fallback), never a placeholder
 		const lonely = renderFrame(
 			mkState({
 				agents: {
@@ -1333,6 +1454,99 @@ describe("agent map", () => {
 		expect(lonelyMap).toContain("TO");
 		expect(lonelyMap).not.toContain("Scout");
 		expect(lonelyMap).not.toContain("│o_o│");
+	});
+
+	test("only live work is on the map: an idle agent stays visible while selected", () => {
+		// Renée (a4) is idle -> hidden while someone else is selected
+		expect(map).not.toContain("Renée");
+		expect(mapBand(frame, 120)).toContain("6 agents");
+
+		// selecting the idle agent rescues it: 7 visible, its name is back and its link is drawn
+		const reneeLinks = {
+			...STATE.links,
+			"a3|a4": {
+				key: "a3|a4",
+				aId: "a3",
+				bId: "a4",
+				aName: "Fixer",
+				bName: "Renée",
+				aLayer: 3,
+				bLayer: 4,
+				lastFrom: "a" as const,
+				lastTs: T0,
+				count: 1,
+				preview: "review unicode width handling",
+			},
+		};
+		const selected = renderFrame(mkState({ selectedAgentId: "a4", links: reneeLinks }), 120, 40);
+		assertDims(selected, 120, 40);
+		const selMap = mapPane(selected, 120);
+		expect(selMap).toContain("Renée");
+		expect(mapBand(selected, 120)).toContain("7 agents");
+		expect(mapBand(selected, 120)).toContain("3 links");
+		// she is a layer-4 orbit dot: selected by colour, not by a ▸ marker
+		expect(selected).toContain("\x1b[48;5;236m");
+		expect(selected).toContain("\x1b[38;5;231m");
+		// … and the link to her is drawn (3 dots: a0|a1, a1|a2, a3|a4)
+		expect(mapDotCount(selected)).toBe(3);
+
+		// a cancelled agent is NOT rescued by selection
+		const selectedCancelled = renderFrame(mkState({ selectedAgentId: "a7" }), 120, 40);
+		assertDims(selectedCancelled, 120, 40);
+		expect(mapPane(selectedCancelled, 120)).not.toContain("Relay");
+		expect(mapBand(selectedCancelled, 120)).toContain("6 agents");
+
+		// flipping the idle agent to running puts it back without selecting it
+		const revived = renderFrame(
+			mkState({ agents: { ...STATE.agents, a4: { ...STATE.agents.a4!, status: "running" } } }),
+			120,
+			40,
+		);
+		assertDims(revived, 120, 40);
+		expect(mapPane(revived, 120)).toContain("Renée");
+		expect(mapBand(revived, 120)).toContain("7 agents");
+	});
+
+	test("TO stays on the map whatever its status", () => {
+		// TO idle -> still drawn (the root is always visible)
+		const toIdle = renderFrame(
+			mkState({ agents: { ...STATE.agents, a0: { ...STATE.agents.a0!, status: "idle" } } }),
+			120,
+			40,
+		);
+		assertDims(toIdle, 120, 40);
+		expect(faceCount(mapPane(toIdle, 120))).toBe(2);
+		expect(mapPane(toIdle, 120)).toContain("TO");
+		// TO cancelled -> still drawn, still marked selected
+		const toCancelled = renderFrame(
+			mkState({ agents: { ...STATE.agents, a0: { ...STATE.agents.a0!, status: "cancelled" } } }),
+			120,
+			40,
+		);
+		assertDims(toCancelled, 120, 40);
+		const toMap = mapPane(toCancelled, 120);
+		expect(toMap).toContain("TO");
+		expect(faceCount(toMap)).toBe(2);
+		expect(toMap).not.toContain("Relay");
+		// with every ring agent idle, only TO is left -> the row fallback, no placeholder
+		const allIdle = renderFrame(
+			mkState({
+				agents: Object.fromEntries(
+					Object.entries(STATE.agents).map(([id, a]) => [
+						id,
+						{ ...(a as AgentSnapshot), status: id === "a0" ? "running" : "idle" },
+					]),
+				),
+				links: {},
+			}),
+			120,
+			40,
+		);
+		assertDims(allIdle, 120, 40);
+		expect(plainText(allIdle)).not.toContain("(no agents)");
+		expect(plainText(allIdle)).toContain("1 agent");
+		expect(mapPane(allIdle, 120)).toContain("TO");
+		expect(mapPane(allIdle, 120)).not.toContain("Scout");
 	});
 
 	test("links to hidden agents are dropped from the map", () => {
@@ -1362,127 +1576,33 @@ describe("agent map", () => {
 		expect(mapPane(f, 120)).not.toContain("Relay");
 	});
 
-	test("only live work is on the map: an idle agent stays visible while selected", () => {
-		// Renée (a4) is idle -> hidden while someone else is selected
-		expect(mapPane(frame, 120)).not.toContain("Renée");
-		expect(plainText(frame)).toContain("6 agents");
-
-		// selecting the idle agent rescues it: 7 faces, and its link is drawn again
-		const reneeLinks = {
-			...STATE.links,
-			"a3|a4": {
-				key: "a3|a4",
-				aId: "a3",
-				bId: "a4",
-				aName: "Fixer",
-				bName: "Renée",
-				aLayer: 3,
-				bLayer: 4,
-				lastFrom: "a" as const,
-				lastTs: T0,
-				count: 1,
-				preview: "review unicode width handling",
-			},
-		};
-		const selected = renderFrame(mkState({ selectedAgentId: "a4", links: reneeLinks }), 120, 40);
-		assertDims(selected, 120, 40);
-		const selMap = mapPane(selected, 120);
-		expect((selMap.match(/│o_o│/g) ?? []).length).toBe(7);
-		expect(selMap).toContain("Renée");
-		// the rescued node keeps its idle glyph and carries the selection marker
-		expect(selMap).toContain("▸○Renée");
-		expect(rawLineHas(selected, "▸○Renée", "\x1b[48;5;236m")).toBe(true);
-		// … and the link to it is drawn (3 dots: a0|a1, a1|a2, a3|a4)
-		expect(mapDotCount(selected)).toBe(3);
-		expect(plainText(selected)).toContain("7 agents");
-		expect(plainText(selected)).toContain("3 links");
-
-		// a cancelled agent is NOT rescued by selection
-		const selectedCancelled = renderFrame(mkState({ selectedAgentId: "a7" }), 120, 40);
-		assertDims(selectedCancelled, 120, 40);
-		expect((mapPane(selectedCancelled, 120).match(/│o_o│/g) ?? []).length).toBe(6);
-		expect(mapPane(selectedCancelled, 120)).not.toContain("Relay");
-		expect(plainText(selectedCancelled)).toContain("6 agents");
-
-		// flipping the idle agent to running puts it back without selecting it
-		const revived = renderFrame(
-			mkState({ agents: { ...STATE.agents, a4: { ...STATE.agents.a4!, status: "running" } } }),
-			120,
-			40,
-		);
-		assertDims(revived, 120, 40);
-		expect((mapPane(revived, 120).match(/│o_o│/g) ?? []).length).toBe(7);
-		expect(mapPane(revived, 120)).toContain("◒Renée");
-		expect(plainText(revived)).toContain("7 agents");
-	});
-
-	test("TO stays on the map whatever its status", () => {
-		// TO idle -> still drawn (the root is always visible)
-		const toIdle = renderFrame(
-			mkState({ agents: { ...STATE.agents, a0: { ...STATE.agents.a0!, status: "idle" } } }),
-			120,
-			40,
-		);
-		assertDims(toIdle, 120, 40);
-		expect((mapPane(toIdle, 120).match(/│o_o│/g) ?? []).length).toBe(6);
-		expect(mapPane(toIdle, 120)).toContain("TO");
-		// TO cancelled -> still drawn (with the cancelled glyph)
-		const toCancelled = renderFrame(
-			mkState({ agents: { ...STATE.agents, a0: { ...STATE.agents.a0!, status: "cancelled" } } }),
-			120,
-			40,
-		);
-		assertDims(toCancelled, 120, 40);
-		expect((mapPane(toCancelled, 120).match(/│o_o│/g) ?? []).length).toBe(6);
-		const toMap = mapPane(toCancelled, 120);
-		expect(toMap).toContain("TO");
-		expect(toMap).not.toContain("Relay");
-		// with every ring agent idle, only TO is left -> the row fallback, no placeholder
-		const allIdle = renderFrame(
-			mkState({
-				agents: Object.fromEntries(
-					Object.entries(STATE.agents).map(([id, a]) => [
-						id,
-						{ ...(a as AgentSnapshot), status: id === "a0" ? "running" : "idle" },
-					]),
-				),
-				links: {},
-			}),
-			120,
-			40,
-		);
-		assertDims(allIdle, 120, 40);
-		expect(plainText(allIdle)).not.toContain("(no agents)");
-		expect(plainText(allIdle)).toContain("1 agent");
-		expect(mapPane(allIdle, 120)).toContain("TO");
-		expect(mapPane(allIdle, 120)).not.toContain("Scout");
-	});
-
 	test("idle (no links) shows the map without any connector", () => {
 		const f = renderFrame(mkState({ links: {} }), 120, 40);
 		assertDims(f, 120, 40);
 		const p = plainText(f);
 		expect(p).toContain("◆ AGENT MAP");
-		const map = mapPane(f, 120);
-		// the ring is still drawn with every VISIBLE agent (6: Relay cancelled, Renée idle) …
-		expect((map.match(/│o_o│/g) ?? []).length).toBe(6);
+		const mapBandText = mapPane(f, 120);
+		// the canvas is still drawn with every VISIBLE agent (6: Relay cancelled, Renée idle)
+		expect(faceCount(mapBandText)).toBe(2);
+		for (const name of ["TO", "Scout", "Scribe", "Fixer", "Deep", "Verifier"]) {
+			expect(mapBandText).toContain(name);
+		}
 		// … but there is no path, no dot and no on-screen connector
-		expect(map).not.toContain("·");
-		expect(map).not.toContain("●");
+		expect(mapBandText).not.toContain("·");
+		expect(mapBandText).not.toContain("●");
 		expect(p).not.toContain("⇄");
 		expect(p).not.toContain("●═");
-		// and the row fallback shows the agents without any wire either
+		// and the narrow frame falls back to the row map, also without any wire
 		const rowIdle = renderFrame(mkState({ links: {} }), 80, 24);
 		assertDims(rowIdle, 80, 24);
 		expect(mapPane(rowIdle, 80)).toContain("[L0] TO");
 		expect(/[═⇄]/.test(mapPane(rowIdle, 80))).toBe(false);
-		const tiny = renderFrame(mkState({ links: {} }), 40, 10);
-		assertDims(tiny, 40, 10);
+		assertDims(renderFrame(mkState({ links: {} }), 40, 10), 40, 10);
 	});
 });
 
 // ---------------------------------------------------------------------------
-// Round map canvas (the radial view that replaced the row map as the default)
+// Round map canvas — faces for TO + layer-1 agents, orbit dots for layer >= 2
 // ---------------------------------------------------------------------------
 
 describe("round map canvas", () => {
@@ -1490,48 +1610,52 @@ describe("round map canvas", () => {
 	const map = mapPane(frame, 120);
 	const bodyOf = (f: string) => rightText(f, 120).slice(1, -3);
 
-	test("draws the ring, one robot face per agent and every agent name", () => {
-		// the ring outline
-		for (const glyph of ["─", "│", "╱", "╲", "╭", "╮", "╰", "╯"]) {
-			expect(map).toContain(glyph);
-		}
-		// one 5x3 robot face per visible agent (6 — Relay cancelled, Renée idle)
-		expect((map.match(/│o_o│/g) ?? []).length).toBe(6);
+	test("draws a robot face per visible layer-1 agent, plus TO, and every agent name", () => {
+		// TO (L0) and Scout (L1) are the only face-eligible visible agents
+		expect(faceCount(map)).toBe(2);
+		expect(map).toContain("╭───╮");
+		expect(map).toContain("│o_o│");
+		expect(map).toContain("╰───╯");
+		// the labels of the face nodes
+		expect(map).toContain("▸TO");
+		expect(map).toContain("◒Scout");
+		// every visible agent is named — layer >= 2 agents are bare orbit labels
 		for (const name of ["TO", "Scout", "Scribe", "Fixer", "Deep", "Verifier"]) {
 			expect(map).toContain(name);
 		}
 		// hidden agents are not on the map at all
 		expect(map).not.toContain("Relay");
 		expect(map).not.toContain("Renée");
+		// no ring outline: no box-drawing glyphs outside the robot faces
+		const withoutFaces = map.replace(/╭───╮|│o_o│|╰───╯/g, "");
+		for (const glyph of ["─", "│", "╱", "╲", "╭", "╮", "╰", "╯"]) {
+			expect(withoutFaces).not.toContain(glyph);
+		}
 		// the canvas carries none of the row-view furniture
 		expect(map).not.toContain("├─");
 		expect(map).not.toContain("⇄");
 		expect(map).not.toContain("═");
 	});
 
-	test("labels carry the status glyph and the selected node keeps ▸ with bg 236", () => {
-		for (const label of ["◒Scout", "◒Scribe", "◌Fixer", "◒Deep", "✕Verifier"]) {
-			expect(map).toContain(label);
-		}
-		// idle and cancelled agents have no label on the map
-		expect(map).not.toContain("○Renée");
-		expect(map).not.toContain("⊘Relay");
+	test("the selected node is marked and carries the highlight colours", () => {
+		// TO is selected by default: ▸ immediately before its label, bg 236 on its box+label
 		expect(map).toContain("▸TO");
-		// exactly one selection marker on the canvas
 		expect((map.match(/▸/g) ?? []).length).toBe(1);
 		expect(frame).toContain("\x1b[48;5;236m");
 		expect(rawLineHas(frame, "▸TO", "\x1b[48;5;236m")).toBe(true);
+		expect(frame).toContain("\x1b[38;5;231m");
 		// the canvas has no per-row talking background
 		expect(frame).not.toContain("\x1b[48;5;235m");
 	});
 
-	test("moving the selection moves the ▸ marker and the highlight", () => {
-		const f = renderFrame({ ...STATE, selectedAgentId: "a3" }, 120, 40);
+	test("moving the selection moves the ▸ marker to another face", () => {
+		const f = renderFrame({ ...STATE, selectedAgentId: "a1" }, 120, 40);
 		assertDims(f, 120, 40);
 		const m = mapPane(f, 120);
-		expect(m).toContain("▸◌Fixer");
+		expect(m).toContain("▸◒Scout");
 		expect(m).not.toContain("▸TO");
-		expect(rawLineHas(f, "▸◌Fixer", "\x1b[48;5;236m")).toBe(true);
+		expect((m.match(/▸/g) ?? []).length).toBe(1);
+		expect(rawLineHas(f, "▸◒Scout", "\x1b[48;5;236m")).toBe(true);
 	});
 
 	test("one ● per active link on a dotted path, and none when idle", () => {
@@ -1542,11 +1666,11 @@ describe("round map canvas", () => {
 		const one = renderFrame(mkState({ links: { "a0|a1": STATE.links["a0|a1"]! } }), 120, 40);
 		assertDims(one, 120, 40);
 		expect(mapDotCount(one)).toBe(1);
-		// idle: the ring is still drawn, but there is no path and no dot
+		// idle: the faces are still drawn, but there is no path and no dot
 		const idle = renderFrame(mkState({ links: {} }), 120, 40);
 		assertDims(idle, 120, 40);
 		expect(mapDotCount(idle)).toBe(0);
-		expect(mapPane(idle, 120)).toContain("│o_o│");
+		expect(faceCount(mapPane(idle, 120))).toBe(2);
 	});
 
 	test("the canvas animates: the dot moves with the tick", () => {
@@ -1575,8 +1699,22 @@ describe("round map canvas", () => {
 			assertDims(f, w, h);
 			expect(plainText(f)).not.toContain("o_o");
 		}
-		// the 27-column right pane at 80x24 is below the ring's minimum width
+		// the 27-column right pane at 80x24 is below the canvas minimum width
 		expect(mapPane(renderFrame(STATE, 80, 24), 80)).toContain("├─");
+	});
+
+	test("layer >= 2 agents are orbit dots that move with the tick", () => {
+		const orbitCells = (tick: number) => {
+			const f = renderFrame({ ...STATE, tick }, 120, 40);
+			const cells: string[] = [];
+			rightText(f, 120).forEach((row, y) => {
+				for (let x = 0; x < row.length; x++) if ("o•∘".includes(row[x]!) && !row.slice(Math.max(0, x - 2), x + 3).includes("_")) cells.push(`${x},${y}`);
+			});
+			return cells.join(" ");
+		};
+		const seen = new Set<string>();
+		for (let t = 0; t < 6; t++) seen.add(orbitCells(t));
+		expect(seen.size).toBeGreaterThan(1);
 	});
 });
 
@@ -1586,7 +1724,7 @@ describe("round map canvas", () => {
 
 describe("link connector animation", () => {
 	test("the connector sits on the sender's map row with wire, dot and ⇄", () => {
-		// 200 columns -> 67-column right pane, 10 agents -> the row view
+		// 200 columns -> 67-column right pane, 9 extra layer-1 workers -> the row map
 		const f = renderFrame(ROW_STATE, 200, 40);
 		assertDims(f, 200, 40);
 		// a0|a1 (lastFrom "a"): TO's row
@@ -1601,7 +1739,7 @@ describe("link connector animation", () => {
 		expect(wireOf(scribeRow)).toContain("●");
 		expect(scribeRow).toContain("Scout");
 		// the wire never lands on a row that has no active link
-		const quietRow = rightRow(f, 200, "[L1] Harper")!;
+		const quietRow = rightRow(f, 200, "[L1] Workers1")!;
 		expect(quietRow).toBeDefined();
 		expect(wireOf(quietRow)).toBe("");
 		// exactly one connector row per active link
@@ -1612,7 +1750,6 @@ describe("link connector animation", () => {
 		const narrowTo = mapWireRow(narrow, "[L0] TO");
 		expect(wireOf(narrowTo)).toContain("●");
 		expect(wireOf(narrowTo)).toContain("⇄");
-		// the peer name is the last thing to shrink, so it stays readable at 40 columns
 		expect(narrowTo).toContain("Scout");
 		const narrowScribe = mapWireRow(narrow, "[L2] Scribe");
 		expect(narrowScribe).toContain("⇄");

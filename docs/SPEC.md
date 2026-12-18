@@ -227,6 +227,13 @@ format.ts). Layout:
 - Body: left conversation pane + divider `│` + right map pane (width split ~66% / 34%
   for wide terminals; on narrow terminals width < 30 stacks the map pane above the
   conversation instead; must never throw at 60x15 or 40x10).
+- Full screen (`state.mapFullscreen`, toggled by Ctrl+A): the AGENT MAP owns the
+  whole body — no conversation pane, no `│` divider, no ROUND TABLE feed.
+  `renderRightPane(state, W, bodyH, true)` gets every body row (`mapH = h`, `wireH = 0`)
+  and its section header reads `◆ AGENT MAP — full screen (Ctrl+A to exit)`. Header,
+  rule, input, footer and palette keep their rows, so the frame is still exactly
+  `height` lines of `width` columns. Read defensively (`state.mapFullscreen === true`),
+  so a state without the field simply means off.
 - Left = conversation of `state.selectedAgentId`: title line with agent name, layer,
   status glyph, `(Tab: switch agent)` (replaced by a `⌄ collapsed (Ctrl+T)` hint while
   `state.collapsed`); then log entries from `state.logs[id]`
@@ -250,9 +257,12 @@ format.ts). Layout:
   speaker bar, same continuation indent, truncated to the pane width. Honor
   `state.scrollOffset` lines up from bottom; show scroll indicator when > 0.
 - Right top = **AGENT MAP** (`◆ AGENT MAP`, the single section that replaces the old AGENT
-  TREE + LIVE LINKS pair): rows from `renderAgentMap()` (`src/mapview.ts`), built on
-  `renderTreeRows` with `showTask: true`, `tick: state.tick` and `talkingPeers` derived
-  from `state.links` (both directions); color by layer (L0 magenta bold 213, L1 cyan 51,
+  TREE + LIVE LINKS pair). Primary is the round canvas from `renderRoundMap()` (described
+  in the next bullet); the row view below is the fallback used when the canvas cannot be
+  laid out — rows from
+  `renderAgentMap()` (`src/mapview.ts`), built on `renderTreeRows` with `showTask: true`,
+  `tick: state.tick` and `talkingPeers` derived from `state.links` (both directions);
+  color by layer (L0 magenta bold 213, L1 cyan 51,
   L2 green 114, L3 yellow 220, L4 purple 141, L5+ blue 75); selected agent row
   highlighted (`▸ ` marker + bg 236/bold); rows with an active link highlighted (bg 235).
   Each active link (in `state.links` order) is drawn inline on its sender's row as a
@@ -270,6 +280,20 @@ format.ts). Layout:
   (`N agents · N links` of the visible agents and surviving links), while the top
   session header still counts every agent in the session (`slots.totalAgents` — idle
   and cancelled included).
+- The map canvas itself comes from `renderRoundMap()` (`src/mapview.ts`) — plain-text
+  `lines` plus `nodes: RoundMapNode[]` (additive `kind: "face" | "orbit"` and
+  `supervisorId?`; `slot` is the 0-based ring index for a face and `-1` for TO and for
+  orbit dots). Visible layer-1 agents are 5×3 robot faces with `<glyph><Name>` labels,
+  TO sits alone on row 0 outside the ring, and every visible layer-2+ agent is a
+  single-cell orbit dot (`o` / `∘` / `•`) circling its supervisor (nearest visible face
+  ancestor) — the angle advances with `tick`, one full lap per 12 ticks. Faces are spread
+  evenly around an INVISIBLE ellipse (no outline is drawn) and must keep a minimum
+  separation (faces at least 7 columns or 5 rows apart); the slot cap is area-based,
+  `clamp(floor(w * (h - 4) / 220), 8, 20)`. Layered link paths are `·` with exactly one
+  animated `●` per link. `renderRoundMap` returns `fallback: true` (blank canvas) when
+  the width is < 30, the height < 10, there are no agents, only TO is visible, there are
+  more faces than the slot cap, the faces cannot be placed with the gap, or a link dot
+  cannot be placed — the caller then draws the row view from `renderAgentMap()`.
 - Right bottom = **ROUND TABLE** (`◆ ROUND TABLE`, below the agent map, bottom-anchored):
   recent `state.wire` entries `HH:MM A[L1] → B[L2]: preview`, newest at bottom, fit
   remaining rows.
@@ -281,8 +305,22 @@ format.ts). Layout:
   `state.banner.text` prominently (colored by level) in place of / next to footer when
   present. Show disconnected state if
   `!state.connected`.
+- Command palette (while the input starts with `/`): drawn directly above the input
+  rule, only when `H >= 10`; its rows come out of the body budget. One header row plus at
+  most 11 item rows — `paletteH = Math.min(1 + items.length, Math.max(2, Math.min(12,
+  H - chromeH - inputH - attachH - 2)))` — so with the 13 registered commands at least two
+  are always off-screen; the list windows with the selection
+  (`start = clamp(selected - floor(avail / 2), 0, items.length - avail)`). The header shows
+  the selected index and the true count (`3/13`).
 - Use sensible 256-color styling; reset at line ends. No `Date.now()` dependence for
   determinism except static formatting of timestamps already in entries.
+- Animation is colour-only except for the streaming cursor, and a pure function of
+  `state.tick` (`cycleColor` / `breatheColor` / `animPhase`): pulsing `◆` brand and
+  section marks (`BRAND_PULSE`), breathing `● connected` / `○ offline`, a slots counter
+  that shimmers once `running >= max`, breathing queued and error status colours, the
+  map's `●` pulse (`DOT_PULSE`) with a ping travelling along the dotted path, a
+  breathing `⇄`, a shimmering newest round-table row, and the streaming cursor `▍`
+  drawn dark for one frame in `CURSOR_BLINK_PERIOD` (6).
 
 ### src/tui.ts
 
@@ -300,12 +338,14 @@ exit. Keyboard: printable chars → input; Enter sends: `/` commands handled loc
 lists up to 5 model ids from the active provider via `models.list`, then `… (+N more)`;
 `/model <id>` / `/model auto` switch the model), `/models [provider]`, `/providers`,
 `/image <path|clear>` (alias `/img`), `/cleanup`, `/help`, `/cancel <name>`,
-`/sessions`, `/select <name>`, `/quit`, `/exit`; other text →
+`/sessions`, `/select <name>`, `/quit`, `/exit`, `/paste` (attaches the OS clipboard
+image; takes no arguments); other text →
 `client.call("session.prompt", { sessionId, text, images? })` (send `images` only when
 `state.attachments` is non-empty, so a plain prompt's params stay `{ sessionId, text }`);
 clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (clear input), Tab /
 Shift-Tab and Up/Down (when input empty) cycle selected agent (tree order via
-`renderTreeRows`), PgUp/PgDn scroll transcript, Ctrl+T toggles `state.collapsed`
+`renderTreeRows`), PgUp/PgDn scroll transcript, Ctrl+A toggles `state.mapFullscreen`
+(full-screen map; see the render.ts contract above), Ctrl+T toggles `state.collapsed`
 (folds reasoning and
 tool_call / tool_result rows to single lines), Ctrl+C exits (detaches; daemon keeps
 running), Ctrl+L
@@ -315,14 +355,15 @@ ignores other sessions' session-scoped events, updates links (`LinkState`, pair 
 sorted ids joined by `|`, TTL 12s pruned by the tick loop), pending streams, and
 returns true when a redraw is needed. Catch RPC errors and show in `state.banner`.
 
-`HELP_TEXT` (shown by `/help`) lists `/image` and `/cleanup` in its command run
+`HELP_TEXT` (shown by `/help`) lists `/image`, `/cleanup` and `/paste` in its command run
 (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help
-/quit`) and reads `Ctrl+U: clear input + images` on the key line.
+/quit /paste`) and carries `Ctrl+A: full-screen map` and `Ctrl+U: clear input + images`
+on its key line.
 
 `/cleanup` → `client.call("wire.clear", { sessionId })`, expecting `{ ok, cleared }`;
 on success it resets the local round-table view (`state.wire = []`, `state.links = {}`)
 and shows the info banner `cleared the round table (N messages)`, on failure
-`cleanup: <msg>`. `/image` (alias `/img`) owns `state.attachments`: at most
+`cleanup: <msg>` (except the stale-daemon rewrite below). `/image` (alias `/img`) owns `state.attachments`: at most
 `MAX_ATTACHMENTS = 4` paths, `png|jpg|jpeg|gif|webp`, ≤ 5 MB, the file must exist, paths
 resolved against the session cwd with `~` expansion (`checkImagePath` / `resolveImagePath`).
 Bare `/image` lists the queue (`attachments (none) — usage: /image <path>` or
@@ -331,6 +372,78 @@ one, `/image clear` (also `-`, `remove`, `detach`) drops them all.
 `pendingAttachments(state)` feeds the prompt's `images` array and is cleared once the
 prompt is accepted (kept on failure); `Ctrl+U` (`clearComposer`) clears input, palette
 and attachments, and an image-only prompt (no text) is allowed.
+
+`/paste` takes no arguments and never falls through to a prompt: it calls
+`readClipboardImage()` — temp file `join(tmpdir(), "inception-paste-<epoch-ms>.png")`
+(`clipboardTempPath()`), `CLIPBOARD_TIMEOUT_MS` 30s, exit codes `NO_IMAGE_EXIT` 3 and
+`TEXT_NOT_IMAGE_EXIT` 4 — then `queueImageAttachment(state, path, now)`, the same tail
+`/image` uses, so the queue, the
+`attached <basename> (N/4) — it will be sent with your next message` banner and the
+`📎 N attached:` row are shared. Failures set an error banner prefixed `paste: ` —
+`no image on the clipboard` or `clipboard has text, not an image — use Ctrl+V`
+(`isTextNotImageError()` matches that wording); a full queue reports
+`image: max 4 attachments per message`. `clipboardImageCommands()` picks the platform
+probe: win32 `powershell.exe -NoProfile -NonInteractive -Sta -Command` with
+`Add-Type -AssemblyName System.Drawing; ... [System.Windows.Forms.Clipboard]::GetImage()`
+then `.Save(<dest>, Png)`; darwin `pngpaste <dest>` then `osascript` asking for the
+`«class PNGf»` flavour; linux `wl-paste --type image/png --no-newline` then
+`xclip -selection clipboard -t image/png -o` (both stream the PNG on stdout, which
+`readClipboardImage()` writes to `dest`). A variant that exits 0 without producing a
+non-empty file counts as "no image"; a missing binary is skipped and the next variant
+is tried.
+
+Bracketed paste attaches instead of typing when the whole paste is ONE existing image
+file path: `tryAttachPastedImage()` trims the text, strips one layer of surrounding
+double quotes (Explorer's "Copy as path") and requires `checkImagePath()` to accept it
+(image extension, regular file, ≤ 5 MB, resolved against the session cwd). On success
+the path is queued through `queueImageAttachment()` and is NOT appended to
+`state.input`; when the queue is full the attach is refused and the text is appended as
+usual. Prose, several paths and non-image files keep the plain `sanitizePaste()` +
+append path.
+
+Stale daemon (an update could not restart it while it was busy): `runTui` pings once,
+non-blocking (800 ms), after the first redraw; when `ping().version` is semver-older than
+`VERSION`, it sets `state.daemonOutdated = true`, `state.daemonVersion = <that version>`
+and shows the info banner
+`daemon v<old> is older than this CLI v<VERSION> — restart inception to enable new commands`
+(non-fatal, auto-clears after `BANNER_TTL_MS`). `ClientState.daemonOutdated?: boolean` and
+`ClientState.daemonVersion?: string` carry the condition; the `cleanup` / `prompt` banner
+rewrites below come from it. On the CLI side `stopIdleOutdatedDaemon()`
+(`src/cli.ts`) stops an idle outdated daemon after an update and, when it cannot because
+`slots.running` / `slots.queued` are non-zero, writes to stderr
+`inception: daemon v<old> is still running (busy) — new features need it restarted; it will exit when idle`.
+
+`warnStaleDaemonRpc(state, what, method, err, ts)` turns that condition into an actionable
+banner whenever an RPC rejects with `unknown RPC method`: `/cleanup` (`what` `cleanup`,
+`method` `wire.clear`) shows
+`cleanup: the running daemon is older than this CLI (v<VERSION>) and has no wire.clear — restart inception to enable it`,
+and a rejected `session.prompt` with images attached (`what` `prompt`, `method`
+`image attachments`) shows
+`prompt: the running daemon is older than this CLI (v<VERSION>) and has no image attachments — restart inception to enable it`
+while leaving the attachments queued. Every other error keeps its ordinary message.
+
+### src/update.ts
+
+`selfUpdate()` checks `/releases/latest`, downloads the platform asset, verifies the
+SHA-256 against `SHA256SUMS`, replaces the binary (or writes
+`$INCEPTION_HOME/bin/inception[.exe]` + `.version` when the install dir is not
+writable) and re-execs. `downloadToFile(url, dest, timeoutMs, onProgress?)` gained the
+optional `onProgress(received, total | null, done)` callback, which feeds
+`createProgressReporter()` / `formatProgressLine()`.
+
+While the asset downloads one live progress line is written to STDERR (never stdout —
+that would corrupt `-p` print mode and the TUI):
+`inception: downloading v0.1.6 — 42% [██████░░░░░░░░░░] 48.1/115.8 MB`.
+On a TTY it is redrawn in place with `\r`, throttled to at most 10 writes/s (default
+`throttleMs` 100); when stderr is redirected only the start line, every 10% step and the
+final 100% line are printed on their own lines. Without a `Content-Length` the bar and
+percentage are omitted (`inception: downloading v0.1.6 — 48.1 MB`). Then
+`inception: verifying checksum…` and the existing
+`inception: updated to vX.Y.Z — restarting`; a failure prints
+`inception: update failed (<reason>)`. Progress is silent when up to date, offline or
+disabled. `INCEPTION_UPDATE_QUIET=1|true|yes` suppresses the progress output — never
+the failure line. The bar width is 16 columns, shrunk to fit narrow TTYs; every write
+goes through a try/catch and the default sink is `process.stderr.write`.
 
 ### src/daemon.ts + src/print.ts
 
