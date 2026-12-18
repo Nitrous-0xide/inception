@@ -10,7 +10,8 @@
     "start": "bun run src/cli.ts",
     "daemon": "bun run src/daemon.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:release": "bash scripts/build-release.sh"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
