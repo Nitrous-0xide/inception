@@ -6,7 +6,7 @@
  * `width` (ANSI-aware) and ends with an SGR reset.
  *
  * Layout (wide terminals):
- *   header  : INCEPTION · session <id> · <title> · slots r/m · queued q · agents n
+ *   header  : =^.^= INCEPTION · session <id> · <title> · slots r/m · queued q · agents n
  *   body    : [ conversation pane (66%) ] │ [ AGENT MAP / ROUND TABLE ]
  *   rule    : ─────
  *   input   : > <input>█ (wraps to up to 4 lines; the tail is always visible)
@@ -56,6 +56,12 @@ import {
 	truncatePlain,
 	wrapText,
 } from "./format";
+import {
+	CAT_FACE_ONE_LINE,
+	CAT_FACE_SMALL,
+	CAT_LOGO,
+	LOGO_PINK,
+} from "./logo";
 import { statusGlyph, statusLabel } from "./tree";
 import { markdownLines } from "./markdown";
 import {
@@ -127,6 +133,38 @@ const BRAND_PULSE: readonly number[] = [213, 215, 219, 215];
 const DOT_PULSE: readonly number[] = [213, 215, 219, 215];
 /** Ticks the streaming cursor stays drawn before it blinks dark for one frame. */
 const CURSOR_BLINK_PERIOD = 6;
+
+/**
+ * Orbit dots (layer >= 2 agents) FLASH so a still frame reads as "alive work":
+ * 3 ticks bright (the node's layer colour, bold) then 3 ticks dim (grey), i.e. a
+ * 6-tick period. Each dot is phase-offset by a hash of its agentId so a group of
+ * dots does not blink in lockstep. Only the COLOUR changes — the glyph is the
+ * canvas's own, so the plain text is untouched.
+ */
+const ORBIT_BLINK_PERIOD = 6;
+/** Ticks of the 6-tick period during which the dot is bright. */
+const ORBIT_BLINK_ON = 3;
+// These two numbers and the phase rule (`hash(agentId) % 6`) are PHASE-LOCKED
+// with src/mapview.ts's `orbitBlinkOn` / `BLINK_PERIOD` / `BLINK_ON_TICKS`,
+// which flips the orbit GLYPH bright/dim on the same schedule. Change them only
+// together with Map-View, or a dot will show the dim glyph in a bright colour.
+/** Colour of an orbit dot in its dim (off) phase: clearly darker than any layer hue. */
+const ORBIT_BLINK_OFF_COLOR = 238;
+
+/** Stable 32-bit FNV-1a hash of a string (phase offsets for per-node animations). */
+function hashStr(s: string): number {
+	let h = 2166136261 >>> 0;
+	for (let i = 0; i < s.length; i++) {
+		h ^= s.charCodeAt(i);
+		h = Math.imul(h, 16777619) >>> 0;
+	}
+	return h >>> 0;
+}
+
+/** True while an orbit dot with this blink phase is in the bright half of its blink. */
+function orbitBlinkOn(tick: number, phase: number): boolean {
+	return animPhase(tick, ORBIT_BLINK_PERIOD, phase) < ORBIT_BLINK_ON;
+}
 
 /** Integer tick; a missing/NaN tick behaves like 0. */
 function tickOf(state: ClientState): number {
@@ -331,7 +369,10 @@ function renderHeader(state: ClientState, W: number): string {
 	const slotsColor = full ? breatheColor(tick, 203, 196, 6) : loadColor;
 
 	const segs: Seg[] = [
-		{ text: " ◆ ", codes: [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))] },
+		// The brand mark: a pink ASCII cat face, pulsing through LOGO_PINK.
+		{ text: " ", codes: [] },
+		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK))] },
+		{ text: " ", codes: [] },
 		{ text: "INCEPTION", codes: [ANSI.bold, fg(231)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "session ", codes: [fg(245)] },
@@ -809,6 +850,41 @@ function pendingLines(
 	return out;
 }
 
+// ---------------------------------------------------------------------------
+// Empty-pane splash: the pink ASCII cat logo
+// ---------------------------------------------------------------------------
+
+/**
+ * The pink logo block for an empty conversation pane: every line is centred in
+ * `w` columns and coloured through the LOGO_PINK cycle (one palette step per
+ * row, offset by the tick, so the splash shimmers as the TUI ticks).
+ *
+ * Returns null — meaning "there is no room for art, use the plain placeholder"
+ * — when a line would not fit inside `w` (a 2-column gutter is kept on each
+ * side so the art never touches the pane edges), or when `viewH` cannot hold
+ * the art plus `extraRows` rows of hint text and one blank separator.
+ */
+function logoBlock(
+	art: readonly string[],
+	w: number,
+	viewH: number,
+	tick: number,
+	extraRows: number,
+): string[] | null {
+	if (w < 1 || art.length === 0) return null;
+	let widest = 0;
+	for (const line of art) widest = Math.max(widest, plainWidth(line));
+	if (widest < 1 || w < widest + 4) return null;
+	if (viewH < art.length + extraRows + 1) return null;
+	return art.map((line, i) => {
+		const pad = Math.max(0, Math.floor((w - plainWidth(line)) / 2));
+		return renderSegs([
+			{ text: " ".repeat(pad), codes: [] },
+			{ text: line, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK, i))] },
+		]);
+	});
+}
+
 function renderConversationPane(state: ClientState, w: number, h: number): string[] {
 	if (h <= 0) return [];
 	if (w <= 0) return Array.from({ length: h }, () => "");
@@ -895,16 +971,39 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 
 	// ---- Transcript
 	const view: string[] = [];
+	/** Put a finished block in the pane, vertically centred when there is slack. */
+	const placeBlock = (block: string[]): void => {
+		const top = Math.max(0, Math.floor((viewH - block.length) / 2));
+		for (let i = 0; i < top; i++) view.push("");
+		view.push(...block);
+	};
+	/** The two-space-indented placeholder rows used in the empty states. */
+	const placeholder = (labelText: string, hintText: string): string[] => [
+		renderSegs([{ text: "  ", codes: [] }, { text: labelText, codes: [fg(245)] }]),
+		...wrapText(hintText, Math.max(1, w - 2)).map((l) =>
+			renderSegs([{ text: "  ", codes: [] }, { text: l, codes: [fg(240)] }]),
+		),
+	];
 	if (!agent) {
-		view.push(renderSegs([{ text: "  ", codes: [] }, { text: "No agent selected.", codes: [fg(245)] }]));
-		for (const l of wrapText("Press Tab to pick an agent on the map.", Math.max(1, w - 2))) {
-			view.push(renderSegs([{ text: "  ", codes: [] }, { text: l, codes: [fg(240)] }]));
-		}
+		// No agent selected: the small cat face above the hint when it fits.
+		const text = placeholder("No agent selected.", "Press Tab to pick an agent on the map.");
+		const extra = 1 + text.length; // blank separator + the hint rows
+		const cat = logoBlock(CAT_FACE_SMALL, w, viewH, tick, extra);
+		if (cat) placeBlock([...cat, "", ...text]);
+		else view.push(...text);
 	} else if (allLines.length === 0) {
-		view.push(renderSegs([{ text: "  ", codes: [] }, { text: "No transcript yet.", codes: [fg(245)] }]));
-		for (const l of wrapText(`Type below and press Enter to message ${clean(agent.name)}.`, Math.max(1, w - 2))) {
-			view.push(renderSegs([{ text: "  ", codes: [] }, { text: l, codes: [fg(240)] }]));
-		}
+		// Empty transcript: the pink splash above the hint. The big logo first,
+		// the 3-line face when the pane is smaller, and finally the bare text.
+		const text = placeholder(
+			"No transcript yet.",
+			`Type below and press Enter to message ${clean(agent.name)}.`,
+		);
+		const extra = 1 + text.length;
+		const splash =
+			logoBlock(CAT_LOGO, w, viewH, tick, extra) ??
+			logoBlock(CAT_FACE_SMALL, w, viewH, tick, extra);
+		if (splash) placeBlock([...splash, "", ...text]);
+		else view.push(...text);
 	} else {
 		const end = allLines.length - off;
 		const start = Math.max(0, end - viewH);
@@ -965,6 +1064,10 @@ const ROUND_LABEL_REACH = 14;
 interface RoundZone {
 	layer: number;
 	selected: boolean;
+	/** The agent's id — seeds the orbit blink phase so dots do not lockstep. */
+	agentId: string;
+	/** 0..ORBIT_BLINK_PERIOD-1 blink phase for an orbit dot (0 for faces). */
+	blinkPhase: number;
 	/** The agent's display name, as the canvas drew it (used to find orbit labels). */
 	name: string;
 	/**
@@ -1061,6 +1164,8 @@ function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 			zones.push({
 				layer,
 				selected: node.selected === true,
+				agentId: String(node.agentId ?? ""),
+				blinkPhase: 0, // resolved below, once every orbit zone is known
 				name: String(node.name ?? ""),
 				kind,
 				iconRow,
@@ -1077,6 +1182,8 @@ function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 		zones.push({
 			layer,
 			selected: node.selected === true,
+			agentId: String(node.agentId ?? ""),
+			blinkPhase: 0,
 			name: String(node.name ?? ""),
 			kind,
 			iconRow,
@@ -1084,6 +1191,15 @@ function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 			labelRow: onRing ? iconRow + ROUND_ICON_H : iconRow + 1,
 			labelCol: onRing ? col + Math.floor(ROUND_ICON_W / 2) : col + ROUND_ICON_W,
 		});
+	}
+	// Blink phases: EXACTLY `hash(agentId) % ORBIT_BLINK_PERIOD`, with no
+	// spreading. mapview's own `orbitBlinkOn(agentId, tick)` uses the same
+	// predicate (it flips the orbit GLYPH bright/dim), so the two must stay
+	// phase-locked or a dot would show a dim glyph in a bright colour. Two agents
+	// whose hashes collide therefore blink together — that is intended.
+	for (const zone of zones) {
+		if (zone.kind !== "orbit") continue;
+		zone.blinkPhase = hashStr(zone.agentId) % ORBIT_BLINK_PERIOD;
 	}
 	return zones;
 }
@@ -1189,9 +1305,17 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 		let codes: string[];
 		if (iz >= 0 || rz >= 0) {
 			const zone = zones[iz >= 0 ? iz : rz]!;
-			codes = zone.selected
-				? [ANSI.bold, fg(231), bg(236)]
-				: [ANSI.bold, fg(layerColor(zone.layer))];
+			if (zone.selected) {
+				codes = [ANSI.bold, fg(231), bg(236)];
+			} else if (iz >= 0 && zone.kind === "orbit") {
+				// An orbit DOT: flash bright (layer colour) / dim grey on a 6-tick
+				// period, phase-offset per agent so dots never blink in lockstep.
+				codes = orbitBlinkOn(tick, zone.blinkPhase)
+					? [ANSI.bold, fg(layerColor(zone.layer))]
+					: [fg(ORBIT_BLINK_OFF_COLOR)];
+			} else {
+				codes = [ANSI.bold, fg(layerColor(zone.layer))];
+			}
 		} else if (c.text === " ") {
 			codes = [];
 		} else if (c.text === ROUND_DOT_GLYPH) {

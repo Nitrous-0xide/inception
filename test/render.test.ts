@@ -1,7 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { renderFrame, renderInputLines } from "../src/render";
 import { markdownToPlain } from "../src/markdown";
-import { stripAnsi, strWidth, formatShortClock } from "../src/format";
+import { plainWidth, stripAnsi, strWidth, formatShortClock } from "../src/format";
+import {
+	CAT_FACE_ONE_LINE,
+	CAT_FACE_ONE_LINE_WIDTH,
+	CAT_FACE_SMALL,
+	CAT_FACE_SMALL_LINE_WIDTHS,
+	CAT_FACE_SMALL_WIDTH,
+	CAT_LOGO,
+	CAT_LOGO_WIDTH,
+	LOGO_PINK,
+} from "../src/logo";
 import type {
 	AgentSnapshot,
 	ClientState,
@@ -493,6 +503,15 @@ describe("header, input and footer", () => {
 		expect(header).toContain("queued 2");
 		expect(header).toContain("agents 8");
 		expect(header).toContain("● connected");
+		// The brand mark is the pink ASCII cat face, not the old ◆ diamond.
+		expect(header.startsWith(` ${CAT_FACE_ONE_LINE} INCEPTION`)).toBe(true);
+		expect(header).not.toContain("◆");
+		// …and the face is drawn in one of the LOGO_PINK colours.
+		const rawHeader = frame.split("\n")[0]!;
+		const faceAt = rawHeader.indexOf(CAT_FACE_ONE_LINE);
+		expect(faceAt).toBeGreaterThan(-1);
+		const beforeFace = rawHeader.slice(0, faceAt);
+		expect(LOGO_PINK.some((c) => beforeFace.includes(`\x1b[38;5;${c}m`))).toBe(true);
 		expect(frame.split("\n")[0]).toContain("\x1b[48;5;236m");
 	});
 
@@ -2186,5 +2205,250 @@ describe("narrow and stress cases", () => {
 		}
 		// running status spinner animates through ▸ frames
 		expect(seen.size).toBeGreaterThan(1);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Pink ASCII cat logo (src/logo.ts)
+// ---------------------------------------------------------------------------
+
+describe("logo constants", () => {
+	test("CAT_LOGO is plain ASCII with no trailing whitespace", () => {
+		expect(CAT_LOGO.length).toBeGreaterThanOrEqual(5);
+		expect(CAT_LOGO.length).toBeLessThanOrEqual(7);
+		for (const line of CAT_LOGO) {
+			expect(line).toBe(line.replace(/\s+$/, ""));
+			expect(line.length).toBeGreaterThan(0);
+			// every glyph is plain ASCII, so charWidth() is 1 for each of them
+			expect(/^[\x20-\x7e]*$/.test(line)).toBe(true);
+		}
+	});
+
+	test("CAT_LOGO_WIDTH equals the widest plain line", () => {
+		const widest = Math.max(...CAT_LOGO.map((l) => plainWidth(l)));
+		expect(CAT_LOGO_WIDTH).toBe(widest);
+		expect(CAT_LOGO_WIDTH).toBeLessThanOrEqual(40);
+		for (const line of CAT_LOGO) expect(plainWidth(line)).toBeLessThanOrEqual(CAT_LOGO_WIDTH);
+		// the block really is a cat face: ears, eyes, a nose and a mouth
+		const joined = CAT_LOGO.join("\n");
+		expect(joined).toContain("/\\");
+		expect(joined).toContain("^");
+		expect(joined).toContain("o");
+	});
+
+	test("CAT_FACE_SMALL lines are whitespace-clean and match the documented widths", () => {
+		expect(CAT_FACE_SMALL.length).toBe(3);
+		expect(CAT_FACE_SMALL_LINE_WIDTHS.length).toBe(CAT_FACE_SMALL.length);
+		CAT_FACE_SMALL.forEach((line, i) => {
+			expect(line).toBe(line.replace(/\s+$/, ""));
+			expect(plainWidth(line)).toBe(CAT_FACE_SMALL_LINE_WIDTHS[i]!);
+		});
+		expect(CAT_FACE_SMALL_WIDTH).toBe(Math.max(...CAT_FACE_SMALL.map((l) => plainWidth(l))));
+	});
+
+	test("CAT_FACE_ONE_LINE is a 5-column single-line face", () => {
+		expect(CAT_FACE_ONE_LINE).toBe("=^.^=");
+		expect(CAT_FACE_ONE_LINE).not.toContain("\n");
+		expect(plainWidth(CAT_FACE_ONE_LINE)).toBe(CAT_FACE_ONE_LINE_WIDTH);
+		expect(CAT_FACE_ONE_LINE_WIDTH).toBe(5);
+	});
+
+	test("LOGO_PINK is a pink-cycle palette in the 256-colour cube", () => {
+		expect(LOGO_PINK.length).toBeGreaterThanOrEqual(2);
+		for (const c of LOGO_PINK) {
+			expect(Number.isInteger(c)).toBe(true);
+			expect(c).toBeGreaterThanOrEqual(16);
+			expect(c).toBeLessThanOrEqual(231);
+		}
+		// the resting colour (tick 0) is the layer-0 magenta
+		expect(LOGO_PINK[0]).toBe(213);
+	});
+});
+
+describe("empty-transcript cat logo", () => {
+	const emptyState = (over: Partial<ClientState> = {}) =>
+		mkState({ logs: {}, pending: {}, selectedAgentId: "a1", ...over });
+	const noAgent = (over: Partial<ClientState> = {}) =>
+		mkState({ selectedAgentId: null as unknown as string, ...over });
+
+	/** The conversation pane's plain rows, whitespace intact (art rows have inner spaces). */
+	function paneRows(frame: string, width: number): string[] {
+		const lw = Math.floor(width * LEFT_FRACTION);
+		return plainLines(frame).map((l) => l.slice(0, lw));
+	}
+
+	/** True when some frame line's plain text contains a CAT_LOGO row. */
+	function hasBigLogo(frame: string): boolean {
+		const lines = plainLines(frame);
+		return CAT_LOGO.some((art) => lines.some((l) => l.includes(art)));
+	}
+
+	/** True when some frame line's plain text contains a CAT_FACE_SMALL row. */
+	function hasSmallLogo(frame: string): boolean {
+		const lines = plainLines(frame);
+		return CAT_FACE_SMALL.some((art) => lines.some((l) => l.includes(art)));
+	}
+
+	test("the empty pane shows the pink cat logo above the hint when it fits", () => {
+		const f = renderFrame(emptyState(), 120, 40);
+		assertDims(f, 120, 40);
+		const pane = paneRows(f, 120);
+		// every row of the big logo is on screen, inside the conversation pane
+		for (const art of CAT_LOGO) expect(pane.some((r) => r.includes(art))).toBe(true);
+		// the hint text is kept underneath
+		const left = leftText(f, 120);
+		expect(left).toContain("No transcript yet.");
+		expect(left).toContain("Type below and press Enter to message Scout.");
+		// the logo sits ABOVE the hint
+		const rows = plainLines(f);
+		const logoRow = rows.findIndex((l) => l.includes(CAT_LOGO[0]!));
+		const hintRow = rows.findIndex((l) => l.includes("No transcript yet."));
+		expect(logoRow).toBeGreaterThan(-1);
+		expect(hintRow).toBeGreaterThan(logoRow);
+	});
+
+	test("the logo is pink: each art row carries a LOGO_PINK foreground code", () => {
+		const f = renderFrame(emptyState(), 120, 40);
+		const rawLines = f.split("\n");
+		for (const art of CAT_LOGO) {
+			const raw = rawLines.find((l) => stripAnsi(l).includes(art));
+			expect(raw).toBeDefined();
+			expect(LOGO_PINK.some((c) => raw!.includes(`\x1b[38;5;${c}m`))).toBe(true);
+		}
+	});
+
+	test("every art row is centred inside the conversation pane", () => {
+		const paneW = Math.floor(120 * LEFT_FRACTION);
+		const f = renderFrame(emptyState(), 120, 40);
+		const rows = plainLines(f);
+		for (const art of CAT_LOGO) {
+			const row = rows.find((l) => l.includes(art));
+			expect(row).toBeDefined();
+			expect(row!.indexOf(art)).toBe(Math.floor((paneW - plainWidth(art)) / 2));
+		}
+	});
+
+	test("the logo disappears once a log entry or a pending stream exists", () => {
+		const f = renderFrame(
+			mkState({
+				selectedAgentId: "a1",
+				logs: { a1: [mkLog({ id: "l1", type: "user", text: "hello there" })] },
+				pending: {},
+			}),
+			120,
+			40,
+		);
+		assertDims(f, 120, 40);
+		expect(hasBigLogo(f)).toBe(false);
+		expect(hasSmallLogo(f)).toBe(false);
+		expect(plainText(f)).not.toContain("No transcript yet.");
+		expect(leftText(f, 120)).toContain("hello there");
+
+		// a pending stream also counts as content, not as an empty pane
+		const streaming = renderFrame(
+			mkState({ selectedAgentId: "a1", logs: {}, pending: { a1: { content: "hi", reasoning: "" } } }),
+			120,
+			40,
+		);
+		assertDims(streaming, 120, 40);
+		expect(hasBigLogo(streaming)).toBe(false);
+		expect(hasSmallLogo(streaming)).toBe(false);
+	});
+
+	test("a smaller pane degrades from the big logo to the 3-line face, then to the bare hint", () => {
+		// 80x24: still room for the big splash
+		const wide = renderFrame(emptyState(), 80, 24);
+		assertDims(wide, 80, 24);
+		expect(hasBigLogo(wide)).toBe(true);
+
+		// 60x15: the big logo no longer fits, the small face does
+		const mid = renderFrame(emptyState(), 60, 15);
+		assertDims(mid, 60, 15);
+		expect(hasBigLogo(mid)).toBe(false);
+		const midPane = paneRows(mid, 60);
+		for (const art of CAT_FACE_SMALL) expect(midPane.some((r) => r.includes(art))).toBe(true);
+		expect(leftText(mid, 60)).toContain("No transcript yet.");
+
+		// 40x10 and 20x10: no room for any art — the short placeholder survives
+		for (const [w, h] of [
+			[40, 10],
+			[20, 10],
+		] as const) {
+			const f = renderFrame(emptyState(), w, h);
+			assertDims(f, w, h);
+			expect(hasBigLogo(f)).toBe(false);
+			expect(hasSmallLogo(f)).toBe(false);
+			expect(plainText(f)).toContain("No transcript yet.");
+		}
+	});
+
+	test("the small face appears in the no-agent-selected pane when there is room", () => {
+		const f = renderFrame(noAgent(), 80, 24);
+		assertDims(f, 80, 24);
+		const pane = paneRows(f, 80);
+		for (const art of CAT_FACE_SMALL) expect(pane.some((r) => r.includes(art))).toBe(true);
+		const left = leftText(f, 80);
+		expect(left).toContain("No agent selected.");
+		expect(left).toContain("Press Tab to pick an agent on the map.");
+		// its art rows are pink too
+		const raw = f.split("\n").find((l) => stripAnsi(l).includes(CAT_FACE_SMALL[1]!))!;
+		expect(LOGO_PINK.some((c) => raw.includes(`\x1b[38;5;${c}m`))).toBe(true);
+		// …and it degrades on a tiny pane
+		const tiny = renderFrame(noAgent(), 20, 10);
+		assertDims(tiny, 20, 10);
+		expect(hasSmallLogo(tiny)).toBe(false);
+	});
+
+	test("the empty pane keeps exact geometry at every terminal size", () => {
+		for (const [w, h] of [
+			[120, 40],
+			[80, 24],
+			[60, 15],
+			[40, 10],
+			[20, 10],
+			[5, 5],
+			[1, 1],
+		] as const) {
+			assertDims(renderFrame(emptyState(), w, h), w, h);
+			assertDims(renderFrame(mkState({ mapFullscreen: true, logs: {}, pending: {} }), w, h), w, h);
+			assertDims(renderFrame(noAgent(), w, h), w, h);
+		}
+	});
+
+	test("no logo row ever overflows the pane it is centred in", () => {
+		for (const [w, h] of [
+			[120, 40],
+			[80, 24],
+			[60, 15],
+		] as const) {
+			const f = renderFrame(emptyState(), w, h);
+			const paneW = Math.floor(w * LEFT_FRACTION);
+			for (const row of plainLines(f)) {
+				const art = [...CAT_LOGO, ...CAT_FACE_SMALL].find((a) => row.includes(a));
+				if (!art) continue;
+				const at = row.indexOf(art);
+				expect(at).toBeGreaterThanOrEqual(0);
+				expect(at + art.length).toBeLessThanOrEqual(paneW);
+			}
+		}
+	});
+
+	test("the splash animates through LOGO_PINK and is deterministic per tick", () => {
+		const frames = [0, 1, 2, 3, 4, 5, 6, 7].map((tick) => renderFrame(emptyState({ tick }), 120, 40));
+		// determinism: the same tick renders byte-identical frames
+		for (const tick of [0, 1, 2, 3]) {
+			expect(renderFrame(emptyState({ tick }), 120, 40)).toBe(renderFrame(emptyState({ tick }), 120, 40));
+		}
+		// tick 0 is sane: the brand mark rests on the first palette entry
+		expect(frames[0]!.split("\n")[0]).toContain(`\x1b[38;5;213m${CAT_FACE_ONE_LINE}`);
+		// over 8 ticks the header mark and the splash walk all four pink colours
+		const seen = new Set<number>();
+		for (const f of frames) {
+			const headerRaw = f.split("\n")[0]!;
+			for (const c of LOGO_PINK) if (headerRaw.includes(`\x1b[38;5;${c}m`)) seen.add(c);
+		}
+		expect(seen.size).toBe(LOGO_PINK.length);
+		// different ticks do produce different bytes (the animation is live)
+		expect(new Set(frames).size).toBeGreaterThan(1);
 	});
 });

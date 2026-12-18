@@ -1546,6 +1546,9 @@ describe("round map — sub-layer orbit dots", () => {
 	});
 
 	test("the orbit dot MOVES as tick changes", () => {
+		// The lap is ORBIT_PERIOD ticks, so 8 ticks is only ~48 degrees of it:
+		// the dot must still VISIT more than one cell in that window (it may
+		// dwell on one cell for several ticks — that is the slow lap, not a bug).
 		const seen = new Set<string>();
 		for (let tick = 0; tick < 8; tick++) {
 			const r = renderRoundMap(roundOpts({ width: 120, height: 34, links: [], tick }));
@@ -1556,13 +1559,20 @@ describe("round map — sub-layer orbit dots", () => {
 		expect(seen.size).toBeGreaterThan(1);
 	});
 
-	test("two different ticks put the dot in different cells", () => {
+	test("different ticks put the dot in different cells", () => {
+		// NOTE: NOT a single (0, 3) pair. The orbit is slow (one lap per 60
+		// ticks, ~2 ticks per cell), so a dot can sit on the same cell for a few
+		// ticks in a row and a two-tick assertion would be a coin flip. Assert
+		// over the window: at least two distinct cells, and at least one pair of
+		// ticks that differ.
 		const at = (tick: number) => {
 			const r = renderRoundMap(roundOpts({ width: 120, height: 34, links: [], tick }));
 			const g = r.nodes.find((n) => n.agentId === "c3")!;
 			return `${g.x},${g.y}`;
 		};
-		expect(at(0)).not.toBe(at(3));
+		const cells = new Set<string>();
+		for (let tick = 0; tick < 8; tick++) cells.add(at(tick));
+		expect(cells.size).toBeGreaterThan(1);
 	});
 
 	test("an orbit dot never overwrites a robot face or a link dot", () => {
@@ -1726,7 +1736,20 @@ describe("round map — nodes", () => {
 });
 
 describe("round map — communication lines", () => {
-	test("orbit dots use the ⁄∘•o glyph set, never a letter 'o' alone", () => {
+	test("an orbit cell is ALWAYS one of {∘, •, o} at every tick (the blink never blanks it)", () => {
+		// the bright half picks o/∘/• from the angle, the dim half is ∘ — so '·'
+		// (uniquely the path body) must never land on an orbit cell, at any tick.
+		for (const tick of [0, 1, 2, 3, 5, 8, 13, 21, 34, 59, 60, 61, 999]) {
+			const r = renderRoundMap(roundOpts({ width: 120, height: 34, links: [], tick }));
+			if (r.fallback) continue;
+			for (const n of r.nodes) {
+				if (n.kind !== "orbit") continue;
+				expect("∘•o").toContain(cellAt(r.lines[n.y]!, n.x));
+			}
+		}
+	});
+
+	test("orbit dots use the ∘•o glyph set, never a letter 'o' alone", () => {
 		// (the dot glyph is chosen from the angle: 'o' at the four cardinal points,
 		//  '∘'/'•' on the diagonals — it is why render.ts must NOT locate orbit
 		//  cells by glyph)
@@ -2387,6 +2410,162 @@ describe("only live work is on the map", () => {
 				expect(res.lines.length).toBe(height);
 				for (const line of res.lines) expect(plainWidth(line)).toBe(width);
 			}
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Round map — the orbit is slow (ORBIT_PERIOD) and the dots blink
+// ---------------------------------------------------------------------------
+
+describe("round map — orbit speed and blink", () => {
+	/** TO + Alice (layer 1 face) + Gina (layer 2, orbits Alice) + Deep (layer 3). */
+	function spinAgents(): AgentDef[] {
+		return [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "c1", name: "Alice", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+			makeAgent({ id: "c2", name: "Gina", layer: 2, parentId: "c1", status: "running", createdAt: 20 }),
+			makeAgent({ id: "c3", name: "Deep", layer: 3, parentId: "c2", status: "running", createdAt: 30 }),
+		];
+	}
+	function spinOpts(tick: number, overrides: Partial<MapOptions> = {}): MapOptions {
+		return {
+			width: 120,
+			height: 34,
+			tick,
+			selectedAgentId: "r",
+			rootAgentId: "r",
+			showTask: true,
+			links: [],
+			agents: spinAgents(),
+			...overrides,
+		};
+	}
+	/** The cell and glyph of one orbit dot at a tick. */
+	function dotAt(agentId: string, tick: number): { x: number; y: number; ch: string } {
+		const r = renderRoundMap(spinOpts(tick));
+		const n = r.nodes.find((x) => x.agentId === agentId)!;
+		if (!n) throw new Error(`no orbit node for ${agentId} at tick ${tick}`);
+		return { x: n.x, y: n.y, ch: r.lines[n.y]![n.x]! };
+	}
+
+	test("one lap takes 60 ticks: tick 0 and tick 60 put the dot in the same cell", () => {
+		for (const id of ["c2", "c3"]) {
+			const a = dotAt(id, 0);
+			const b = dotAt(id, 60);
+			expect(b.x).toBe(a.x);
+			expect(b.y).toBe(a.y);
+			// … and the glyph phase repeats too (the blink period divides 60)
+			expect(b.ch).toBe(a.ch);
+		}
+	});
+
+	test("the orbit is SLOW: a 12-tick window only covers a fraction of the lap", () => {
+		// With the old 12-tick lap, ticks 0..11 visited the whole ellipse. With
+		// ORBIT_PERIOD 60 they must visit distinctly fewer cells than a full lap.
+		const dot = "c2";
+		const in12 = new Set<string>();
+		const in60 = new Set<string>();
+		for (let tick = 0; tick < 12; tick++) {
+			const d = dotAt(dot, tick);
+			in12.add(`${d.x},${d.y}`);
+		}
+		for (let tick = 0; tick < 60; tick++) {
+			const d = dotAt(dot, tick);
+			in60.add(`${d.x},${d.y}`);
+		}
+		expect(in12.size).toBeGreaterThan(1); // it does move within 12 ticks
+		expect(in12.size).toBeLessThan(in60.size); // … but far from a full lap
+		expect(in60.size).toBeGreaterThanOrEqual(12); // a whole lap covers many cells
+	});
+
+	test("the dot still steps visibly several times per second", () => {
+		// ~2 ticks per cell on the ORBIT_RX/ORBIT_RY ellipse: inside any 6-tick
+		// window the dot must land on at least 2 distinct cells.
+		const cells = new Set<string>();
+		for (let tick = 5; tick < 11; tick++) {
+			const d = dotAt("c2", tick);
+			cells.add(`${d.x},${d.y}`);
+		}
+		expect(cells.size).toBeGreaterThanOrEqual(2);
+	});
+
+	test("ticks one apart put the dot in the same or an adjacent cell (no teleporting)", () => {
+		for (let tick = 0; tick < 60; tick++) {
+			const a = dotAt("c2", tick);
+			const b = dotAt("c2", tick + 1);
+			if (a.x === b.x && a.y === b.y) continue; // may sit still for a tick
+			expect(Math.abs(a.x - b.x)).toBeLessThanOrEqual(2);
+			expect(Math.abs(a.y - b.y)).toBeLessThanOrEqual(2);
+		}
+	});
+
+	test("the dot BLINKS: its glyph alternates between bright and dim over the ticks", () => {
+		const seen = new Set<string>();
+		let dim = 0;
+		let bright = 0;
+		for (let tick = 0; tick < 12; tick++) {
+			const ch = dotAt("c2", tick).ch;
+			seen.add(ch);
+			if (ch === "∘") dim++;
+			else bright++;
+		}
+		expect(seen.size).toBeGreaterThan(1); // not a steady glyph
+		expect(dim).toBeGreaterThan(0); // it spends time dim …
+		expect(bright).toBeGreaterThan(0); // … and time bright
+	});
+
+	test("both blink phases are orbit glyphs — the dot never vanishes", () => {
+		// "exactly one orbit cell per orbit node" must hold at EVERY tick: the dim
+		// phase is `∘`, which is in the orbit glyph set, never a space.
+		for (let tick = 0; tick < 70; tick++) {
+			const r = renderRoundMap(spinOpts(tick));
+			for (const n of r.nodes.filter((x) => x.kind === "orbit")) {
+				const ch = r.lines[n.y]![n.x]!;
+				expect(ORBIT_GLYPHS).toContain(ch);
+				expect(ch).not.toBe(" "); // never blank
+			}
+		}
+	});
+
+	test("two dots do not blink in lockstep (per-agent phase)", () => {
+		// collect the 12-tick blink traces of both dots; they must differ
+		const trace = (id: string) => {
+			let s = "";
+			for (let tick = 0; tick < 12; tick++) s += dotAt(id, tick).ch === "∘" ? "d" : "B";
+			return s;
+		};
+		expect(trace("c2")).not.toBe(trace("c3"));
+	});
+
+	test("the blink is a pure function of the tick (same tick -> same glyph)", () => {
+		for (const tick of [0, 1, 7, 23, 59]) {
+			expect(dotAt("c2", tick).ch).toBe(dotAt("c2", tick).ch);
+			expect(dotAt("c2", tick + 60).ch).toBe(dotAt("c2", tick).ch);
+		}
+	});
+
+	test("orbit glyphs stay inside the { o, ∘, • } set at every tick", () => {
+		const seen = new Set<string>();
+		for (let tick = 0; tick < 90; tick++) {
+			for (const id of ["c2", "c3"]) seen.add(dotAt(id, tick).ch);
+		}
+		for (const ch of seen) {
+			expect(["o", "∘", "•"]).toContain(ch);
+			expect(ch).not.toBe("·"); // · stays uniquely the path body
+		}
+	});
+
+	test("the orbit/face geometry is unchanged: dots keep their cell, faces stay whole", () => {
+		for (let tick = 0; tick < 60; tick += 7) {
+			const r = renderRoundMap(spinOpts(tick));
+			const faces = r.nodes.filter((n) => n.kind !== "orbit");
+			for (const n of faces) {
+				expect(r.lines[n.y + 1]!.slice(n.x, n.x + 5)).toBe(ROBOT);
+			}
+			// no two orbit dots share a cell
+			const orbits = r.nodes.filter((n) => n.kind === "orbit");
+			expect(new Set(orbits.map((o) => `${o.x},${o.y}`)).size).toBe(orbits.length);
 		}
 	});
 });

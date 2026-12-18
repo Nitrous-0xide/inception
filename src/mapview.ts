@@ -82,6 +82,26 @@
  * view shows the single TO row. "Hidden" is not "unknown": a link whose
  * endpoint matches no agent at all is kept, and the row view draws it on a
  * ghost row as before.
+ *
+ * ORBITING DOTS (layer >= 2 agents). Each one circles its supervisor's face on
+ * a small invisible ellipse (ORBIT_RX x ORBIT_RY) and there are two clocks:
+ *
+ *  - POSITION, `ORBIT_PERIOD` = 60 ticks per full lap. The TUI redraws every
+ *    ~100 ms, so a lap takes about SIX SECONDS — slow enough to follow by eye,
+ *    and ~2 ticks per ellipse cell, so the dot still steps a few times a second
+ *    (a dot may sit on the same cell for two ticks; that is expected).
+ *  - BLINK on the glyph: `BLINK_PERIOD` = 6 ticks, `BLINK_ON_TICKS` = 3 of them
+ *    bright and 3 dim (3.3 Hz at ~100 ms — flashes without strobing). The
+ *    bright half uses the angle-selected glyph (o / ∘ / •), the dim half drops
+ *    to `∘` (ORBIT_DIM_GLYPH), which is still an orbit glyph — so "one orbit
+ *    cell per orbit node" holds at every tick and the dot never disappears. It
+ *    is never a space, and never `·` (which is uniquely the PATH body).
+ *    Phase: `hashStr(agentId)` so two dots never blink in lockstep; the value
+ *    is `orbitBlinkOn(agentId, tick)` = `(tick + hash) mod 6 < 3`, which is the
+ *    SAME arithmetic render.ts uses for its colour blink (`orbitBlinkOn` /
+ *    `ORBIT_BLINK_PERIOD` / `ORBIT_BLINK_ON` there), so the bright glyph and
+ *    the bright colour happen on the same tick. Everything is a pure function
+ *    of `tick`: no clock, no randomness.
  */
 
 import type { AgentDef, AgentStatus } from "./types";
@@ -884,6 +904,26 @@ const GAP_ROWS = ROBOT_H + 2;
 /** Orbit ellipse around a supervisor's face: columns and rows. */
 const ORBIT_RX = 6;
 const ORBIT_RY = 3;
+
+/**
+ * Ticks per full lap of an orbit dot. The TUI redraws every ~100 ms, so 60
+ * ticks is about a 6-second lap — slow enough to follow with the eye. With the
+ * ORBIT_RX/ORBIT_RY ellipse that is ~2 ticks per cell, so the dot still steps
+ * a few times per second.
+ */
+const ORBIT_PERIOD = 60;
+
+/**
+ * Blink pattern for the orbit dots: BLINK_PERIOD ticks, ON_TICKS of them bright
+ * and the rest dim. 3 on / 3 off at ~100 ms is 3.3 Hz — visibly flashing
+ * without strobing. Every dot has its own phase (hash of its agentId) so they
+ * do not blink in lockstep.
+ */
+const BLINK_PERIOD = 6;
+const BLINK_ON_TICKS = 3;
+/** The dim half of the blink. It is still one of the three orbit glyphs, so it
+ *  counts as the dot: the dot never disappears, it only dims. */
+const ORBIT_DIM_GLYPH = "∘";
 /**
  * Cell kinds a FACE label may be drawn over: a dotted path (and a link's ●),
  * never a face, never another label, never an orbit dot.
@@ -1199,6 +1239,16 @@ function placeFaces(
 	return spots;
 }
 
+/**
+ * True when an orbiting dot is in the BRIGHT half of its blink at this tick.
+ * The phase is derived from the agent id, so two dots blink out of step, and it
+ * is a pure function of the tick: no clock, no randomness.
+ */
+function orbitBlinkOn(agentId: string, tick: number): boolean {
+	const phase = hashStr(String(agentId ?? "")) % BLINK_PERIOD;
+	return mod(tick + phase, BLINK_PERIOD) < BLINK_ON_TICKS;
+}
+
 /** The glyph an orbiting dot takes at angle `th` (deterministic, no randomness). */
 function orbitGlyph(th: number): string {
 	// cos > 0 -> east half, sin > 0 -> south half (canvas y grows downward).
@@ -1419,8 +1469,10 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		if (bucket) bucket.push(a);
 		else bySupervisor.set(sup.agentId, [a]);
 	}
-	// the tick drives the orbit (never random): one full lap every 12 ticks.
-	const spin = (mod(tick, 12) / 12) * 2 * Math.PI;
+	// the tick drives the orbit (never random): one full lap every ORBIT_PERIOD
+	// ticks (~6 s at the TUI's 100 ms redraw). The dot may sit on the same cell
+	// for two ticks in a row, which is fine — the blink keeps it alive.
+	const spin = (mod(tick, ORBIT_PERIOD) / ORBIT_PERIOD) * 2 * Math.PI;
 	for (const [supId, bucket] of bySupervisor) {
 		const sup = faceById.get(supId);
 		if (!sup) continue;
@@ -1496,7 +1548,10 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 				}
 			}
 			if (!placed) continue; // too tight: omit the dot rather than clobber
-			const glyph = orbitGlyph(pth);
+			// Blink on the GLYPH: the bright half keeps the angle-selected glyph
+			// (o / ∘ / •), the dim half drops to ORBIT_DIM_GLYPH. Both are orbit
+			// glyphs, so the cell is still "the dot" at every tick.
+			const glyph = orbitBlinkOn(String(a.id), tick) ? orbitGlyph(pth) : ORBIT_DIM_GLYPH;
 			// claim the cell NOW: every later pass refuses an "orbit" cell
 			if (!put(c, px, py, glyph, "orbit", [])) continue;
 			orbitGlyphAt.push({ x: px, y: py, glyph });
