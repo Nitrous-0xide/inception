@@ -12,6 +12,13 @@
  */
 
 import { StringDecoder } from "node:string_decoder";
+import {
+	buildPalette,
+	completePaletteSelection,
+	isExactSelectedCommand,
+	movePaletteSelection,
+	SLASH_COMMANDS,
+} from "./commands";
 import { ANSI, oneLine, padAnsi, stripAnsi } from "./format";
 import { renderFrame } from "./render";
 import type { RpcClient } from "./protocol";
@@ -39,7 +46,7 @@ const MAX_LOGS_PER_AGENT = 1000;
 const MAX_SCROLL = 50_000;
 
 export const HELP_TEXT =
-	"Commands: /maxagents [N] · /model [id|auto] · /models [provider] · /providers · /cancel <name> · /sessions · /select <name> · /help · /quit · " +
+	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /maxagents /model /models /providers /cancel /sessions /select /help /quit · " +
 	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+U: clear · Ctrl+C: detach";
 
 // ---------------------------------------------------------------------------
@@ -371,6 +378,7 @@ export function createClientState(snapshot: SessionSnapshot): ClientState {
 		tick: 0,
 		banner: null,
 		connected: true,
+		palette: null,
 	};
 
 	// Reconstruct active links from recent wire history.
@@ -586,6 +594,24 @@ function extractMax(res: any, fallback: number): number {
 		if (res.slots && typeof res.slots.max === "number") return Math.max(0, Math.floor(res.slots.max));
 	}
 	return fallback;
+}
+
+/**
+ * Recompute the slash-command palette from `state.input` (preserving the
+ * selected command by name across filter changes). Call after any input edit.
+ */
+export function syncCommandPalette(state: ClientState): void {
+	const previous = state.palette?.items?.[state.palette.selected]?.name;
+	state.palette = buildPalette(state.input, previous);
+}
+
+/** Select a command by name in the palette (helper for tests/automation). */
+export function selectPaletteCommand(state: ClientState, name: string): boolean {
+	if (!state.palette) return false;
+	const idx = state.palette.items.findIndex((it) => it.name === name);
+	if (idx < 0) return false;
+	state.palette = { ...state.palette, selected: idx };
+	return true;
 }
 
 /**
@@ -811,6 +837,7 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	const state = ctx.state;
 	const text = raw.replace(/\r\n?/g, "\n").trim();
 	state.input = "";
+	state.palette = null;
 	if (!text) return false;
 
 	let exitRequested = false;
@@ -1036,6 +1063,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			switch (key.type) {
 				case "text": {
 					state.input += key.text;
+					syncCommandPalette(state);
 					needsRedraw = true;
 					break;
 				}
@@ -1043,6 +1071,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					const clean = sanitizePaste(key.text);
 					if (clean) {
 						state.input += clean;
+						syncCommandPalette(state);
 						needsRedraw = true;
 					}
 					break;
@@ -1050,13 +1079,33 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 				case "backspace": {
 					if (state.input.length > 0) {
 						state.input = dropLastCodePoint(state.input);
+						syncCommandPalette(state);
 						needsRedraw = true;
 					}
 					break;
 				}
 				case "enter": {
+					const pal = state.palette;
+					if (pal && pal.items.length > 0) {
+						if (isExactSelectedCommand(state.input, pal)) {
+							const line = state.input;
+							state.input = "";
+							state.palette = null;
+							needsRedraw = true;
+							void submitInput(ctx, line).then(() => {
+								if (!exiting) redraw();
+							});
+						} else {
+							// Autocomplete the partial command; a second Enter runs it.
+							state.input = completePaletteSelection(state.input, pal);
+							syncCommandPalette(state);
+							needsRedraw = true;
+						}
+						break;
+					}
 					const line = state.input;
 					state.input = "";
+					state.palette = null;
 					needsRedraw = true;
 					void submitInput(ctx, line).then(() => {
 						if (!exiting) redraw();
@@ -1064,21 +1113,47 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "esc": {
-					if (state.input.length > 0) {
+					if (state.input.length > 0 || state.palette) {
 						state.input = "";
+						state.palette = null;
 						needsRedraw = true;
 					}
 					break;
 				}
 				case "tab": {
+					const pal = state.palette;
+					if (pal) {
+						if (pal.items.length > 0) {
+							state.input = completePaletteSelection(state.input, pal);
+							syncCommandPalette(state);
+							needsRedraw = true;
+						}
+						break;
+					}
 					if (cycleAgent(state, key.shift ? -1 : 1)) needsRedraw = true;
 					break;
 				}
 				case "up": {
+					const pal = state.palette;
+					if (pal) {
+						if (pal.items.length > 0) {
+							state.palette = movePaletteSelection(pal, -1);
+							needsRedraw = true;
+						}
+						break;
+					}
 					if (state.input === "" && cycleAgent(state, -1)) needsRedraw = true;
 					break;
 				}
 				case "down": {
+					const pal = state.palette;
+					if (pal) {
+						if (pal.items.length > 0) {
+							state.palette = movePaletteSelection(pal, 1);
+							needsRedraw = true;
+						}
+						break;
+					}
 					if (state.input === "" && cycleAgent(state, 1)) needsRedraw = true;
 					break;
 				}
@@ -1096,8 +1171,9 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						return;
 					}
 					if (key.key === "u") {
-						if (state.input.length > 0) {
+						if (state.input.length > 0 || state.palette) {
 							state.input = "";
+							state.palette = null;
 							needsRedraw = true;
 						}
 					} else if (key.key === "l") {
@@ -1243,3 +1319,5 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 
 	await done;
 }
+
+export { SLASH_COMMANDS };

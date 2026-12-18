@@ -978,6 +978,106 @@ function renderFooter(state: ClientState, W: number): string {
 }
 
 // ---------------------------------------------------------------------------
+// Slash-command palette (autocomplete while typing `/…`)
+// ---------------------------------------------------------------------------
+
+function fullWidthLine(segs: Seg[], base: string, W: number): string {
+	if (W <= 0) return "";
+	const rendered = renderSegs(segs, base);
+	const w = strWidth(rendered);
+	const padded = w < W ? rendered + " ".repeat(W - w) + RESET : rendered;
+	return fitLine(padded, W);
+}
+
+function renderCommandPalette(state: ClientState, W: number, rows: number): string[] {
+	if (W <= 0 || rows <= 0) return [];
+	const pal = state.palette;
+	const items = Array.isArray(pal?.items) ? pal!.items : [];
+	const selected = items.length ? Math.max(0, Math.min(items.length - 1, Math.floor(pal?.selected ?? 0))) : 0;
+	const out: string[] = [];
+
+	// Header bar
+	const countText = items.length ? `${selected + 1}/${items.length}` : "0";
+	const headerLeft: Seg[] = [
+		{ text: " ", codes: [] },
+		{ text: "◆", codes: [ANSI.bold, fg(213)] },
+		{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
+		{ text: "↑/↓ select", codes: [ANSI.bold, fg(250)] },
+		{ text: " · ", codes: [fg(240)] },
+		{ text: "Tab", codes: [ANSI.bold, fg(250)] },
+		{ text: " complete", codes: [fg(245)] },
+		{ text: " · ", codes: [fg(240)] },
+		{ text: "Enter", codes: [ANSI.bold, fg(250)] },
+		{ text: " run", codes: [fg(245)] },
+		{ text: " · ", codes: [fg(240)] },
+		{ text: "Esc", codes: [ANSI.bold, fg(250)] },
+		{ text: " close ", codes: [fg(245)] },
+	];
+	let headerPlainW = 0;
+	for (const sg of headerLeft) headerPlainW += plainWidth(sg.text);
+	const right = ` ${countText} `;
+	const rightW = plainWidth(right);
+	let header = "";
+	if (headerPlainW + rightW <= W) {
+		const pad = W - headerPlainW - rightW;
+		header = fullWidthLine(
+			[...headerLeft, { text: " ".repeat(pad), codes: [] }, { text: right, codes: [ANSI.bold, fg(51)] }],
+			bg(236),
+			W,
+		);
+	} else {
+		header = fullWidthLine(
+			[
+				{ text: " ", codes: [] },
+				{ text: "◆", codes: [ANSI.bold, fg(213)] },
+				{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
+				{ text: `${countText}`, codes: [ANSI.bold, fg(51)] },
+			],
+			bg(236),
+			W,
+		);
+	}
+	out.push(header);
+
+	const avail = rows - 1;
+	if (avail <= 0) return out.slice(0, rows);
+
+	if (items.length === 0) {
+		out.push(fullWidthLine([{ text: "  No matching commands — press Esc to clear", codes: [fg(244), ANSI.italic] }], "", W));
+		while (out.length < rows) out.push(fitLine("", W));
+		return out.slice(0, rows);
+	}
+
+	const start =
+		items.length <= avail
+			? 0
+			: Math.max(0, Math.min(items.length - avail, selected - Math.floor(avail / 2)));
+	const end = Math.min(items.length, start + avail);
+	for (let i = start; i < end; i++) {
+		const item = items[i]!;
+		const isSel = i === selected;
+		const base = isSel ? bg(236) : "";
+		const usageW = Math.min(28, Math.max(12, Math.floor(W * 0.27)));
+		const descW = W - 4 - usageW;
+		const usageText = truncatePlain(clean(item.usage ?? `/${item.name}`), usageW);
+		const usagePadded = usageText + " ".repeat(Math.max(0, usageW - plainWidth(usageText)));
+		const segs: Seg[] = [
+			{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 213 : 240)] },
+			{ text: usagePadded, codes: [ANSI.bold, fg(isSel ? 231 : 51)] },
+		];
+		if (descW >= 8) {
+			const descText = truncatePlain(clean(item.description ?? ""), descW);
+			const descPadded = descText + " ".repeat(Math.max(0, descW - plainWidth(descText)));
+			segs.push({ text: "  ", codes: [] });
+			segs.push({ text: descPadded, codes: [isSel ? fg(255) : fg(245)] });
+		}
+		out.push(fullWidthLine(segs, base, W));
+	}
+	while (out.length < rows) out.push(fitLine("", W));
+	return out.slice(0, rows);
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -1011,7 +1111,16 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 		return lines.join("\n");
 	}
 
-	const bodyH = H - 4;
+	// Slash-command palette sits directly above the input line, reducing body height.
+	let paletteH = 0;
+	if (state.palette && H >= 10) {
+		const itemCount = Array.isArray(state.palette.items) ? state.palette.items.length : 0;
+		const wanted = 1 + Math.max(1, itemCount);
+		// Show the whole command list when there is room (up to 11 rows); otherwise scroll.
+		const maxPal = Math.max(2, Math.min(12, H - 8));
+		paletteH = Math.min(wanted, maxPal);
+	}
+	const bodyH = H - 4 - paletteH;
 	if (W < 30) {
 		// Very narrow terminal: stack the tree/links/table above the conversation.
 		const rightH = bodyH >= 2 ? Math.max(1, Math.floor(bodyH * 0.55)) : 0;
@@ -1031,6 +1140,9 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 		}
 	}
 
+	if (paletteH > 0) {
+		for (const l of renderCommandPalette(state, W, paletteH)) lines.push(l);
+	}
 	lines.push(renderRule(W));
 	lines.push(renderInput(state, W));
 	lines.push(renderFooter(state, W));

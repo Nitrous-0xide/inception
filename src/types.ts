@@ -328,6 +328,22 @@ export interface PendingStream {
 	reasoning: string;
 }
 
+export interface SlashCommandSuggestion {
+	/** Command name without the leading slash (e.g. "maxagents"). */
+	name: string;
+	/** Usage string including the slash (e.g. "/maxagents [N]"). */
+	usage: string;
+	/** One-line description shown in the command palette. */
+	description: string;
+	/** True when the command accepts arguments (Tab completion appends a space). */
+	takesArgs: boolean;
+}
+
+export interface CommandPaletteState {
+	items: SlashCommandSuggestion[];
+	selected: number;
+}
+
 export interface ClientState {
 	session: SessionDef;
 	agents: Record<string, AgentSnapshot>;
@@ -348,4 +364,6 @@ export interface ClientState {
 	tick: number;
 	banner: { level: "info" | "error"; text: string; ts: number } | null;
 	connected: boolean;
+	/** Slash-command autocomplete palette shown while typing `/…` (null when closed). */
+	palette?: CommandPaletteState | null;
 }

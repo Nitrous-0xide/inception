@@ -281,10 +281,13 @@ Layout (wide terminals):
 - **Right — live links:** active agent-to-agent conversations as animated wires (`NameA[L1] ━━●━━⇄━━ NameB[L2] "preview"`), with a dot moving toward the receiver.
 - **Right — round table:** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
 - **Bottom:** input line `> …█`, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away).
+- **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description. Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close.
 
 Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the tree pane stacks above the conversation.
 
 ### Slash commands
+
+Type `/` to open the command palette (all commands listed, filtered as you type, `↑/↓` select, `Tab` complete, `Enter` run, `Esc` close).
 
 | Command | Effect |
 | --- | --- |
@@ -305,8 +308,8 @@ Unknown `/…` input is sent to TO as ordinary prompt text.
 | Key | Action |
 | --- | --- |
 | `Enter` | send to TO (or run a slash command); the pane jumps to TO and scrolls to bottom |
-| `Tab` / `Shift-Tab` | switch the selected agent (tree order) |
-| `Up` / `Down` | switch agent when the input is empty |
+| `Tab` / `Shift-Tab` | complete the selected command when the palette is open; otherwise switch the selected agent (tree order) |
+| `Up` / `Down` | move the command-palette selection when it is open; switch agent when the input is empty |
 | `PgUp` / `PgDn` | scroll the conversation transcript |
 | `Backspace` | delete a character |
 | `Esc` | clear input |
