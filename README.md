@@ -43,7 +43,46 @@ Source layout:
 
 ---
 
-## Install & run
+## Install (prebuilt binaries — no Bun required)
+
+Standalone binaries for **Linux** and **Windows** (x86_64 + arm64) are attached to every [GitHub Release](https://github.com/Nitrous-0xide/inception/releases). The installers download the right binary, verify its SHA-256 checksum, install it system-wide, and add `inception` to `PATH` so it works from any shell.
+
+### Linux
+
+```sh
+curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh
+```
+
+- Installs `/usr/local/bin/inception` (plus a `/usr/bin/inception` symlink so even minimal `PATH`s find it).
+- Detects `x86_64` → `inception-linux-x64`, `aarch64` → `inception-linux-arm64`.
+- Optional env overrides: `INCEPTION_VERSION=v0.1.0`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
+
+### Windows (PowerShell 5.1+)
+
+```powershell
+irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex
+```
+
+- In an **Administrator** PowerShell (or with `-Machine`): installs `%ProgramFiles%\Inception\inception.exe` and adds it to the Machine `PATH` for all users.
+- Otherwise: installs per-user to `%LOCALAPPDATA%\Programs\Inception\inception.exe` and adds it to the User `PATH` — no admin prompt.
+- Detects ARM64 vs x64 (`inception-windows-arm64.exe` / `inception-windows-x64.exe`), verifies SHA-256, and works from PowerShell, `cmd.exe`, Git Bash, and Windows Terminal. Open a new shell after installing, then run `inception`.
+- Options when called as a script: `-Version v0.1.0`, `-User`, `-Machine`, `-InstallDir <dir>`, `-NoVerify`.
+
+### Manual download
+
+Release assets: `inception-linux-x64`, `inception-linux-arm64`, `inception-windows-x64.exe`, `inception-windows-arm64.exe`, `install.sh`, `install.ps1`, `SHA256SUMS`.
+
+```sh
+# Linux: manual install
+curl -fsSL -o inception https://github.com/Nitrous-0xide/inception/releases/latest/download/inception-linux-x64
+chmod +x inception && sudo install -m 0755 inception /usr/local/bin/inception
+```
+
+After installing, verify with `inception --version` and run `inception` from any shell. The compiled binary embeds Bun and the full harness (daemon, TUI, providers, tools) — no separate runtime or Node/Bun install is required. Build releases yourself with `bash scripts/build-release.sh`.
+
+---
+
+## Install from source (development)
 
 Requires [Bun](https://bun.sh). No external runtime dependencies.
 

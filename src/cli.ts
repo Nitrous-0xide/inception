@@ -192,8 +192,15 @@ async function ensureDaemon(): Promise<RpcClient> {
 		logFd = -1;
 	}
 	const daemonScript = join(import.meta.dir, "daemon.ts");
+	// In a `bun build --compile` executable the TypeScript sources live in Bun's
+	// embedded fs ($bunfs / ~BUN), so spawn this executable itself with --daemon.
+	const isStandalone =
+		!existsSync(daemonScript) ||
+		import.meta.dir.includes("$bunfs") ||
+		import.meta.dir.includes("~BUN");
 	const bunBin = Bun.which("bun") || process.execPath;
-	const proc = Bun.spawn([bunBin, daemonScript, "--daemon"], {
+	const spawnCmd = isStandalone ? [process.execPath, "--daemon"] : [bunBin, daemonScript, "--daemon"];
+	const proc = Bun.spawn(spawnCmd, {
 		stdin: "ignore",
 		stdout: logFd >= 0 ? logFd : "ignore",
 		stderr: logFd >= 0 ? logFd : "ignore",
@@ -658,6 +665,13 @@ async function cmdDaemon(args: CliArgs): Promise<number> {
 async function main(): Promise<number> {
 	const rawArgs = process.argv.slice(2);
 	const first = rawArgs[0];
+	// Internal: launched by ensureDaemon() (works in both script and compiled-binary modes).
+	if (first === "--daemon" || first === "__daemon") {
+		const { startDaemon } = await import("./daemon");
+		const started = await startDaemon();
+		await started.stopped;
+		return 0;
+	}
 	if (first === "providers" || first === "provider") return cmdProviders(rawArgs.slice(1));
 	if (first === "models") return cmdModels(rawArgs.slice(1));
 	if (first === "model") return cmdModel(rawArgs.slice(1));
