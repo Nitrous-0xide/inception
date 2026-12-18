@@ -37,7 +37,7 @@ Source layout:
 | `src/providers.ts` | built-in provider presets (~29), custom provider routes, auto model detection (`/models` + `/v1` probing), model cache, provider resolution |
 | `src/runtime.ts` | agent graph, scheduler, messaging rules, agent loop, tool dispatch, persistence hooks |
 | `src/tools.ts`, `src/library.ts`, `src/prompts.ts` | built-in/custom tools, skills, prompt MD files, system prompt composition |
-| `src/llm.ts` | OpenAI-compatible streaming client (SSE, tool calls, retries/backoff) |
+| `src/llm.ts` | OpenAI-compatible streaming client (SSE, tool calls, retries/backoff), multimodal user content (`buildUserContent`: text + base64 `image_url` parts) |
 | `src/tui.ts`, `src/render.ts`, `src/markdown.ts`, `src/mapview.ts`, `src/tree.ts`, `src/format.ts` | interactive TUI, deterministic ANSI frame renderer, Markdown → styled lines, agent-map rows, tree helpers |
 | `src/store.ts`, `src/config.ts`, `src/fsutil.ts`, `src/print.ts`, `src/types.ts` | persistence, paths/config, atomic cross-platform file writes, one-shot print mode, shared types |
 
@@ -55,7 +55,7 @@ curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/i
 
 - Installs `/usr/local/bin/inception` (plus a `/usr/bin/inception` symlink so even minimal `PATH`s find it).
 - Detects `x86_64` → `inception-linux-x64`, `aarch64` → `inception-linux-arm64`.
-- Optional env overrides: `INCEPTION_VERSION=v0.1.4`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
+- Optional env overrides: `INCEPTION_VERSION=v0.1.5`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
 
 ### Windows (PowerShell 5.1+)
 
@@ -261,7 +261,7 @@ Plus any custom tools in the shared library (`$INCEPTION_HOME/tools`), which app
 Notes:
 - `spawn_agent` creates a child in the layer directly below the caller; it starts immediately or queues FIFO. The child's final result is delivered back to its parent's inbox.
 - `wait_for_agents` blocks until targets (default: direct children) finish or a new message arrives, up to 300s.
-- `cancel_agent` cancels a descendant (optionally a whole subtree).
+- `cancel_agent` cancels a descendant (optionally a whole subtree). Pass `dismiss: true` (aliases `retire`, `done`) to also mark it dismissed — the agent's log reads `Dismissed by <name>.`, the tool output is `Dismissed N agent(s): <names>.`, and the agent leaves the agent map for good. A plain cancel logs `Cancelled by <name>.`, returns `Cancelled N agent(s): <names>.`, and keeps the row on the map as `⊘` cancelled.
 - `web_search` uses DuckDuckGo Lite (`INCEPTION_SEARCH_ENDPOINT` overrides the endpoint).
 - `shell` runs bash in the agent's working directory with a default 120s timeout (max 600s). On Windows it runs PowerShell unless `INCEPTION_SHELL` is set (see [Windows](#windows)).
 - `read`/`write` resolve relative paths against the agent's working directory and `~`.
@@ -290,10 +290,10 @@ description: Steps to verify and tag a release
 Layout (wide terminals):
 
 - **Header:** `INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents <total>`
-- **Left — conversation pane (~66% of the width):** transcript of the selected agent (default TO), with assistant output rendered as styled Markdown (headings, bold, italic, inline code, fenced code blocks, bullet and ordered lists, blockquotes, horizontal rules, links), live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up. Each entry opens with a speaker label (`YOU`, or the agent's / peer's name with `←`/`→`) and every line of a user/assistant/message block carries a colored gutter bar (`▌ `) — magenta for you, cyan for agent output, green for incoming, blue for outgoing; tool rows have no bar, and one blank line separates entries from different speakers. `Ctrl+T` collapses thinking and tool-call/tool-result detail to single compact lines; press again to expand.
-- **Right — agent map:** hierarchical agent rows with `[L0]`/`[L1]`/… labels, spawner-assigned names, status glyphs, and tasks; each active link is drawn inline on its sender's row as a connector (`══●══⇄══`) with an animated dot, the peer's name, and a message preview. Selected row is highlighted; rows window to keep selection visible.
+- **Left — conversation pane (~66% of the width):** transcript of the selected agent (default TO), with assistant output rendered as styled Markdown (headings, bold, italic, inline code, fenced code blocks, bullet and ordered lists, blockquotes, horizontal rules, links), live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up. Each entry opens with a speaker label (`YOU`, or the agent's / peer's name with `←`/`→`) and every line of a user/assistant/message block carries a colored gutter bar (`▌ `) — magenta for you, cyan for agent output, green for incoming, blue for outgoing; tool rows have no bar, and one blank line separates entries from different speakers. `Ctrl+T` collapses thinking and tool-call/tool-result detail to single compact lines; press again to expand. A user message that carried attached images closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line.
+- **Right — agent map:** hierarchical agent rows with `[L0]`/`[L1]`/… labels, spawner-assigned names, status glyphs, and tasks; each active link is drawn inline on its sender's row as a connector (`══●══⇄══`) with an animated dot, the peer's name, and a message preview. Selected row is highlighted; rows window to keep selection visible. The map shows **live work only**: TO is always shown; every other agent appears only while its status is `running`, `queued` or `error`, plus the currently selected agent even while `idle`; `cancelled` agents (including dismissed ones) are always hidden — cancelled wins over selected — and links to hidden agents are dropped. The `◆ AGENT MAP` header counts only the visible agents and surviving links (`2 agents · 1 link`), while the top session header still counts every agent in the session (`slots.totalAgents`).
 - **Right — round table (below the agent map):** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
-- **Bottom:** input line `> …█` that wraps across up to 4 lines (tail-windowed) instead of scrolling horizontally, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away).
+- **Bottom:** input line `> …█` that wraps across up to 4 lines (tail-windowed) instead of scrolling horizontally, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away). When images are queued with `/image`, a `📎 N attached: a.png, b.jpg  (Ctrl+U clears)` row is drawn directly above the input rule.
 - **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description. Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close.
 
 Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the map pane stacks above the conversation.
@@ -308,15 +308,34 @@ Type `/` to open the command palette (all commands listed, filtered as you type,
 | `/model [id\|auto]` | show the active provider/model and the active provider's models (up to 5 ids, then `… (+N more)`), or switch model id (or auto-detect one) |
 | `/models [provider]` | list models for the active or named provider |
 | `/providers` | show the active provider and available provider count |
+| `/image <path\|clear>` | queue an image (alias `/img`) for the next prompt, list what is queued, or clear/remove them — see [Image attachments](#image-attachments-in-chat) |
+| `/cleanup` | clear the round-table (wire) history for this session |
 | `/help` | list commands and keys in the banner |
 | `/cancel <name>` | cancel an agent (or interrupt TO's current run if you name TO) |
 | `/select <name>` | switch the conversation pane to that agent |
 | `/sessions` | list sessions in the banner (current one marked `*`) |
 | `/quit` / `/exit` | exit the UI — daemon and agents keep running |
 
+`/help` prints `HELP_TEXT` in the banner: the command list (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit`) plus the key help (`Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+C: detach`).
+
 Bare `/model` prints the active model and provider, then the active provider's model list taken from the `models.list` RPC: `model: <id> · provider: <name> · 42 models (live): <first 5 ids> … (+37 more)`. The source in the model list is `live`, `cache`, or `static` (an empty list renders as `0 models (<source>)` with no ids). If `models.list` fails, the banner keeps the model/provider line and instead shows the active route's base URL and its resolution source (e.g. `(config)`, `(no route)`, `(unknown)`), followed by `models unavailable: <error>`. `/model <id>` and `/model auto` switch the model, and `/models [provider]` still lists a provider's models explicitly.
 
 Unknown `/…` input is never sent as a prompt — it shows the error banner `Unknown command <cmd> — type / for the command list (message not sent)`.
+
+### Image attachments in chat
+
+`/image <path>` (alias `/img`) queues an image to ride along with your next prompt. At most **4** images per message, `png`/`jpg`/`jpeg`/`gif`/`webp`, **≤ 5 MB** each, and the file must exist; relative paths resolve against the session cwd and a leading `~` expands to your home directory. Duplicates are skipped, not stacked.
+
+| Input | Effect |
+| --- | --- |
+| `/image <path>` | queue that image — `attached a.png (1/4) — it will be sent with your next message` |
+| `/image` | list what is queued — `attachments (none) — usage: /image <path>`, or `attachments (2): a.png, b.jpg` |
+| `/image rm <path>` | drop one queued image — `removed a.png (1/4)` |
+| `/image clear` | drop them all — `cleared attachments` (`-`, `remove` and `detach` are accepted too) |
+
+Queued images show on a `📎 N attached: a.png, b.jpg  (Ctrl+U clears)` row above the input and ride on the next prompt; text is optional, so an image-only prompt is allowed. `Ctrl+U` clears the input, the slash palette and the queue. The queue is dropped once the prompt is accepted and kept when it fails, so you never have to re-attach. The `🖼 N images: a.png, b.jpg` line under your message is drawn from the log entry, so it survives reattach and restart.
+
+Under the hood: `ClientState.attachments` holds the queued paths, `session.prompt` carries them as `images: string[]`, `runtime.prompt(sessionId, text, images?)` validates and queues them with the prompt, and `buildUserContent()` in `src/llm.ts` turns the message into OpenAI multimodal content — `[{type:"text",text:"…"},{type:"image_url",image_url:{url:"data:image/png;base64,…"}}]` — with each file inlined by the daemon (`imageMimeFromPath` picks the MIME type, `isImageDataUrl` validates the shape). Base64 stays server-side: snapshots, events and `LogEntry.images` carry the file paths only, and `sanitizeMessages` keeps the multimodal parts on load so attached images survive a daemon restart.
 
 ### Key bindings
 
@@ -329,7 +348,7 @@ Unknown `/…` input is never sent as a prompt — it shows the error banner `Un
 | `Ctrl+T` | collapse/expand thinking and tool-call/tool-result detail to single compact lines |
 | `Backspace` | delete a character |
 | `Esc` | clear input |
-| `Ctrl+U` | clear input |
+| `Ctrl+U` | clear input (also drops the slash palette and any queued image attachments) |
 | `Ctrl+L` | force redraw |
 | `Ctrl+C` | detach/exit (agents keep running) |
 

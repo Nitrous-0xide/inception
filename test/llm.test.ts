@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { parseToolArguments, streamChat } from "../src/llm";
-import type { ChatOptions } from "../src/types";
+import {
+  buildUserContent,
+  imageMimeFromPath,
+  isImageDataUrl,
+  parseToolArguments,
+  streamChat,
+} from "../src/llm";
+import type { ChatOptions, LlmContentPart, LlmMessage } from "../src/types";
 
 type MockServer = ReturnType<typeof Bun.serve>;
 
@@ -499,5 +505,166 @@ describe("parseToolArguments", () => {
     const result = parseToolArguments(42 as any);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toMatch(/string/i);
+  });
+});
+
+describe("multimodal content (images in chat)", () => {
+  const PNG_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+  const GIF_URL = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+
+  test("a plain string user content still serializes as a JSON string", async () => {
+    let capturedBody: any = null;
+    const { baseUrl } = mockServer(async (req) => {
+      capturedBody = await req.json();
+      return jsonResponse({ choices: [{ message: { role: "assistant", content: "ok" } }] });
+    });
+
+    await streamChat(
+      baseOpts(baseUrl, {
+        messages: [
+          { role: "system", content: "You are a test." },
+          { role: "user", content: "Hello" },
+        ],
+      }),
+    );
+
+    expect(capturedBody.messages).toHaveLength(2);
+    expect(capturedBody.messages[1]).toEqual({ role: "user", content: "Hello" });
+    expect(typeof capturedBody.messages[1].content).toBe("string");
+    // The raw wire form must be {"role":"user","content":"Hello"} — no array wrapper.
+    const raw = JSON.stringify(capturedBody);
+    expect(raw).toContain('{"role":"user","content":"Hello"}');
+  });
+
+  test("array content reaches the wire verbatim", async () => {
+    const parts: LlmContentPart[] = [
+      { type: "text", text: "What is in this picture?" },
+      { type: "image_url", image_url: { url: PNG_URL } },
+    ];
+    const userMessage: LlmMessage = { role: "user", content: parts };
+
+    let capturedBody: any = null;
+    const { baseUrl } = mockServer(async (req) => {
+      capturedBody = await req.json();
+      return jsonResponse({ choices: [{ message: { role: "assistant", content: "A pixel." } }] });
+    });
+
+    const result = await streamChat(
+      baseOpts(baseUrl, {
+        messages: [{ role: "system", content: "You are a test." }, userMessage],
+      }),
+    );
+
+    expect(result.content).toBe("A pixel.");
+    expect(capturedBody.messages).toHaveLength(2);
+    // Sent verbatim: same order, same part shapes, data URL intact.
+    expect(capturedBody.messages[1]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "What is in this picture?" },
+        { type: "image_url", image_url: { url: PNG_URL } },
+      ],
+    });
+    expect(Array.isArray(capturedBody.messages[1].content)).toBe(true);
+    expect(capturedBody.messages[1].content[1].image_url.url).toBe(PNG_URL);
+    // The system message is untouched.
+    expect(capturedBody.messages[0]).toEqual({ role: "system", content: "You are a test." });
+  });
+
+  test("buildUserContent returns plain text when there are no images", () => {
+    expect(buildUserContent("hi")).toBe("hi");
+    expect(buildUserContent("hi", [])).toBe("hi");
+    expect(buildUserContent("")).toBe("");
+    // Byte-identical shape: a string, not a 1-part array.
+    expect(typeof buildUserContent("hi", [])).toBe("string");
+  });
+
+  test("buildUserContent puts the text part first, then the images in order", () => {
+    const images = [
+      { path: "a.png", dataUrl: PNG_URL },
+      { path: "b.gif", dataUrl: GIF_URL },
+    ];
+    const content = buildUserContent("hi", images);
+
+    expect(content).toEqual([
+      { type: "text", text: "hi" },
+      { type: "image_url", image_url: { url: PNG_URL } },
+      { type: "image_url", image_url: { url: GIF_URL } },
+    ]);
+    expect(Array.isArray(content)).toBe(true);
+    const parts = content as LlmContentPart[];
+    expect(parts).toHaveLength(3);
+    expect(parts[0]).toEqual({ type: "text", text: "hi" });
+    expect((parts[1] as any).image_url.url).toBe(PNG_URL);
+    expect((parts[2] as any).image_url.url).toBe(GIF_URL);
+  });
+
+  test("buildUserContent omits the text part when the text is empty", () => {
+    const content = buildUserContent("", [{ path: "a.png", dataUrl: PNG_URL }]);
+
+    expect(content).toEqual([{ type: "image_url", image_url: { url: PNG_URL } }]);
+    const parts = content as LlmContentPart[];
+    expect(parts.some((p) => p.type === "text")).toBe(false);
+    expect(parts).toHaveLength(1);
+  });
+
+  test("buildUserContent accepts the data url produced by the runtime and can be sent", async () => {
+    // End-to-end shape check: a message built by buildUserContent serializes into the request.
+    let capturedBody: any = null;
+    const { baseUrl } = mockServer(async (req) => {
+      capturedBody = await req.json();
+      return jsonResponse({ choices: [{ message: { role: "assistant", content: "seen" } }] });
+    });
+
+    const userMessage: LlmMessage = {
+      role: "user",
+      content: buildUserContent("look", [{ path: "shot.png", dataUrl: PNG_URL }]),
+    };
+    const result = await streamChat(
+      baseOpts(baseUrl, { messages: [{ role: "system", content: "You are a test." }, userMessage] }),
+    );
+
+    expect(result.content).toBe("seen");
+    expect(capturedBody.messages[1]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "look" },
+        { type: "image_url", image_url: { url: PNG_URL } },
+      ],
+    });
+  });
+
+  test("imageMimeFromPath maps supported extensions case-insensitively", () => {
+    expect(imageMimeFromPath("shot.png")).toBe("image/png");
+    expect(imageMimeFromPath("shot.PNG")).toBe("image/png");
+    expect(imageMimeFromPath("dir/sub/photo.jpg")).toBe("image/jpeg");
+    expect(imageMimeFromPath("photo.JPEG")).toBe("image/jpeg");
+    expect(imageMimeFromPath("C:\\tmp\\anim.gif")).toBe("image/gif");
+    expect(imageMimeFromPath("pic.webp")).toBe("image/webp");
+    expect(imageMimeFromPath("pic.WebP")).toBe("image/webp");
+  });
+
+  test("imageMimeFromPath returns null for non-images", () => {
+    expect(imageMimeFromPath("notes.txt")).toBeNull();
+    expect(imageMimeFromPath("README.md")).toBeNull();
+    expect(imageMimeFromPath("shot.png.txt")).toBeNull();
+    expect(imageMimeFromPath("archive.tar.gz")).toBeNull();
+    expect(imageMimeFromPath("no-extension")).toBeNull();
+    expect(imageMimeFromPath("")).toBeNull();
+    expect(imageMimeFromPath(".png")).toBeNull();
+  });
+
+  test("isImageDataUrl accepts base64 image data urls only", () => {
+    expect(isImageDataUrl(PNG_URL)).toBe(true);
+    expect(isImageDataUrl(GIF_URL)).toBe(true);
+    expect(isImageDataUrl("data:image/jpeg;base64,/9j/4AAQSkZJRg==")).toBe(true);
+    expect(isImageDataUrl("data:image/webp;base64,UklGRh4AAABXRUJQ")).toBe(true);
+
+    expect(isImageDataUrl("https://example.com/a.png")).toBe(false);
+    expect(isImageDataUrl("C:\\tmp\\a.png")).toBe(false);
+    expect(isImageDataUrl("")).toBe(false);
+    expect(isImageDataUrl("data:text/plain;base64,aGk=")).toBe(false);
+    expect(isImageDataUrl("data:image/png;base64,")).toBe(false);
+    expect(isImageDataUrl("data:image/png,notbase64")).toBe(false);
   });
 });

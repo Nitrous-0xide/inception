@@ -158,10 +158,13 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 
 			case "session.prompt": {
 				const sessionId = requireSessionId(params, "session.prompt");
-				if (typeof params.text !== "string") {
+				// An image-only prompt may omit `text`; anything else must send a string.
+				const hasImages = Array.isArray(params.images) && params.images.length > 0;
+				const text = typeof params.text === "string" ? params.text : hasImages ? "" : null;
+				if (text === null) {
 					throw new Error("session.prompt requires a string 'text' parameter");
 				}
-				return await runtime.prompt(sessionId, params.text);
+				return await runtime.prompt(sessionId, text, params.images);
 			}
 
 			case "agent.cancel": {
@@ -176,6 +179,11 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 			case "session.delete": {
 				const sessionId = requireSessionId(params, "session.delete");
 				return await runtime.deleteSession(sessionId);
+			}
+
+			case "wire.clear": {
+				const sessionId = requireSessionId(params, "wire.clear");
+				return await runtime.clearWire(sessionId);
 			}
 
 			case "providers.list":

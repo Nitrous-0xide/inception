@@ -224,6 +224,19 @@ describe("baseToolDefs", () => {
 		expect(toDefs.map((d) => d.function.name).at(-1)).toBe("custom_probe");
 		expect(toDefs.map((d) => d.function.name)).toContain("read_agent_md");
 	});
+
+	test("cancel_agent advertises the dismiss flag (optional, not required)", () => {
+		const cancel = baseToolDefs(2).find((d) => d.function.name === "cancel_agent");
+		expect(cancel).toBeDefined();
+		const params = cancel!.function.parameters;
+		expect(Object.keys(params.properties)).toEqual(["target", "subtree", "dismiss"]);
+		expect(params.properties.dismiss.type).toBe("boolean");
+		expect(typeof params.properties.dismiss.description).toBe("string");
+		expect(params.properties.dismiss.description.length).toBeGreaterThan(0);
+		expect(params.required).toEqual(["target"]);
+		expect(params.required).not.toContain("dismiss");
+		expect(cancel!.function.description).toContain("dismiss");
+	});
 });
 
 describe("execRead", () => {

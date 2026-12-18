@@ -39,6 +39,19 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 		takesArgs: false,
 	},
 	{
+		name: "image",
+		aliases: ["img"],
+		usage: "/image <path|clear>",
+		description: "Attach an image to the next prompt (or clear attachments)",
+		takesArgs: true,
+	},
+	{
+		name: "cleanup",
+		usage: "/cleanup",
+		description: "Clear the round-table message history for this session",
+		takesArgs: false,
+	},
+	{
 		name: "cancel",
 		usage: "/cancel <name>",
 		description: "Cancel an agent, or interrupt TO's current run",

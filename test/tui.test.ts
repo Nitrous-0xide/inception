@@ -1,17 +1,26 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	KeyParser,
 	LINK_TTL_MS,
+	MAX_ATTACHMENTS,
 	applyEvent,
+	checkImagePath,
+	clearComposer,
 	createClientState,
 	cycleAgent,
 	dispatchSlashCommand,
 	findAgentByName,
+	imageBaseName,
 	parseKeys,
+	pendingAttachments,
 	pruneLinks,
 	sanitizePaste,
 	scrollTranscript,
 	submitInput,
+	syncCommandPalette,
 	toggleCollapsed,
 	type CommandClient,
 	type DispatchContext,
@@ -839,6 +848,114 @@ describe("slash command dispatch", () => {
 		expect(client.calls).toHaveLength(0);
 	});
 
+	test("/cleanup calls wire.clear with the session id and resets the round table", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("wire.clear", () => ({ ok: true, cleared: 2 }));
+		// seed a wire history and the derived talking-peer links
+		expect(applyEvent(state, msgEvent({ fromId: "a-alice", toId: "a-to", preview: "first" }, "s1"), 1000)).toBe(true);
+		expect(
+			applyEvent(
+				state,
+				msgEvent({ id: "w2", ts: 1500, fromId: "a-to", toId: "a-alice", preview: "second" }, "s1"),
+				1500,
+			),
+		).toBe(true);
+		expect(state.wire.length).toBeGreaterThan(0);
+		expect(Object.keys(state.links).length).toBeGreaterThan(0);
+		const selectedBefore = state.selectedAgentId;
+
+		// handled by the slash dispatcher; submitInput reports "no exit"
+		expect(await dispatchSlashCommand(ctx, "/cleanup")).toBe(true);
+		expect(await submitInput(ctx, "/cleanup")).toBe(false);
+		// exactly one RPC per invocation, with the session id and nothing else
+		expect(client.calls).toEqual([
+			{ method: "wire.clear", params: { sessionId: "s1" } },
+			{ method: "wire.clear", params: { sessionId: "s1" } },
+		]);
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+		// the round table is empty again and the derived links are gone
+		expect(state.wire).toEqual([]);
+		expect(state.links).toEqual({});
+		// info banner reports the cleared count
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("cleared the round table (2 messages)");
+		expect(state.banner?.ts).toBe(5000);
+		// nothing else was disturbed
+		expect(state.selectedAgentId).toBe(selectedBefore);
+		expect(state.scrollOffset).toBe(0);
+	});
+
+	test("/cleanup reports zero when the runtime sends no count", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("wire.clear", () => ({ ok: true }));
+		expect(await submitInput(ctx, "/cleanup")).toBe(false);
+		expect(client.calls).toEqual([{ method: "wire.clear", params: { sessionId: "s1" } }]);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("cleared the round table (0 messages)");
+	});
+
+	test("/cleanup failure surfaces as an error banner and leaves the round table intact", async () => {
+		const { ctx, state, client } = makeCtx();
+		expect(applyEvent(state, msgEvent({ fromId: "a-alice", toId: "a-to", preview: "keep me" }, "s1"), 1000)).toBe(true);
+		const wireBefore = state.wire.length;
+		const linksBefore = Object.keys(state.links).length;
+
+		// an error reply
+		client.on("wire.clear", () => ({ ok: false, error: "unknown session" }));
+		expect(await dispatchSlashCommand(ctx, "/cleanup")).toBe(true);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("cleanup: unknown session");
+		expect(state.wire).toHaveLength(wireBefore);
+		expect(Object.keys(state.links)).toHaveLength(linksBefore);
+
+		// a thrown exception
+		client.on("wire.clear", () => {
+			throw new Error("socket closed");
+		});
+		expect(await dispatchSlashCommand(ctx, "/cleanup")).toBe(true);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("cleanup: socket closed");
+		expect(state.wire).toHaveLength(wireBefore);
+		expect(Object.keys(state.links)).toHaveLength(linksBefore);
+		// never sent as a prompt
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+	});
+
+	test("/cleanup with arguments is still accepted and never sent as a prompt", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("wire.clear", () => ({ ok: true, cleared: 1 }));
+		await submitInput(ctx, "/cleanup now");
+		expect(client.calls).toEqual([{ method: "wire.clear", params: { sessionId: "s1" } }]);
+		expect(state.banner?.level).toBe("info");
+		// the TUI banner always says "messages" (no singular branch)
+		expect(state.banner?.text).toBe("cleared the round table (1 messages)");
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+	});
+
+	test("/cleanup is advertised in the completion palette and in HELP_TEXT", async () => {
+		const { ctx, state } = makeCtx();
+		await submitInput(ctx, "/help");
+		expect(state.banner?.text).toContain("/cleanup");
+		expect(state.banner?.text).toContain("/providers /cleanup /cancel");
+
+		// typing "/cl" narrows the palette to /cleanup
+		state.input = "/cl";
+		syncCommandPalette(state);
+		const items = state.palette?.items ?? [];
+		expect(items.map((i) => i.name)).toEqual(["cleanup"]);
+		expect(items[0]!.usage).toBe("/cleanup");
+		expect(items[0]!.takesArgs).toBe(false);
+		expect(items[0]!.description).toContain("round-table");
+		// the full palette lists it too
+		state.input = "/";
+		syncCommandPalette(state);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toContain("cleanup");
+		// "/c" now matches both cleanup and cancel, cleanup first
+		state.input = "/c";
+		syncCommandPalette(state);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["cleanup", "cancel"]);
+	});
+
 	test("unknown slash commands are never sent as prompts", async () => {
 		const { ctx, state, client } = makeCtx();
 		client.on("session.prompt", () => ({ ok: true }));
@@ -1077,6 +1194,305 @@ describe("toggleCollapsed", () => {
 		expect(toggleCollapsed(state)).toBe(false);
 		expect(state.selectedAgentId).toBe("a-bob");
 		expect(state.scrollOffset).toBe(7);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Image attachments (/image)
+// ---------------------------------------------------------------------------
+
+/** Real temp image files: the /image path check stat()s them. */
+function makeImageDir(): {
+	dir: string;
+	png: string;
+	jpg: string;
+	gif: string;
+	webp: string;
+	fifth: string;
+	txt: string;
+	big: string;
+	folderPng: string;
+} {
+	const dir = mkdtempSync(join(tmpdir(), "inception-tui-img-"));
+	const png = join(dir, "one.png");
+	writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+	const jpg = join(dir, "two.jpg");
+	writeFileSync(jpg, "x".repeat(64));
+	const gif = join(dir, "three.gif");
+	writeFileSync(gif, "x".repeat(64));
+	const webp = join(dir, "four.webp");
+	writeFileSync(webp, "x".repeat(64));
+	const fifth = join(dir, "five.png");
+	writeFileSync(fifth, "x".repeat(64));
+	const txt = join(dir, "notes.txt");
+	writeFileSync(txt, "hello");
+	const big = join(dir, "big.png");
+	writeFileSync(big, Buffer.alloc(6 * 1024 * 1024));
+	const folderPng = join(dir, "folder.png");
+	mkdirSync(folderPng);
+	return { dir, png, jpg, gif, webp, fifth, txt, big, folderPng };
+}
+
+/** ctx whose session cwd is a temp dir, so relative image paths resolve. */
+function makeImageCtx(dir: string) {
+	const state = createClientState(makeSnapshot({ session: { ...makeSnapshot().session, cwd: dir } }));
+	const client = new FakeClient();
+	const ctx: DispatchContext = {
+		state,
+		client,
+		sessionId: "s1",
+		requestExit: () => {},
+		now: () => 5000,
+	};
+	return { state, client, ctx };
+}
+
+describe("image attachments", () => {
+	test("helpers: MAX_ATTACHMENTS, imageBaseName, checkImagePath", () => {
+		const img = makeImageDir();
+		expect(MAX_ATTACHMENTS).toBe(4);
+		expect(imageBaseName("/a/b/shot.png")).toBe("shot.png");
+		expect(imageBaseName("C:\\tmp\\shot.jpg")).toBe("shot.jpg");
+
+		expect(checkImagePath(img.png, img.dir)).toEqual({ ok: true, path: img.png });
+		expect(checkImagePath("one.png", img.dir).ok).toBe(true);
+		const txt = checkImagePath(img.txt, img.dir);
+		expect(txt.ok).toBe(false);
+		if (!txt.ok) expect(txt.reason).toContain("unsupported file type");
+		const missing = checkImagePath(join(img.dir, "nope.png"), img.dir);
+		expect(missing.ok).toBe(false);
+		if (!missing.ok) expect(missing.reason).toContain("no such file");
+		const dirPng = checkImagePath(img.folderPng, img.dir);
+		expect(dirPng.ok).toBe(false);
+		if (!dirPng.ok) expect(dirPng.reason).toContain("not a regular file");
+		const big = checkImagePath(img.big, img.dir);
+		expect(big.ok).toBe(false);
+		if (!big.ok) expect(big.reason).toContain("too large");
+	});
+
+	test("/image with no attachments shows the usage hint and makes no RPC", async () => {
+		const img = makeImageDir();
+		const { state, client, ctx } = makeImageCtx(img.dir);
+		expect(await dispatchSlashCommand(ctx, "/image")).toBe(true);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("attachments (none) — usage: /image <path>");
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("/image <path> queues the attachment and reports the slot count", async () => {
+		const img = makeImageDir();
+		const { state, client, ctx } = makeImageCtx(img.dir);
+		expect(await dispatchSlashCommand(ctx, `/image ${img.png}`)).toBe(true);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("attached one.png (1/4) — it will be sent with your next message");
+		expect(state.attachments).toEqual([img.png]);
+		expect(client.calls).toHaveLength(0);
+
+		// second, different image -> slot 2
+		await dispatchSlashCommand(ctx, `/image ${img.jpg}`);
+		expect(state.banner?.text).toBe("attached two.jpg (2/4) — it will be sent with your next message");
+		expect(state.attachments).toEqual([img.png, img.jpg]);
+
+		// the same path again -> duplicate skipped, queue unchanged
+		await dispatchSlashCommand(ctx, `/image ${img.png}`);
+		expect(state.banner?.text).toBe("already attached one.png (2/4)");
+		expect(state.attachments).toEqual([img.png, img.jpg]);
+
+		// /image with a queue lists the basenames
+		await dispatchSlashCommand(ctx, "/image");
+		expect(state.banner?.text).toBe("attachments (2): one.png, two.jpg");
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("/image rejects bad paths, bad types and overflow with error banners", async () => {
+		const img = makeImageDir();
+		const { state, client, ctx } = makeImageCtx(img.dir);
+
+		await dispatchSlashCommand(ctx, `/image ${img.txt}`);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("image: unsupported file type");
+		expect(state.banner?.text).toContain(img.txt);
+		expect(state.attachments ?? []).toEqual([]);
+
+		await dispatchSlashCommand(ctx, `/image ${join(img.dir, "nope.png")}`);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("image: no such file");
+
+		await dispatchSlashCommand(ctx, `/image ${img.folderPng}`);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("image: not a regular file");
+
+		await dispatchSlashCommand(ctx, `/image ${img.big}`);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("image: too large (max 5 MB)");
+
+		// fill the queue, then overflow
+		state.attachments = [img.png, img.jpg, img.gif, img.webp];
+		await dispatchSlashCommand(ctx, `/image ${img.fifth}`);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("image: max 4 attachments per message");
+		expect(state.attachments).toHaveLength(4);
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("/image clear, /image - | remove | detach and /image rm", async () => {
+		const img = makeImageDir();
+		for (const word of ["clear", "-", "remove", "detach"]) {
+			const { state, ctx } = makeImageCtx(img.dir);
+			state.attachments = [img.png, img.jpg];
+			expect(await dispatchSlashCommand(ctx, `/image ${word}`)).toBe(true);
+			expect(state.banner?.level).toBe("info");
+			expect(state.banner?.text).toBe("cleared attachments");
+			expect(state.attachments).toEqual([]);
+		}
+
+		const { state, ctx } = makeImageCtx(img.dir);
+		state.attachments = [img.png, img.jpg];
+		await dispatchSlashCommand(ctx, "/image rm one.png");
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("removed one.png (1/4)");
+		expect(state.attachments).toEqual([img.jpg]);
+
+		await dispatchSlashCommand(ctx, "/image rm nothing.png");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("image: not attached: nothing.png");
+		expect(state.attachments).toEqual([img.jpg]);
+
+		await dispatchSlashCommand(ctx, "/image rm");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("image: usage: /image rm <path>");
+	});
+
+	test("the img alias works and the command never reaches a prompt", async () => {
+		const img = makeImageDir();
+		const { state, client, ctx } = makeImageCtx(img.dir);
+		expect(await submitInput(ctx, `/img ${img.png}`)).toBe(false);
+		expect(state.banner?.text).toBe("attached one.png (1/4) — it will be sent with your next message");
+		expect(state.attachments).toEqual([img.png]);
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+		// an unknown /image-ish argument is still handled, not sent as a prompt
+		await submitInput(ctx, "/image not-a-file");
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+	});
+
+	test("the palette offers /image for /i and the alias resolves", async () => {
+		const img = makeImageDir();
+		const { state, ctx } = makeImageCtx(img.dir);
+		state.input = "/i";
+		syncCommandPalette(state);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["image"]);
+		const item = state.palette!.items[0]!;
+		expect(item.usage).toBe("/image <path|clear>");
+		expect(item.takesArgs).toBe(true);
+		expect(item.description).toBe("Attach an image to the next prompt (or clear attachments)");
+		// "/m" is unchanged by the new command
+		state.input = "/m";
+		syncCommandPalette(state);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["maxagents", "model", "models"]);
+		// HELP_TEXT mentions /image and the new Ctrl+U wording
+		await dispatchSlashCommand(ctx, "/help");
+		expect(state.banner?.text).toContain("/image /maxagents");
+		expect(state.banner?.text).toContain("Ctrl+U: clear input + images");
+	});
+
+	test("pendingAttachments reports the queue and ignores junk", () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		expect(pendingAttachments(state)).toEqual([]);
+		state.attachments = [img.png, img.jpg];
+		expect(pendingAttachments(state)).toEqual([img.png, img.jpg]);
+	});
+
+	test("clearComposer empties input, palette and attachments and reports the change", () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		state.input = "/im";
+		state.palette = { items: [], selected: 0 };
+		state.attachments = [img.png];
+		expect(clearComposer(state)).toBe(true);
+		expect(state.input).toBe("");
+		expect(state.palette).toBeNull();
+		expect(state.attachments ?? []).toEqual([]);
+		// nothing left to clear
+		expect(clearComposer(state)).toBe(false);
+
+		// text only
+		state.input = "hello";
+		expect(clearComposer(state)).toBe(true);
+		expect(state.input).toBe("");
+		// images only
+		state.attachments = [img.png];
+		expect(clearComposer(state)).toBe(true);
+		expect(state.attachments ?? []).toEqual([]);
+		// empty composer
+		expect(clearComposer(state)).toBe(false);
+	});
+});
+
+describe("submitInput with attachments", () => {
+	test("an empty composer with no attachments still makes no RPC call", async () => {
+		const { ctx, state, client } = makeCtx();
+		await submitInput(ctx, "   ");
+		expect(state.input).toBe("");
+		expect(client.calls).toHaveLength(0);
+	});
+
+	test("queued attachments ride along as params.images and are cleared on success", async () => {
+		const img = makeImageDir();
+		const { state, client, ctx } = makeImageCtx(img.dir);
+		client.on("session.prompt", () => ({ ok: true }));
+		state.attachments = [img.png, img.jpg];
+		state.input = "hello";
+
+		expect(await submitInput(ctx, "  hello world  ")).toBe(false);
+		expect(client.calls).toEqual([
+			{
+				method: "session.prompt",
+				params: { sessionId: "s1", text: "hello world", images: [img.png, img.jpg] },
+			},
+		]);
+		expect(state.input).toBe("");
+		expect(state.attachments ?? []).toEqual([]);
+	});
+
+	test("params carry no images key when the queue is empty", async () => {
+		const { ctx, client } = makeCtx();
+		client.on("session.prompt", () => ({ ok: true }));
+		await submitInput(ctx, "hello");
+		const params = client.calls[0]!.params as any;
+		expect(params).toEqual({ sessionId: "s1", text: "hello" });
+		expect(Object.keys(params)).toEqual(["sessionId", "text"]);
+	});
+
+	test("an image-only prompt is allowed", async () => {
+		const img = makeImageDir();
+		const { state, client, ctx } = makeImageCtx(img.dir);
+		client.on("session.prompt", () => ({ ok: true }));
+		state.attachments = [img.png];
+		expect(await submitInput(ctx, "   ")).toBe(false);
+		expect(client.calls).toEqual([
+			{ method: "session.prompt", params: { sessionId: "s1", text: "", images: [img.png] } },
+		]);
+		expect(state.attachments ?? []).toEqual([]);
+	});
+
+	test("a failed or throwing prompt keeps the attachments queued", async () => {
+		const img = makeImageDir();
+		const { state, client, ctx } = makeImageCtx(img.dir);
+		client.on("session.prompt", () => ({ ok: false, error: "busy" }));
+		state.attachments = [img.png];
+		await submitInput(ctx, "go");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("prompt failed: busy");
+		expect(state.attachments).toEqual([img.png]);
+
+		client.on("session.prompt", () => {
+			throw new Error("boom");
+		});
+		await submitInput(ctx, "go");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("prompt failed: boom");
+		expect(state.attachments).toEqual([img.png]);
 	});
 });
 

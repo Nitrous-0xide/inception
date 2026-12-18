@@ -189,12 +189,13 @@ const BASE_TOOLS: ChatToolDef[] = [
 		function: {
 			name: "cancel_agent",
 			description:
-				"Cancel a running/queued descendant agent (and optionally its whole subtree). Cancelled agents can no longer run.",
+				"Cancel a running/queued descendant agent (and optionally its whole subtree). Cancelled agents can no longer run. Cancelling stops an agent but leaves it in the agent map as cancelled; pass dismiss: true (aliases: retire, done) to also remove a finished or no-longer-needed subagent from the live agent map once it is cancelled.",
 			parameters: {
 				type: "object",
 				properties: {
 					target: { type: "string", description: "Descendant agent name or id." },
 					subtree: { type: "boolean", description: "Also cancel all descendants of the target." },
+					dismiss: { type: "boolean", description: "Also remove the agent from the live agent map once it is cancelled (use when a subagent is finished or no longer needed)." },
 				},
 				required: ["target"],
 			},

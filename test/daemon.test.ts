@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { VERSION } from "../src/version";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getPaths } from "../src/config";
@@ -386,6 +386,69 @@ describe("daemon RPC", () => {
 		unsub();
 	});
 
+	test("session.prompt forwards 'images' to the runtime (and rejects bad image paths)", async () => {
+		await startTestDaemon();
+		const c = await connectClient();
+
+		const snap = await c.call<SessionSnapshot>("session.create", { cwd: tempHome }, 2000);
+		const sid = snap.session.id;
+		const rootId = snap.session.rootAgentId;
+
+		// A real 1x1 PNG in the session cwd (relative paths resolve against it).
+		const imgPath = join(tempHome, "pixel.png");
+		const pngB64 =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+		writeFileSync(imgPath, Buffer.from(pngB64, "base64"));
+
+		const res = await c.call<any>(
+			"session.prompt",
+			{ sessionId: sid, text: "look at this", images: ["pixel.png"] },
+			2000,
+		);
+		expect(res).toEqual({ ok: true });
+
+		const after = await c.call<SessionSnapshot>("session.attach", { sessionId: sid }, 2000);
+		const userLogs = (after.logs[rootId] ?? []).filter((l) => l.type === "user");
+		expect(userLogs.length).toBe(1);
+		expect(userLogs[0].text).toBe("look at this");
+		// The runtime resolves the path and records the image on the user log entry.
+		expect(userLogs[0].images).toEqual([imgPath]);
+
+		// An image-only prompt (no `text`) is forwarded instead of rejected.
+		const imgOnly = await c.call<any>(
+			"session.prompt",
+			{ sessionId: sid, images: [imgPath] },
+			2000,
+		);
+		expect(imgOnly).toEqual({ ok: true });
+		const afterImgOnly = await c.call<SessionSnapshot>("session.attach", { sessionId: sid }, 2000);
+		const userLogs2 = (afterImgOnly.logs[rootId] ?? []).filter((l) => l.type === "user");
+		expect(userLogs2.length).toBe(2);
+		expect(userLogs2[1].text).toBe("");
+		expect(userLogs2[1].images).toEqual([imgPath]);
+
+		// Missing both text and images is still rejected by the daemon guard.
+		await expect(c.call("session.prompt", { sessionId: sid }, 2000)).rejects.toThrow(
+			"session.prompt requires a string 'text' parameter",
+		);
+
+		// Invalid image paths surface the runtime's own error as { ok: false, error }.
+		const notFound = await c.call<any>(
+			"session.prompt",
+			{ sessionId: sid, text: "nope", images: ["definitely-missing.png"] },
+			2000,
+		);
+		expect(notFound).toEqual({ ok: false, error: "Image not found: definitely-missing.png" });
+
+		const badType = await c.call<any>(
+			"session.prompt",
+			{ sessionId: sid, text: "nope", images: ["notes.txt"] },
+			2000,
+		);
+		expect(badType.ok).toBe(false);
+		expect(String(badType.error)).toContain("Unsupported image type");
+	});
+
 	test("agent.cancel interrupts a running TO and returns its name", async () => {
 		await startTestDaemon();
 		const c = await connectClient();
@@ -452,6 +515,113 @@ describe("daemon RPC", () => {
 			2000,
 		);
 		expect(missing).toEqual({ ok: false, error: 'Agent "nonexistent" not found in this session' });
+
+		unsub();
+	});
+
+	test("wire.clear empties the session round table over RPC and reports the cleared count", async () => {
+		// This test needs real wire traffic, so it runs the daemon against a
+		// local runtime whose fake chat can spawn a child and let it finish
+		// (a completed child auto-notifies its parent => a wire message).
+		let seq = 0;
+		let toSpawned = false;
+		const wireChatFn: ChatFn = async (opts: ChatOptions): Promise<ChatResult> => {
+			const sys = String(
+				(opts.messages.find((m) => m.role === "system") as { content?: string } | undefined)?.content ?? "",
+			);
+			const m = /^You are (.+?) \((A\d+)\),/m.exec(sys);
+			const agentName = m?.[1] ?? "unknown";
+			const text = opts.messages
+				.filter((msg) => msg.role === "user")
+				.map((msg) => String((msg as { content?: string }).content ?? ""))
+				.join("\n");
+			if (agentName === "TO") {
+				if (!toSpawned && text.includes("MAKE_WIRE")) {
+					toSpawned = true;
+					return {
+						content: "",
+						reasoning: "",
+						finishReason: "tool_calls",
+						toolCalls: [
+							{
+								id: `call_${++seq}`,
+								type: "function",
+								function: {
+									name: "spawn_agent",
+									arguments: JSON.stringify({ name: "peer", task: "peer task" }),
+								},
+							},
+						],
+					};
+				}
+				return { content: "", reasoning: "", toolCalls: [], finishReason: "stop" };
+			}
+			// The child finishes with text, which auto-notifies TO => 1 wire message.
+			return { content: "PEER_DONE", reasoning: "", toolCalls: [], finishReason: "stop" };
+		};
+
+		runtime = new InceptionRuntime({ chatFn: wireChatFn, home: tempHome, persist: false });
+		await startTestDaemon();
+		const c = await connectClient();
+
+		const snap = await c.call<SessionSnapshot>(
+			"session.create",
+			{ cwd: tempHome, title: "cleanup session" },
+			2000,
+		);
+		const sid = snap.session.id;
+		const rootId = snap.session.rootAgentId;
+
+		const events: any[] = [];
+		const unsub = c.onEvent((ev) => events.push(ev));
+
+		// Missing sessionId is a parameter error (same style as the other RPCs).
+		await expect(c.call("wire.clear", {}, 2000)).rejects.toThrow(
+			"wire.clear requires a 'sessionId' parameter",
+		);
+
+		// Unknown session => reported, not thrown.
+		const unknown = await c.call<any>("wire.clear", { sessionId: "missing" }, 2000);
+		expect(unknown).toEqual({ ok: false, cleared: 0 });
+
+		// An empty wire clears to zero.
+		const emptyRes = await c.call<any>("wire.clear", { sessionId: sid }, 2000);
+		expect(emptyRes).toEqual({ ok: true, cleared: 0 });
+
+		// Drive a real round-trip so the wire is non-empty.
+		const prompt = await c.call<any>("session.prompt", { sessionId: sid, text: "MAKE_WIRE" }, 2000);
+		expect(prompt).toEqual({ ok: true });
+
+		let wireBefore = 0;
+		for (let i = 0; i < 150; i++) {
+			const attached = await c.call<SessionSnapshot>("session.attach", { sessionId: sid }, 2000);
+			wireBefore = attached.wire.length;
+			if (wireBefore > 0) break;
+			await sleep(20);
+		}
+		expect(wireBefore).toBeGreaterThan(0);
+
+		const clearRes = await c.call<any>("wire.clear", { sessionId: sid }, 2000);
+		expect(clearRes).toEqual({ ok: true, cleared: wireBefore });
+
+		// A following attach reports an empty wire.
+		const afterClear = await c.call<SessionSnapshot>("session.attach", { sessionId: sid }, 2000);
+		expect(afterClear.wire).toEqual([]);
+
+		// A second clear is a harmless no-op.
+		const again = await c.call<any>("wire.clear", { sessionId: sid }, 2000);
+		expect(again).toEqual({ ok: true, cleared: 0 });
+
+		// Only the wire was cleared: session, agents and logs survive.
+		expect(afterClear.session.id).toBe(sid);
+		expect(afterClear.agents.some((a) => a.id === rootId)).toBe(true);
+		expect(afterClear.agents.some((a) => a.name === "peer")).toBe(true);
+		expect((afterClear.logs[rootId] ?? []).length).toBeGreaterThan(0);
+
+		// Clients are told to refresh.
+		expect(events.some((e) => e.event === "notice" && e.sessionId === sid && /cleared/i.test(e.data?.text ?? ""))).toBe(
+			true,
+		);
 
 		unsub();
 	});

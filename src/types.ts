@@ -86,8 +86,26 @@ export interface ToolCall {
 	function: { name: string; arguments: string };
 }
 
+/** OpenAI multimodal content part: literal text. */
+export interface TextContentPart {
+	type: "text";
+	text: string;
+}
+
+/** OpenAI multimodal content part: an image referenced by URL (https) or data URL. */
+export interface ImageContentPart {
+	type: "image_url";
+	image_url: { url: string; detail?: "auto" | "low" | "high" };
+}
+
+/** One part of a multimodal message body. */
+export type LlmContentPart = TextContentPart | ImageContentPart;
+
+/** Model-facing message content: plain text, or an array of multimodal parts. */
+export type LlmContent = string | LlmContentPart[] | null;
+
 export type LlmMessage =
-	| { role: "user"; content: string }
+	| { role: "user"; content: string | LlmContentPart[] }
 	| { role: "assistant"; content: string | null; tool_calls?: ToolCall[] }
 	| { role: "tool"; tool_call_id: string; name?: string; content: string };
 
@@ -158,6 +176,8 @@ export interface LogEntry {
 	ok?: boolean;
 	from?: string;
 	to?: string;
+	/** Local image file paths attached to a user message. */
+	images?: string[];
 }
 
 export type MessageKind = "message" | "result" | "escalation" | "system";
@@ -368,4 +388,6 @@ export interface ClientState {
 	palette?: CommandPaletteState | null;
 	/** True when reasoning ("thinking") and tool-call details are collapsed (Ctrl+T). */
 	collapsed: boolean;
+	/** Image paths attached to the next prompt (see /image). */
+	attachments?: string[];
 }

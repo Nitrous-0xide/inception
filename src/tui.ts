@@ -12,6 +12,9 @@
  */
 
 import { StringDecoder } from "node:string_decoder";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import {
 	buildPalette,
 	completePaletteSelection,
@@ -46,8 +49,8 @@ const MAX_LOGS_PER_AGENT = 1000;
 const MAX_SCROLL = 50_000;
 
 export const HELP_TEXT =
-	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /maxagents /model /models /providers /cancel /sessions /select /help /quit · " +
-	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear · Ctrl+C: detach";
+	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit · " +
+	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+C: detach";
 
 // ---------------------------------------------------------------------------
 // TUI options / minimal client contracts
@@ -579,6 +582,85 @@ export function toggleCollapsed(state: ClientState): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Image attachments (/image)
+// ---------------------------------------------------------------------------
+
+/** How many images may ride along with a single prompt (mirrors the runtime cap). */
+export const MAX_ATTACHMENTS = 4;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
+
+/** Last path segment, tolerant of both "/" and "\\" separators on any platform. */
+export function imageBaseName(p: string): string {
+	const parts = String(p ?? "")
+		.split(/[\\/]/)
+		.filter((s) => s.length > 0);
+	return parts.length > 0 ? parts[parts.length - 1] : String(p ?? "");
+}
+
+/** The images currently queued for the next prompt (never null). */
+export function pendingAttachments(state: ClientState): string[] {
+	const raw = state.attachments;
+	if (!Array.isArray(raw)) return [];
+	return raw.filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+}
+
+/** Expand a leading "~" and resolve against the session cwd (the runtime does the same). */
+export function resolveImagePath(p: string, cwd: string): string {
+	let s = String(p ?? "").trim();
+	if (s === "~") s = homedir();
+	else if (s.startsWith("~/") || s.startsWith("~\\")) s = join(homedir(), s.slice(2));
+	return isAbsolute(s) ? resolvePath(s) : resolvePath(cwd || process.cwd(), s);
+}
+
+function sameImage(a: string, b: string, cwd: string): boolean {
+	if (a.trim() === b.trim()) return true;
+	try {
+		const ra = resolveImagePath(a, cwd);
+		const rb = resolveImagePath(b, cwd);
+		return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+	} catch {
+		return false;
+	}
+}
+
+type ImageCheck = { ok: true; path: string } | { ok: false; reason: string };
+
+/** Cheap client-side validation so a bad path fails before the RPC round trip. */
+export function checkImagePath(p: string, cwd: string): ImageCheck {
+	const raw = String(p ?? "").trim();
+	if (!raw) return { ok: false, reason: "empty path" };
+	if (!IMAGE_EXT_RE.test(raw)) {
+		return { ok: false, reason: `unsupported file type (png, jpg, jpeg, gif, webp): ${raw}` };
+	}
+	const abs = resolveImagePath(raw, cwd);
+	let st: ReturnType<typeof statSync>;
+	try {
+		st = statSync(abs);
+	} catch {
+		return { ok: false, reason: `no such file: ${raw}` };
+	}
+	if (!st.isFile()) return { ok: false, reason: `not a regular file: ${raw}` };
+	if (st.size > MAX_ATTACHMENT_BYTES) return { ok: false, reason: `too large (max 5 MB): ${raw}` };
+	return { ok: true, path: raw };
+}
+
+/**
+ * Clear the composer (Ctrl+U): the typed text, the slash palette and any queued
+ * image attachments. Returns true when something was actually cleared.
+ */
+export function clearComposer(state: ClientState): boolean {
+	const hadInput = state.input.length > 0;
+	const hadPalette = Boolean(state.palette);
+	const hadImages = pendingAttachments(state).length > 0;
+	state.input = "";
+	state.palette = null;
+	if (hadImages) state.attachments = [];
+	return hadInput || hadPalette || hadImages;
+}
+
+
+// ---------------------------------------------------------------------------
 // Slash commands / input submission
 // ---------------------------------------------------------------------------
 
@@ -682,6 +764,25 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 
 		case "help": {
 			setBanner(state, "info", HELP_TEXT, now());
+			return true;
+		}
+
+		case "cleanup": {
+			try {
+				const res: any = await client.call("wire.clear", { sessionId });
+				if (res && typeof res === "object" && (res.ok === false || res.error)) {
+					setBanner(state, "error", `cleanup: ${res.error ?? "failed"}`, now());
+					return true;
+				}
+				// The runtime emits no event carrying the wire, so reset the local
+				// round-table view here: wire history plus the derived talking-peer
+				// links (both keyed off the same messages).
+				state.wire = [];
+				state.links = {};
+				setBanner(state, "info", `cleared the round table (${res?.cleared ?? 0} messages)`, now());
+			} catch (err) {
+				setBanner(state, "error", `cleanup: ${errorMessage(err)}`, now());
+			}
 			return true;
 		}
 
@@ -842,6 +943,89 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 			return true;
 		}
 
+		case "image":
+		case "img": {
+			const queued = pendingAttachments(state);
+			const cwd = state.session?.cwd || process.cwd();
+			const sub = arg.toLowerCase();
+
+			// No argument: report what is queued (and how to use the command).
+			if (!arg) {
+				setBanner(
+					state,
+					"info",
+					queued.length === 0
+						? "attachments (none) — usage: /image <path>"
+						: `attachments (${queued.length}): ${queued.map(imageBaseName).join(", ")}`,
+					now(),
+				);
+				return true;
+			}
+
+			// clear / remove / detach / "-": drop every queued image.
+			if (sub === "clear" || sub === "-" || sub === "remove" || sub === "detach") {
+				state.attachments = [];
+				setBanner(state, "info", "cleared attachments", now());
+				return true;
+			}
+
+			// rm <path>: drop a single attachment.
+			if (sub === "rm" || sub.startsWith("rm ")) {
+				const target = arg.slice(2).trim();
+				if (!target) {
+					setBanner(state, "error", "image: usage: /image rm <path>", now());
+					return true;
+				}
+				const idx = queued.findIndex(
+					(q) => sameImage(q, target, cwd) || imageBaseName(q) === imageBaseName(target),
+				);
+				if (idx < 0) {
+					setBanner(state, "error", `image: not attached: ${target}`, now());
+					return true;
+				}
+				const dropped = queued[idx]!;
+				queued.splice(idx, 1);
+				state.attachments = queued;
+				setBanner(
+					state,
+					"info",
+					`removed ${imageBaseName(dropped)} (${queued.length}/${MAX_ATTACHMENTS})`,
+					now(),
+				);
+				return true;
+			}
+
+			// Anything else is a path to attach. Duplicates are skipped, not stacked.
+			const imgPath = arg;
+			if (queued.some((q) => sameImage(q, imgPath, cwd))) {
+				setBanner(
+					state,
+					"info",
+					`already attached ${imageBaseName(imgPath)} (${queued.length}/${MAX_ATTACHMENTS})`,
+					now(),
+				);
+				return true;
+			}
+			if (queued.length >= MAX_ATTACHMENTS) {
+				setBanner(state, "error", `image: max ${MAX_ATTACHMENTS} attachments per message`, now());
+				return true;
+			}
+			const checked = checkImagePath(imgPath, cwd);
+			if (!checked.ok) {
+				setBanner(state, "error", `image: ${checked.reason}`, now());
+				return true;
+			}
+			state.attachments = [...queued, checked.path];
+			setBanner(
+				state,
+				"info",
+				`attached ${imageBaseName(checked.path)} (${state.attachments.length}/${MAX_ATTACHMENTS}) — it will be sent with your next message`,
+				now(),
+			);
+			return true;
+		}
+
+
 		case "quit":
 		case "exit": {
 			ctx.requestExit?.();
@@ -862,7 +1046,10 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	const text = raw.replace(/\r\n?/g, "\n").trim();
 	state.input = "";
 	state.palette = null;
-	if (!text) return false;
+	// Images queued with /image ride along with the next prompt, and an
+	// image-only prompt (no text) is allowed — so send when either is present.
+	const attachments = pendingAttachments(state);
+	if (!text && attachments.length === 0) return false;
 
 	const now = () => (ctx.now ? ctx.now() : Date.now());
 	let exitRequested = false;
@@ -899,10 +1086,20 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	}
 	state.scrollOffset = 0;
 
+	// Only include `images` when something is attached, so the no-attachment
+	// RPC params stay byte-identical: { sessionId, text }.
+	const params: any = { sessionId: ctx.sessionId, text };
+	if (attachments.length > 0) params.images = [...attachments];
+
 	try {
-		const res: any = await ctx.client.call("session.prompt", { sessionId: ctx.sessionId, text });
+		const res: any = await ctx.client.call("session.prompt", params);
 		if (res && typeof res === "object" && (res.ok === false || res.error)) {
 			setBanner(state, "error", `prompt failed: ${res.error ?? "unknown error"}`, now());
+		} else if (attachments.length > 0) {
+			// Sent: the paths now live on the user log entry (rendered from
+			// entry.images), so drop the queue. On failure they stay put so the
+			// user does not have to re-attach.
+			state.attachments = [];
 		}
 	} catch (err) {
 		setBanner(state, "error", `prompt failed: ${errorMessage(err)}`, now());
@@ -1204,9 +1401,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						return;
 					}
 					if (key.key === "u") {
-						if (state.input.length > 0 || state.palette) {
-							state.input = "";
-							state.palette = null;
+						// Ctrl+U clears the whole composer: the typed text, the slash palette
+						// and any attached images (the attachments line says so).
+						const hadImages = pendingAttachments(state).length > 0;
+						if (clearComposer(state)) {
+							if (hadImages) setBanner(state, "info", "cleared attachments", ctx.now?.() ?? Date.now());
 							needsRedraw = true;
 						}
 					} else if (key.key === "l") {

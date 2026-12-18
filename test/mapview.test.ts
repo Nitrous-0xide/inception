@@ -3,9 +3,11 @@ import {
 	mapLinkCount,
 	mapRowText,
 	renderAgentMap,
+	renderRoundMap,
 	type MapLinkLike,
 	type MapOptions,
 	type MapRow,
+	type RoundMapNode,
 } from "../src/mapview";
 import { plainWidth } from "../src/format";
 import type { AgentDef, AgentStatus } from "../src/types";
@@ -39,6 +41,9 @@ function makeAgent(
 }
 
 function makeAgents(): AgentDef[] {
+	// NOTE: every fixture agent here is LIVE work (running / queued / error) —
+	// idle agents are hidden from the map by default now, and that rule has its
+	// own suite ("only live work is on the map").
 	return [
 		makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
 		makeAgent({
@@ -51,8 +56,8 @@ function makeAgents(): AgentDef[] {
 			task: "investigate the gateway logs and report back",
 		}),
 		makeAgent({ id: "g1", name: "Gina", layer: 2, parentId: "c1", status: "queued", createdAt: 20 }),
-		makeAgent({ id: "c2", name: "Bob", layer: 1, parentId: "r", status: "idle", createdAt: 40 }),
-		makeAgent({ id: "g2", name: "Zed", layer: 2, parentId: "c2", status: "idle", createdAt: 50 }),
+		makeAgent({ id: "c2", name: "Bob", layer: 1, parentId: "r", status: "running", createdAt: 40 }),
+		makeAgent({ id: "g2", name: "Zed", layer: 2, parentId: "c2", status: "error", createdAt: 50 }),
 	];
 }
 
@@ -576,8 +581,8 @@ describe("agent map — a link is never lost to a narrow pane", () => {
 	test("long agent names do not swallow the link", () => {
 		const agents = [
 			makeAgent({ id: "r", name: "Coordinator Of Everything Long", layer: 0, status: "running", createdAt: 1 }),
-			makeAgent({ id: "c1", name: "Another quite long agent name", layer: 1, parentId: "r", createdAt: 10 }),
-			makeAgent({ id: "c2", name: "Third Peer", layer: 1, parentId: "r", createdAt: 20 }),
+			makeAgent({ id: "c1", name: "Another quite long agent name", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+			makeAgent({ id: "c2", name: "Third Peer", layer: 1, parentId: "r", status: "queued", createdAt: 20 }),
 		];
 		const links = [
 			makeLink({ key: "r|c1", aId: "r", bId: "c1", aName: "C", bName: "Another quite long agent name" }),
@@ -924,6 +929,885 @@ describe("agent map — determinism", () => {
 			const a = JSON.stringify(renderAgentMap(opts({ tick, links })));
 			const b = JSON.stringify(renderAgentMap(opts({ tick, links })));
 			expect(a).toBe(b);
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Round map (the radial "round table" view)
+// ---------------------------------------------------------------------------
+
+/**
+ * Every cell that is part of the RING. The robot faces use │ and ─ as well, so
+ * their 5x3 blocks are masked out first (they are not part of the circle).
+ */
+function ringCells(lines: string[], nodes: RoundMapNode[] = []): Array<{ x: number; y: number; ch: string }> {
+	const out: Array<{ x: number; y: number; ch: string }> = [];
+	const RING = "─│╱╲";
+	const inFace = (x: number, y: number) =>
+		nodes.some((n) => x >= n.x && x < n.x + 5 && y >= n.y && y < n.y + 3);
+	for (let y = 0; y < lines.length; y++) {
+		const line = lines[y]!;
+		let x = 0;
+		for (const ch of line) {
+			if (RING.includes(ch) && !inFace(x, y)) out.push({ x, y, ch });
+			x += plainWidth(ch) || 1;
+		}
+	}
+	return out;
+}
+
+/** Bounding box of the ring (robot faces excluded). */
+function ringBox(lines: string[], nodes: RoundMapNode[] = []) {
+	const cells = ringCells(lines, nodes);
+	expect(cells.length).toBeGreaterThan(20);
+	return {
+		minX: Math.min(...cells.map((c) => c.x)),
+		maxX: Math.max(...cells.map((c) => c.x)),
+		minY: Math.min(...cells.map((c) => c.y)),
+		maxY: Math.max(...cells.map((c) => c.y)),
+		cells,
+	};
+}
+
+const ROBOT = "│o_o│";
+
+function roundAgents(): AgentDef[] {
+	// All live work: idle agents are hidden from the map (see the
+	// "only live work is on the map" suite for that rule).
+	return [
+		makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+		makeAgent({ id: "c1", name: "Alice", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+		makeAgent({ id: "c2", name: "Bob", layer: 1, parentId: "r", status: "queued", createdAt: 20 }),
+		makeAgent({ id: "c3", name: "Gina", layer: 2, parentId: "c1", status: "queued", createdAt: 30 }),
+	];
+}
+
+function roundLinks(): MapLinkLike[] {
+	return [
+		makeLink({ key: "r|c1", aId: "r", bId: "c1", aName: "TO", bName: "Alice", lastFrom: "a", preview: "hi" }),
+		makeLink({
+			key: "c1|c2",
+			aId: "c1",
+			bId: "c2",
+			aName: "Alice",
+			bName: "Bob",
+			aLayer: 1,
+			bLayer: 1,
+			lastFrom: "b",
+			preview: "yo",
+		}),
+	];
+}
+
+function roundOpts(overrides: Partial<MapOptions> = {}): MapOptions {
+	return {
+		width: 40,
+		height: 22,
+		tick: 3,
+		selectedAgentId: "c1",
+		rootAgentId: "r",
+		showTask: true,
+		links: roundLinks(),
+		agents: roundAgents(),
+		...overrides,
+	};
+}
+
+describe("round map — canvas invariants", () => {
+	test("exactly `height` lines, each exactly `width` columns", () => {
+		for (const width of [24, 30, 34, 40, 48, 60, 80, 100, 120]) {
+			for (const height of [8, 10, 12, 16, 22, 30, 40]) {
+				const r = renderRoundMap(roundOpts({ width, height }));
+				expect(r.lines.length).toBe(height);
+				for (const line of r.lines) expect(plainWidth(line)).toBe(width);
+			}
+		}
+	});
+
+	test("draws a ring at the pane sizes the TUI actually uses", () => {
+		for (const [width, height] of [
+			[40, 22],
+			[40, 16],
+			[48, 22],
+			[60, 22],
+			[80, 30],
+		] as const) {
+			const r = renderRoundMap(roundOpts({ width, height }));
+			expect(r.fallback).toBe(false);
+			expect(r.nodes.length).toBe(4);
+		}
+	});
+
+	test("the ring is closed: ring glyphs reach the top, bottom, left and right extremes", () => {
+		const r = renderRoundMap(roundOpts());
+		expect(r.fallback).toBe(false);
+		const box = ringBox(r.lines, r.nodes);
+		const onLeft = box.cells.filter((c) => c.x === box.minX);
+		const onRight = box.cells.filter((c) => c.x === box.maxX);
+		const onTop = box.cells.filter((c) => c.y === box.minY);
+		const onBottom = box.cells.filter((c) => c.y === box.maxY);
+		for (const side of [onLeft, onRight, onTop, onBottom]) expect(side.length).toBeGreaterThan(0);
+		// every row of the ring band has ring cells (no horizontal gaps)
+		for (let y = box.minY; y <= box.maxY; y++) {
+			expect(box.cells.some((c) => c.y === y)).toBe(true);
+		}
+		// and every column of the ring band has ring cells (no vertical gaps)
+		for (let x = box.minX; x <= box.maxX; x++) {
+			expect(box.cells.some((c) => c.x === x)).toBe(true);
+		}
+	});
+
+	test("the ring is wider than it is tall (a circle in 2:1 terminal cells)", () => {
+		const r = renderRoundMap(roundOpts({ width: 60, height: 22 }));
+		const box = ringBox(r.lines, r.nodes);
+		expect(box.maxX - box.minX).toBeGreaterThan(box.maxY - box.minY);
+	});
+
+	test("the whole ring lives inside the canvas", () => {
+		for (const width of [30, 40, 60]) {
+			for (const height of [10, 16, 22]) {
+				const r = renderRoundMap(roundOpts({ width, height }));
+				if (r.fallback) continue;
+				const box = ringBox(r.lines, r.nodes);
+				expect(box.minX).toBeGreaterThanOrEqual(0);
+				expect(box.maxX).toBeLessThan(width);
+				expect(box.minY).toBeGreaterThanOrEqual(0);
+				expect(box.maxY).toBeLessThan(height);
+			}
+		}
+	});
+});
+
+describe("round map — nodes", () => {
+	test("every agent except TO gets a robot face inside the ring", () => {
+		const r = renderRoundMap(roundOpts());
+		expect(r.fallback).toBe(false);
+		const box = ringBox(r.lines, r.nodes);
+		const ringNodes = r.nodes.filter((n) => n.slot >= 0);
+		expect(ringNodes.length).toBe(3); // Alice, Bob, Gina
+		for (const n of ringNodes) {
+			// the face is drawn at the recorded coordinates and is not clipped
+			expect(r.lines[n.y + 1]!.slice(n.x, n.x + 5)).toBe(ROBOT);
+			expect(r.lines[n.y]!.slice(n.x, n.x + 5)).toBe("╭───╮");
+			expect(r.lines[n.y + 2]!.slice(n.x, n.x + 5)).toBe("╰───╯");
+			// … and it is INSIDE the circle
+			expect(n.x).toBeGreaterThan(box.minX);
+			expect(n.x + 4).toBeLessThan(box.maxX);
+			expect(n.y).toBeGreaterThan(box.minY);
+			expect(n.y + 2).toBeLessThan(box.maxY);
+		}
+	});
+
+	test("each ring node has its slot index, layer, status and name", () => {
+		const r = renderRoundMap(roundOpts());
+		const ringNodes = r.nodes.filter((n) => n.slot >= 0).sort((a, b) => a.slot - b.slot);
+		expect(ringNodes.map((n) => n.slot)).toEqual([0, 1, 2]);
+		expect(ringNodes.map((n) => n.name).sort()).toEqual(["Alice", "Bob", "Gina"]);
+		for (const n of ringNodes) {
+			expect(typeof n.layer).toBe("number");
+			expect(["idle", "running", "queued", "error", "cancelled"]).toContain(n.status);
+		}
+		expect(ringNodes.find((n) => n.name === "Alice")!.selected).toBe(true);
+	});
+
+	test("each ring node shows its name and a status glyph", () => {
+		const r = renderRoundMap(roundOpts());
+		const all = r.lines.join("\n");
+		for (const name of ["Alice", "Bob", "Gina"]) expect(all).toContain(name);
+		// status glyphs: Alice is running (spinner), Bob and Gina are queued (◌)
+		expect(all).toMatch(/[◐◓◑◒]Alice|▸[◐◓◑◒]Alice/);
+		expect(all).toContain("◌Bob");
+		expect(all).toContain("◌Gina");
+	});
+
+	test("the selected agent is marked with ▸", () => {
+		const r = renderRoundMap(roundOpts({ selectedAgentId: "c2" }));
+		expect(r.lines.join("\n")).toContain("▸");
+		const bob = r.nodes.find((n) => n.agentId === "c2")!;
+		expect(bob.selected).toBe(true);
+	});
+
+	test("TO sits OUTSIDE the circle and is given no ring slot", () => {
+		const r = renderRoundMap(roundOpts());
+		const box = ringBox(r.lines, r.nodes);
+		const to = r.nodes.find((n) => n.agentId === "r")!;
+		expect(to.slot).toBe(-1);
+		expect(to.y).toBe(0);
+		// above the top of the ring
+		expect(to.y + 2).toBeLessThan(box.minY);
+		// and its face is drawn there, with the name beside it
+		expect(r.lines[1]!.slice(to.x, to.x + 5)).toBe(ROBOT);
+		expect(r.lines[1]).toContain("TO");
+	});
+
+	test("TO is the only node outside the ring; when there is no root the first agent is", () => {
+		const r = renderRoundMap(roundOpts({ rootAgentId: "nope" }));
+		// falls back to any layer-0 agent without a parent
+		const r2 = renderRoundMap(roundOpts({ rootAgentId: "" }));
+		for (const res of [r, r2]) {
+			if (res.fallback) continue;
+			const outside = res.nodes.filter((n) => n.slot === -1);
+			expect(outside.length).toBeLessThanOrEqual(1);
+		}
+	});
+
+	test("robot faces never overlap each other", () => {
+		for (const count of [1, 2, 3, 4, 5, 6]) {
+			const agents: AgentDef[] = [
+				makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			];
+			for (let i = 0; i < count; i++) {
+				agents.push(
+					makeAgent({ id: `c${i}`, name: `A${i}`, layer: 1, parentId: "r", createdAt: 10 + i }),
+				);
+			}
+			const r = renderRoundMap(roundOpts({ agents, links: [], height: 26 }));
+			if (r.fallback) continue;
+			for (let i = 0; i < r.nodes.length; i++) {
+				for (let j = i + 1; j < r.nodes.length; j++) {
+					const a = r.nodes[i]!;
+					const b = r.nodes[j]!;
+					const overlap =
+						a.x < b.x + 5 && b.x < a.x + 5 && a.y < b.y + 3 && b.y < a.y + 3;
+					expect(overlap).toBe(false);
+				}
+			}
+		}
+	});
+});
+
+describe("round map — communication lines", () => {
+	test("a link between two ring agents draws a path of connector glyphs between them", () => {
+		const r = renderRoundMap(roundOpts({ links: [roundLinks()[1]!] }));
+		expect(r.fallback).toBe(false);
+		const alice = r.nodes.find((n) => n.agentId === "c1")!;
+		const bob = r.nodes.find((n) => n.agentId === "c2")!;
+		// a dot sits somewhere on the path between the two faces
+		const dots: Array<{ x: number; y: number }> = [];
+		for (let y = 0; y < r.lines.length; y++) {
+			let x = 0;
+			for (const ch of r.lines[y]!) {
+				if (ch === "●") dots.push({ x, y });
+				x += plainWidth(ch) || 1;
+			}
+		}
+		expect(dots.length).toBe(1);
+		const d = dots[0]!;
+		// the dot lies inside the box spanned by the two faces, plus the one row an
+		// elbow may bend through to escape them
+		expect(d.x).toBeGreaterThanOrEqual(Math.min(alice.x, bob.x) - 2);
+		expect(d.x).toBeLessThanOrEqual(Math.max(alice.x, bob.x) + 6);
+		expect(d.y).toBeGreaterThanOrEqual(Math.min(alice.y, bob.y) - 2);
+		expect(d.y).toBeLessThanOrEqual(Math.max(alice.y, bob.y) + 4);
+		// and the path glyph (·) exists
+		expect(r.lines.join("")).toContain("·");
+		// the path actually connects the two faces: some path cell is within one
+		// column/row of each face's box
+		const near = (n: { x: number; y: number }) =>
+			r.lines.some((line, y) => {
+				if (y < n.y - 2 || y > n.y + 4) return false;
+				for (let x = Math.max(0, n.x - 2); x < Math.min(line.length, n.x + 7); x++) {
+					const ch = line[x]!;
+					if (ch === "·" || ch === "●") return true;
+				}
+				return false;
+			});
+		expect(near(alice)).toBe(true);
+		expect(near(bob)).toBe(true);
+	});
+
+	test("a link involving TO draws a line from outside the ring to inside it", () => {
+		const r = renderRoundMap(roundOpts({ links: [roundLinks()[0]!] }));
+		expect(r.fallback).toBe(false);
+		const box = ringBox(r.lines, r.nodes);
+		const to = r.nodes.find((n) => n.agentId === "r")!;
+		const alice = r.nodes.find((n) => n.agentId === "c1")!;
+		// there is at least one path cell above the ring's top (coming from TO) …
+		const pathCells: Array<{ x: number; y: number }> = [];
+		for (let y = 0; y < r.lines.length; y++) {
+			let x = 0;
+			for (const ch of r.lines[y]!) {
+				if (ch === "·" || ch === "●") pathCells.push({ x, y });
+				x += plainWidth(ch) || 1;
+			}
+		}
+		expect(pathCells.length).toBeGreaterThan(3);
+		// … and the path reaches from near TO's row down to Alice's row
+		const minY = Math.min(...pathCells.map((c) => c.y));
+		const maxY = Math.max(...pathCells.map((c) => c.y));
+		expect(minY).toBeLessThanOrEqual(to.y + 3);
+		expect(maxY).toBeGreaterThanOrEqual(alice.y - 1);
+		expect(maxY).toBeLessThanOrEqual(box.maxY);
+	});
+
+	test("one dot per link, and no dot when there are no links", () => {
+		const two = renderRoundMap(roundOpts());
+		const count = (lines: string[]) => lines.join("").split("●").length - 1;
+		if (!two.fallback) expect(count(two.lines)).toBe(2);
+		const none = renderRoundMap(roundOpts({ links: [] }));
+		if (!none.fallback) {
+			expect(count(none.lines)).toBe(0);
+			expect(none.lines.join("")).not.toContain("·");
+		}
+	});
+
+	test("the dot moves as tick changes", () => {
+		const seen = new Set<string>();
+		for (let tick = 0; tick < 8; tick++) {
+			const r = renderRoundMap(roundOpts({ tick, links: [roundLinks()[0]!] }));
+			if (r.fallback) continue;
+			const row = r.lines.find((l) => l.includes("●")) ?? "";
+			seen.add(row);
+		}
+		expect(seen.size).toBeGreaterThan(1);
+	});
+
+	test("the dot direction flips between lastFrom a and lastFrom b", () => {
+		const at = (lastFrom: "a" | "b", tick: number) => {
+			const link = { ...roundLinks()[1]!, lastFrom };
+			const r = renderRoundMap(roundOpts({ tick, links: [link] }));
+			if (r.fallback) return "";
+			const idx: string[] = [];
+			r.lines.forEach((l) => idx.push(String(l.indexOf("●"))));
+			return idx.join(",");
+		};
+		let differs = false;
+		for (let tick = 0; tick < 6; tick++) {
+			if (at("a", tick) !== at("b", tick)) differs = true;
+		}
+		expect(differs).toBe(true);
+	});
+
+	test("a dot never lands on a robot face", () => {
+		for (let tick = 0; tick < 12; tick++) {
+			const r = renderRoundMap(roundOpts({ tick }));
+			if (r.fallback) continue;
+			for (const n of r.nodes) {
+				const face = r.lines[n.y + 1]!.slice(n.x, n.x + 5);
+				expect(face).toBe(ROBOT);
+			}
+		}
+	});
+
+	test("links pointing at unknown agent ids are ignored, not fatal", () => {
+		const links = [
+			makeLink({ key: "x|y", aId: "ghost", bId: "spirit", aName: "G", bName: "S", lastFrom: "a" }),
+			...roundLinks(),
+		];
+		const r = renderRoundMap(roundOpts({ links }));
+		expect(r.lines.length).toBe(22);
+		for (const line of r.lines) expect(plainWidth(line)).toBe(40);
+	});
+});
+
+describe("round map — fallback and robustness", () => {
+	test("too small a pane falls back to the row view", () => {
+		for (const [width, height] of [
+			[20, 6],
+			[24, 8],
+			[10, 4],
+			[29, 22],
+			[40, 9],
+			[0, 0],
+		] as const) {
+			const r = renderRoundMap(roundOpts({ width, height }));
+			expect(r.fallback).toBe(true);
+			expect(r.nodes).toEqual([]);
+			expect(r.lines.length).toBe(Math.max(0, height));
+		}
+	});
+
+	test("no agents falls back (the caller shows its placeholder)", () => {
+		const r = renderRoundMap(roundOpts({ agents: [], links: [] }));
+		expect(r.fallback).toBe(true);
+		expect(r.lines.length).toBe(22);
+	});
+
+	test("too many agents for the ring falls back", () => {
+		const agents: AgentDef[] = [makeAgent({ id: "r", name: "TO", layer: 0, createdAt: 1 })];
+		for (let i = 0; i < 12; i++) {
+			agents.push(
+				makeAgent({ id: `c${i}`, name: `A${i}`, layer: 1, parentId: "r", status: "running", createdAt: 10 + i }),
+			);
+		}
+		const r = renderRoundMap(roundOpts({ agents, links: [] }));
+		expect(r.fallback).toBe(true);
+	});
+
+	test("malformed input never throws", () => {
+		const cases = [
+			{} as MapOptions,
+			{ width: NaN, height: NaN, tick: NaN, agents: null, links: null } as unknown as MapOptions,
+			{ width: 40, height: 22, tick: 0, agents: [{}], links: [{}] } as unknown as MapOptions,
+			{ width: 40, height: 22, tick: 0, agents: [null, undefined, 3, "x"], links: [null, 1] } as unknown as MapOptions,
+			roundOpts({ tick: Number.NaN }),
+			roundOpts({ tick: -99 }),
+			roundOpts({ selectedAgentId: "nope" }),
+			roundOpts({ rootAgentId: "missing" }),
+		];
+		for (const opts of cases) {
+			expect(() => renderRoundMap(opts)).not.toThrow();
+			const r = renderRoundMap(opts);
+			expect(Array.isArray(r.lines)).toBe(true);
+			expect(Array.isArray(r.nodes)).toBe(true);
+			expect(typeof r.fallback).toBe("boolean");
+		}
+	});
+
+	test("NaN layers, empty names and junk statuses do not break the canvas", () => {
+		const agents = [
+			makeAgent({ id: "r", name: "", layer: Number.NaN, status: "running" }),
+			makeAgent({ id: "c1", name: undefined as unknown as string, layer: Number.NaN, parentId: "r" }),
+			makeAgent({ id: "c2", name: "Bob", layer: 1, parentId: "r", status: "nonsense" as unknown as AgentStatus }),
+			makeAgent({ id: "c3", name: "Live", layer: 1, parentId: "r", status: "running" }),
+		];
+		const r = renderRoundMap(roundOpts({ agents }));
+		expect(r.lines.length).toBe(22);
+		for (const line of r.lines) {
+			expect(plainWidth(line)).toBe(40);
+			expect(line).not.toContain("NaN");
+			expect(line).not.toContain("undefined");
+		}
+	});
+
+	test("deterministic: same options twice -> identical canvas", () => {
+		const opts = roundOpts();
+		expect(JSON.stringify(renderRoundMap(opts))).toBe(JSON.stringify(renderRoundMap(opts)));
+	});
+
+	test("input arrays are not mutated", () => {
+		const opts = roundOpts();
+		const before = JSON.stringify(opts);
+		renderRoundMap(opts);
+		expect(JSON.stringify(opts)).toBe(before);
+	});
+
+	test("renderAgentMap still works alongside the round map", () => {
+		// the vertical slice of `height` is not the row view's business, but both
+		// functions accept the same options object
+		const opts = roundOpts();
+		expect(renderAgentMap(opts).length).toBeGreaterThan(0);
+		expect(renderRoundMap(opts).lines.length).toBe(opts.height);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Cancelled (dismissed) agents leave the map
+// ---------------------------------------------------------------------------
+
+describe("cancelled agents are hidden", () => {
+	/** TO + Alice + Bob + Gina on the ring, with three links. */
+	function hideAgents(): AgentDef[] {
+		return [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "c1", name: "Alice", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+			makeAgent({ id: "c2", name: "Bob", layer: 1, parentId: "r", status: "running", createdAt: 20 }),
+			makeAgent({ id: "c3", name: "Gina", layer: 2, parentId: "c1", status: "queued", createdAt: 30 }),
+		];
+	}
+	function hideLinks(): MapLinkLike[] {
+		return [
+			makeLink({ key: "r|c1", aId: "r", bId: "c1", aName: "TO", bName: "Alice", lastFrom: "a", preview: "hi" }),
+			makeLink({
+				key: "c1|c2",
+				aId: "c1",
+				bId: "c2",
+				aName: "Alice",
+				bName: "Bob",
+				aLayer: 1,
+				bLayer: 1,
+				lastFrom: "b",
+				preview: "yo",
+			}),
+			makeLink({
+				key: "c2|c3",
+				aId: "c2",
+				bId: "c3",
+				aName: "Bob",
+				bName: "Gina",
+				aLayer: 1,
+				bLayer: 2,
+				lastFrom: "a",
+				preview: "z",
+			}),
+		];
+	}
+	function optsWith(
+		agents: AgentDef[],
+		links: MapLinkLike[] = hideLinks(),
+		size: { width?: number; height?: number } = {},
+	): MapOptions {
+		return {
+			width: size.width ?? 40,
+			height: size.height ?? 22,
+			tick: 3,
+			selectedAgentId: "c1",
+			rootAgentId: "r",
+			showTask: true,
+			links,
+			agents,
+		};
+	}
+	const cancelled = (a: AgentDef): AgentDef => ({ ...a, status: "cancelled" as const });
+
+	test("a cancelled ring agent loses its icon and its slot; the rest re-space", () => {
+		const all = renderRoundMap(optsWith(hideAgents()));
+		expect(all.fallback).toBe(false);
+		expect(all.nodes.length).toBe(4); // TO + 3 ring agents
+		expect(all.nodes.filter((n) => n.slot >= 0).length).toBe(3);
+
+		const hidden = renderRoundMap(
+			optsWith(hideAgents().map((a) => (a.id === "c3" ? cancelled(a) : a))),
+		);
+		expect(hidden.fallback).toBe(false);
+		expect(hidden.nodes.length).toBe(3); // TO + 2 ring agents
+		const ringNodes = hidden.nodes.filter((n) => n.slot >= 0).sort((a, b) => a.slot - b.slot);
+		expect(ringNodes.length).toBe(2);
+		// the slot indexes are re-packed: 0 and 1, no hole
+		expect(ringNodes.map((n) => n.slot)).toEqual([0, 1]);
+		expect(ringNodes.map((n) => n.name).sort()).toEqual(["Alice", "Bob"]);
+		// the cancelled agent is gone from the canvas entirely
+		const text = hidden.lines.join("\n");
+		expect(text).not.toContain("Gina");
+		expect(text.split(ROBOT).length - 1).toBe(3); // exactly one face per visible node
+		// every face is inside the ring and still fully drawn
+		for (const n of hidden.nodes) {
+			expect(hidden.lines[n.y + 1]!.slice(n.x, n.x + 5)).toBe(ROBOT);
+		}
+		// the two survivors are spread around the ring again (not left in the old spots)
+		const [a, b] = ringNodes;
+		expect(Math.abs(a!.x - b!.x)).toBeGreaterThan(4);
+	});
+
+	test("a link to/from a cancelled agent draws no path and no dot", () => {
+		const hidden = renderRoundMap(
+			optsWith(hideAgents().map((a) => (a.id === "c3" ? cancelled(a) : a))),
+		);
+		expect(hidden.fallback).toBe(false);
+		// 3 links in the fixture, but c2|c3 touches the hidden agent -> 2 dots
+		const dots = hidden.lines.join("").split("●").length - 1;
+		expect(dots).toBe(2);
+		// and the same for the row view
+		const rows = renderAgentMap(optsWith(hideAgents().map((a) => (a.id === "c3" ? cancelled(a) : a))));
+		expect(mapLinkCount(rows)).toBe(2);
+		expect(rows.map((r) => r.agentId)).toEqual(["r", "c1", "c2"]);
+	});
+
+	test("the row view drops the cancelled agent and its links too", () => {
+		const rows = renderAgentMap(optsWith(hideAgents().map((a) => (a.id === "c3" ? cancelled(a) : a))));
+		const all = texts(rows).join("\n");
+		expect(all).not.toContain("Gina");
+		expect(rows.every((r) => r.agentId !== "c3")).toBe(true);
+		// the link that touched Gina is gone, the other two are drawn
+		expect(all).not.toContain('"z"');
+		expect(mapLinkCount(rows)).toBe(2);
+	});
+
+	test("a cancelled TO never blanks the map: it is still drawn outside the ring", () => {
+		const res = renderRoundMap(optsWith(hideAgents().map((a) => (a.id === "r" ? cancelled(a) : a))));
+		expect(res.fallback).toBe(false);
+		const to = res.nodes.find((n) => n.agentId === "r")!;
+		expect(to).toBeDefined();
+		expect(to.slot).toBe(-1); // outside the ring
+		expect(to.status).toBe("cancelled");
+		// TO's face is still there with its ⓧ-style cancelled glyph
+		expect(res.lines[to.y + 1]!.slice(to.x, to.x + 5)).toBe(ROBOT);
+		const box = ringBox(res.lines, res.nodes);
+		expect(to.y + 2).toBeLessThan(box.minY);
+		// the ring agents are all still inside
+		expect(res.nodes.filter((n) => n.slot >= 0).length).toBe(3);
+		expect(res.lines.join("")).toContain("⊘");
+		// and the TO link still draws (TO is visible even though it is cancelled)
+		expect(res.lines.join("").split("●").length - 1).toBe(3);
+	});
+
+	test("a cancelled TO also stays in the row view", () => {
+		const rows = renderAgentMap(optsWith(hideAgents().map((a) => (a.id === "r" ? cancelled(a) : a))));
+		expect(rows.some((r) => r.agentId === "r")).toBe(true);
+		expect(rows.length).toBe(5);
+		expect(mapLinkCount(rows)).toBe(3);
+	});
+
+	test("all ring agents cancelled -> fallback (only TO is left)", () => {
+		const agents = hideAgents().map((a) => (a.id === "r" ? a : cancelled(a)));
+		const res = renderRoundMap(optsWith(agents));
+		expect(res.fallback).toBe(true);
+		expect(res.nodes).toEqual([]);
+		expect(res.lines.length).toBe(22);
+		// the row view then shows just TO, with no links
+		const rows = renderAgentMap(optsWith(agents));
+		expect(rows.length).toBe(1);
+		expect(rows[0]!.agentId).toBe("r");
+		expect(mapLinkCount(rows)).toBe(0);
+	});
+
+	test("every agent cancelled (TO included) still renders TO outside the ring", () => {
+		const agents = hideAgents().map(cancelled);
+		const res = renderRoundMap(optsWith(agents));
+		// no ring agents left -> fallback, but the row view still shows TO
+		expect(res.fallback).toBe(true);
+		const rows = renderAgentMap(optsWith(agents));
+		expect(rows.length).toBe(1);
+		expect(rows[0]!.agentId).toBe("r");
+	});
+
+	test("hiding does not change the canvas invariants", () => {
+		for (const width of [30, 40, 60]) {
+			for (const height of [10, 16, 22]) {
+				const agents = hideAgents().map((a) => (a.id === "c3" ? cancelled(a) : a));
+				const res = renderRoundMap(optsWith(agents, hideLinks(), { width, height }));
+				expect(res.lines.length).toBe(height);
+				for (const line of res.lines) expect(plainWidth(line)).toBe(width);
+			}
+		}
+	});
+
+	test("a cancelled agent is hidden even when it is the selected agent", () => {
+		const agents = hideAgents().map((a) => (a.id === "c3" ? cancelled(a) : a));
+		const res = renderRoundMap({ ...optsWith(agents), selectedAgentId: "c3" });
+		expect(res.fallback).toBe(false);
+		expect(res.nodes.some((n) => n.agentId === "c3")).toBe(false);
+		expect(res.lines.join("")).not.toContain("Gina");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Only live work is on the map
+// ---------------------------------------------------------------------------
+
+describe("only live work is on the map", () => {
+	function liveAgents(): AgentDef[] {
+		return [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "run", name: "Runner", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+			makeAgent({ id: "que", name: "Queued", layer: 1, parentId: "r", status: "queued", createdAt: 20 }),
+			makeAgent({ id: "err", name: "Broken", layer: 1, parentId: "r", status: "error", createdAt: 30 }),
+			makeAgent({ id: "idl", name: "Sleeper", layer: 1, parentId: "r", status: "idle", createdAt: 40 }),
+			makeAgent({ id: "can", name: "Gone", layer: 1, parentId: "r", status: "cancelled", createdAt: 50 }),
+		];
+	}
+	function liveOpts(overrides: Partial<MapOptions> = {}): MapOptions {
+		return {
+			width: 40,
+			height: 22,
+			tick: 3,
+			selectedAgentId: "r",
+			rootAgentId: "r",
+			showTask: true,
+			links: [],
+			agents: liveAgents(),
+			...overrides,
+		};
+	}
+	/** Everything the round map draws: one face per visible node. */
+	const faces = (lines: string[]) => lines.join("").split(ROBOT).length - 1;
+
+	test("idle and cancelled agents are absent; running, queued and error stay", () => {
+		const res = renderRoundMap(liveOpts());
+		expect(res.fallback).toBe(false);
+		// TO + 3 live ring agents
+		expect(res.nodes.length).toBe(4);
+		expect(res.nodes.filter((n) => n.slot >= 0).length).toBe(3);
+		expect(res.nodes.map((n) => n.agentId).sort()).toEqual(["err", "que", "r", "run"]);
+		// exactly 4 faces on the canvas (TO outside + 3 inside)
+		expect(faces(res.lines)).toBe(4);
+		const all = res.lines.join("\n");
+		expect(all).toContain("Runner");
+		expect(all).toContain("Queued");
+		expect(all).toContain("Broken");
+		expect(all).not.toContain("Sleeper");
+		expect(all).not.toContain("Gone");
+	});
+
+	test("the row view hides them too", () => {
+		const rows = renderAgentMap(liveOpts({ width: 90, height: 30 }));
+		expect(rows.map((r) => r.agentId)).toEqual(["r", "run", "que", "err"]);
+		const all = texts(rows).join("\n");
+		expect(all).not.toContain("Sleeper");
+		expect(all).not.toContain("Gone");
+	});
+
+	test("an idle agent's slot is freed: the survivors re-space evenly", () => {
+		const withIdle = liveOpts({
+			agents: liveAgents().map((a) => (a.id === "idl" ? { ...a, status: "idle" as const } : a)),
+		});
+		const res = renderRoundMap(withIdle);
+		const ring = res.nodes.filter((n) => n.slot >= 0).sort((a, b) => a.slot - b.slot);
+		expect(ring.map((n) => n.slot)).toEqual([0, 1, 2]); // no hole at slot 3
+		expect(ring.map((n) => n.agentId)).toEqual(["run", "que", "err"]);
+		// three faces are spread around the ring, not bunched at slot 3
+		const xs = ring.map((n) => n.x);
+		const ys = ring.map((n) => n.y);
+		expect(Math.max(...xs) - Math.min(...xs)).toBeGreaterThan(6);
+		expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(2);
+	});
+
+	test("an idle but SELECTED agent stays visible", () => {
+		const res = renderRoundMap(liveOpts({ selectedAgentId: "idl" }));
+		expect(res.fallback).toBe(false);
+		// TO + 3 live + the selected idle one
+		expect(res.nodes.filter((n) => n.slot >= 0).length).toBe(4);
+		const sleeper = res.nodes.find((n) => n.agentId === "idl")!;
+		expect(sleeper).toBeDefined();
+		expect(sleeper.selected).toBe(true);
+		expect(sleeper.status).toBe("idle");
+		expect(res.lines.join("\n")).toContain("Sleeper");
+		expect(res.lines.join("")).toContain("○"); // its idle glyph
+		// and the same for the row view
+		const rows = renderAgentMap(liveOpts({ selectedAgentId: "idl" }));
+		expect(rows.some((r) => r.agentId === "idl")).toBe(true);
+		expect(rows.find((r) => r.agentId === "idl")!.selected).toBe(true);
+	});
+
+	test("a selected but CANCELLED agent is still hidden (cancelled wins)", () => {
+		const res = renderRoundMap(liveOpts({ selectedAgentId: "can" }));
+		expect(res.fallback).toBe(false);
+		expect(res.nodes.some((n) => n.agentId === "can")).toBe(false);
+		expect(res.lines.join("\n")).not.toContain("Gone");
+		const rows = renderAgentMap(liveOpts({ selectedAgentId: "can" }));
+		expect(rows.some((r) => r.agentId === "can")).toBe(false);
+	});
+
+	test("only ONE agent is rescued by selection (not every idle agent)", () => {
+		const agents = [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "i1", name: "Idle1", layer: 1, parentId: "r", status: "idle", createdAt: 10 }),
+			makeAgent({ id: "i2", name: "Idle2", layer: 1, parentId: "r", status: "idle", createdAt: 20 }),
+		];
+		const res = renderRoundMap(liveOpts({ agents, selectedAgentId: "i1" }));
+		expect(res.fallback).toBe(false);
+		const ring = res.nodes.filter((n) => n.slot >= 0);
+		expect(ring.length).toBe(1);
+		expect(ring[0]!.agentId).toBe("i1");
+		expect(res.lines.join("\n")).not.toContain("Idle2");
+	});
+
+	test("an idle agent becomes visible again when its status flips to running", () => {
+		const idle = renderRoundMap(liveOpts());
+		expect(idle.nodes.some((n) => n.agentId === "idl")).toBe(false);
+		expect(idle.lines.join("\n")).not.toContain("Sleeper");
+
+		const running = renderRoundMap(
+			liveOpts({
+				agents: liveAgents().map((a) => (a.id === "idl" ? { ...a, status: "running" as const } : a)),
+			}),
+		);
+		expect(running.fallback).toBe(false);
+		const sleeper = running.nodes.find((n) => n.agentId === "idl")!;
+		expect(sleeper).toBeDefined();
+		expect(sleeper.status).toBe("running");
+		expect(running.nodes.filter((n) => n.slot >= 0).length).toBe(4);
+		expect(faces(running.lines)).toBe(5); // TO + 4 ring agents
+		expect(running.lines.join("\n")).toContain("Sleeper");
+	});
+
+	test("the mix running + queued + error + idle + cancelled yields 3 ring agents", () => {
+		const res = renderRoundMap(liveOpts());
+		expect(res.nodes.filter((n) => n.slot >= 0).length).toBe(3);
+		// 4 faces total: TO outside, three inside
+		expect(faces(res.lines)).toBe(4);
+		expect(res.nodes.find((n) => n.agentId === "r")!.slot).toBe(-1);
+		// and the row view has 4 rows: TO + 3
+		const rows = renderAgentMap(liveOpts({ width: 90, height: 30 }));
+		expect(rows.length).toBe(4);
+	});
+
+	test("links to a hidden idle agent are dropped (no path, no dot, no wire)", () => {
+		const links = [
+			makeLink({ key: "r|run", aId: "r", bId: "run", aName: "TO", bName: "Runner", lastFrom: "a", preview: "go" }),
+			// both of these touch hidden agents (idle + cancelled)
+			makeLink({ key: "r|idl", aId: "r", bId: "idl", aName: "TO", bName: "Sleeper", lastFrom: "a", preview: "nap" }),
+			makeLink({
+				key: "run|idl",
+				aId: "run",
+				bId: "idl",
+				aName: "Runner",
+				bName: "Sleeper",
+				aLayer: 1,
+				bLayer: 1,
+				lastFrom: "b",
+				preview: "wake",
+			}),
+			makeLink({
+				key: "que|can",
+				aId: "que",
+				bId: "can",
+				aName: "Queued",
+				bName: "Gone",
+				aLayer: 1,
+				bLayer: 1,
+				lastFrom: "a",
+				preview: "bye",
+			}),
+			makeLink({
+				key: "run|err",
+				aId: "run",
+				bId: "err",
+				aName: "Runner",
+				bName: "Broken",
+				aLayer: 1,
+				bLayer: 1,
+				lastFrom: "a",
+				preview: "retry",
+			}),
+		];
+		const res = renderRoundMap(liveOpts({ links }));
+		expect(res.fallback).toBe(false);
+		// only the two links between visible agents are drawn
+		const dots = res.lines.join("").split("●").length - 1;
+		expect(dots).toBe(2);
+		const rows = renderAgentMap(liveOpts({ width: 90, height: 30, links }));
+		expect(mapLinkCount(rows)).toBe(2);
+		const all = texts(rows).join("\n");
+		expect(all).not.toContain("Sleeper");
+		expect(all).not.toContain("Gone");
+		expect(all).not.toContain("nap");
+		expect(all).not.toContain("wake");
+	});
+
+	test("a link to a selected idle agent is drawn again", () => {
+		const links = [
+			makeLink({ key: "r|idl", aId: "r", bId: "idl", aName: "TO", bName: "Sleeper", lastFrom: "a", preview: "nap" }),
+		];
+		const rows = renderAgentMap(liveOpts({ width: 90, height: 30, links, selectedAgentId: "idl" }));
+		expect(mapLinkCount(rows)).toBe(1);
+		expect(texts(rows).join("\n")).toContain("Sleeper");
+	});
+
+	test("TO stays visible even when idle (the map never blanks because of TO)", () => {
+		const agents = liveAgents().map((a) => (a.id === "r" ? { ...a, status: "idle" as const } : a));
+		const res = renderRoundMap(liveOpts({ agents }));
+		expect(res.fallback).toBe(false);
+		const to = res.nodes.find((n) => n.agentId === "r")!;
+		expect(to.slot).toBe(-1);
+		expect(to.status).toBe("idle");
+		expect(res.lines[to.y + 1]!.slice(to.x, to.x + 5)).toBe(ROBOT);
+		expect(res.nodes.filter((n) => n.slot >= 0).length).toBe(3);
+	});
+
+	test("only TO left after filtering -> fallback (round) / TO-only row view", () => {
+		const agents = [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "i1", name: "Idle1", layer: 1, parentId: "r", status: "idle", createdAt: 10 }),
+			makeAgent({ id: "c1", name: "Gone", layer: 1, parentId: "r", status: "cancelled", createdAt: 20 }),
+		];
+		const res = renderRoundMap(liveOpts({ agents }));
+		expect(res.fallback).toBe(true);
+		expect(res.nodes).toEqual([]);
+		expect(res.lines.length).toBe(22);
+		const rows = renderAgentMap(liveOpts({ agents }));
+		expect(rows.length).toBe(1);
+		expect(rows[0]!.agentId).toBe("r");
+	});
+
+	test("hiding idle agents keeps the canvas invariants at every size", () => {
+		for (const width of [30, 40, 60]) {
+			for (const height of [10, 16, 22]) {
+				const res = renderRoundMap(liveOpts({ width, height }));
+				expect(res.lines.length).toBe(height);
+				for (const line of res.lines) expect(plainWidth(line)).toBe(width);
+			}
 		}
 	});
 });

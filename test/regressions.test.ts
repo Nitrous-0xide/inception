@@ -654,19 +654,77 @@ describe("renderFrame sanity", () => {
 			slots: { running: 2, max: 5, queued: 0, totalAgents: 2, sessions: 1 },
 		};
 		const state = createClientState(snapshot);
-		const frame = renderFrame(state, 120, 40);
-		const plain = stripAnsi(frame);
-		expect(plain).toContain("[L0]");
-		expect(plain).toContain("[L1]");
-		expect(plain).toContain("⇄");
-		// The active link is drawn INLINE on the sender's (TO) AGENT MAP row: a
-		// connector of `═` runs holding exactly one animated `●` and one `⇄`,
-		// then a space, then the peer's name. The dot walks the wire with
-		// `state.tick`, so only `●`/`⇄`/the peer label are stable.
-		expect(plain).toMatch(/[●⇄][═●⇄]* +Scout\b/);
-		const linkLine = plain.split("\n").find((line) => line.includes("⇄"))!;
+
+		// The AGENT MAP has two renderers. A wide frame gets the ROUND-MAP CANVAS
+		// (a ring of robot faces, dotted `·` paths, an animated `●` per link, no
+		// layer chips and no `⇄`); a narrow frame falls back to the ROW view, which
+		// carries the `[Lx]` chips and an inline `═` connector with `⇄`. Both must
+		// surface the active TO -> Scout link, so assert each where it is drawn.
+		const mapBody = (frame: string): string[] => {
+			const lines = stripAnsi(frame).split("\n");
+			const header = lines.findIndex((line) => line.includes("AGENT MAP"));
+			const round = lines.findIndex((line) => line.includes("ROUND TABLE"));
+			const col = lines[header]!.indexOf("│");
+			expect(header).toBeGreaterThanOrEqual(0);
+			expect(round).toBeGreaterThan(header);
+			return lines.slice(header + 1, round).map((line) => line.slice(col + 1));
+		};
+
+		// ---- 1. default size (120x40): the round-map canvas ----------------
+		const canvasFrame = stripAnsi(renderFrame(state, 120, 40));
+		expect(canvasFrame).toContain("[L0]");
+		expect(canvasFrame).toContain("[L1]");
+		const body = mapBody(renderFrame(state, 120, 40));
+		const canvas = body.join("\n");
+		// A robot face per agent, inside a drawn ring.
+		expect(canvas).toContain("│o_o│");
+		expect(canvas).toContain("╭");
+		expect(canvas).toContain("╰");
+		expect(canvas).toContain("─");
+		expect(canvas).toContain("│");
+		// The dotted path of the TO -> Scout link…
+		expect(canvas).toContain("·");
+		// …and its ONE animated dot sitting on (i.e. adjacent to) that path: the
+		// dot must never land on a robot face, a label or the TO block, so a dot
+		// with no path neighbour anywhere around it means the link is not drawn.
+		const dots: Array<{ row: number; col: number }> = [];
+		body.forEach((line, row) => {
+			for (let col = 0; col < line.length; col++) if (line[col] === "●") dots.push({ row, col });
+		});
+		expect(dots.length).toBe(1);
+		const cell = (row: number, col: number): string => body[row]?.[col] ?? " ";
+		const onPath = dots.some(
+			({ row, col }) =>
+				cell(row, col - 1) === "·" ||
+				cell(row, col + 1) === "·" ||
+				cell(row - 1, col) === "·" ||
+				cell(row + 1, col) === "·",
+		);
+		expect(onPath).toBe(true);
+		// The canvas is the primary renderer at this size: no row-view connector.
+		expect(canvas).not.toContain("⇄");
+
+		// ---- 2. narrow frame: the row fallback with chips and ⇄ ------------
+		const rowFrame = stripAnsi(renderFrame(state, 80, 24));
+		expect(rowFrame).toContain("[L0]");
+		expect(rowFrame).toContain("[L1]");
+		expect(rowFrame).toContain("⇄");
+		// The active link is drawn INLINE on the sender's (TO) row: a connector of
+		// `═` runs holding exactly one animated `●` and one `⇄`, then a space, then
+		// the peer's name. The dot walks the wire with `state.tick`, so only
+		// `●`/`⇄`/the peer label are stable.
+		expect(rowFrame).toMatch(/[●⇄][═●⇄]* +Scout\b/);
+		// The connector hangs under its SENDER's node row (at 80x24 the node row
+		// has no columns left for the wire, so the link gets its own row directly
+		// below TO); the peer name follows the `⇄` on the connector row.
+		const rowPane = mapBody(renderFrame(state, 80, 24));
+		const linkRow = rowPane.findIndex((line) => line.includes("═"));
+		expect(linkRow).toBeGreaterThan(0);
+		expect(rowPane[linkRow - 1]).toContain("[L0] TO");
+		const linkLine = rowPane[linkRow]!;
 		expect(linkLine).toContain("●");
-		expect(linkLine).toContain("TO");
+		expect(linkLine).toContain("⇄");
+		expect(linkLine).toContain("Scout");
 		expect(linkLine.indexOf("Scout")).toBeGreaterThan(linkLine.indexOf("⇄"));
 	});
 });

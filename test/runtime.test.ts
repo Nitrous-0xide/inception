@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InceptionRuntime } from "../src/runtime";
@@ -524,7 +524,7 @@ describe("spawning agents", () => {
 
 		// Worker got its task as first user message and result was logged.
 		const workerCall = fake.calls.find((c) => c.agentName === "worker")!;
-		expect(workerCall.messages.some((m) => m.role === "user" && m.content.includes("You are worker, a layer 1 agent"))).toBe(true);
+		expect(workerCall.messages.some((m) => m.role === "user" && (m as { content: string }).content.includes("You are worker, a layer 1 agent"))).toBe(true);
 		expect(logsOf(rt, sid, worker.id).some((l) => l.type === "assistant" && l.text === "WORK_DONE")).toBe(true);
 
 		// Auto-notification wire + inbox message + log on TO.
@@ -2363,4 +2363,538 @@ describe("messaging caps", () => {
 		await rt.cancelAgent(sid, "sinkB");
 		await waitFor(() => (rt.getSlots().running === 0 ? true : null), { label: "sinks cancelled" });
 	}, 15000);
+});
+
+// ===========================================================================
+// 11. Round-table cleanup (clearWire)
+// ===========================================================================
+
+describe("clearWire", () => {
+	test("empties session.wire, returns the removed count, and the next snapshot has an empty wire", async () => {
+		const fake = new FakeChat();
+		// alpha tells beta something, beta answers, both auto-notify TO => wire traffic.
+		let alphaDone = false;
+		let betaDone = false;
+		let toSpawned = false;
+		fake.on("TO", (ctx) => {
+			if (!toSpawned && ctx.text.includes("WIRE_SETUP")) {
+				toSpawned = true;
+				return toolStep([
+					["spawn_agent", { name: "alpha", task: "alpha task" }],
+					["spawn_agent", { name: "beta", task: "beta task" }],
+				]);
+			}
+			return res("");
+		});
+		fake.on("alpha", (ctx) => {
+			if (!alphaDone && ctx.text.includes("alpha task")) {
+				alphaDone = true;
+				return toolStep([["send_message", { to: "beta", message: "ALPHA_TO_BETA" }]]);
+			}
+			return res("");
+		});
+		fake.on("beta", (ctx) => {
+			if (!betaDone && ctx.text.includes("ALPHA_TO_BETA")) {
+				betaDone = true;
+				return toolStep([["send_message", { to: "alpha", message: "BETA_TO_ALPHA" }]]);
+			}
+			return res("");
+		});
+
+		const rt = newRuntime(fake, { persist: false });
+		const events: RuntimeEvent[] = [];
+		rt.onEvent((ev) => events.push(ev));
+
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		await rt.prompt(sid, "WIRE_SETUP");
+
+		await waitFor(
+			() => {
+				const sn = snap(rt, sid);
+				return sn.agents.length === 3 &&
+					sn.wire.some((w) => w.preview.includes("ALPHA_TO_BETA")) &&
+					sn.wire.some((w) => w.preview.includes("BETA_TO_ALPHA")) &&
+					rt.getSlots().running === 0
+					? sn
+					: null;
+			},
+			{ label: "wire has traffic and runtime is quiet" },
+		);
+		await waitFor(
+			() => {
+				const sn = snap(rt, sid);
+				return sn.agents.every((a) => a.status === "idle") ? sn : null;
+			},
+			{ label: "all agents idle" },
+		);
+		await waitForQuiet(rt);
+
+		// The wire holds only messages visible in the snapshot (attachSnapshot caps at 200);
+		// build the session small enough that cleared === snapshot wire length.
+		const before = snap(rt, sid).wire.length;
+		expect(before).toBeGreaterThan(0);
+
+		events.length = 0;
+		// NOTE: the result variable must not be called `res` — that would shadow the
+		// `res()` fake-chat reply helper used by the handlers above in this scope.
+		const cleared = await rt.clearWire(sid);
+		expect(cleared.ok).toBe(true);
+		expect(cleared.cleared).toBe(before);
+		expect(cleared.cleared).toBeGreaterThan(0);
+
+		// A following snapshot reports an empty wire.
+		expect(snap(rt, sid).wire).toEqual([]);
+
+		// Clearing an empty wire is a safe no-op.
+		const again = await rt.clearWire(sid);
+		expect(again).toEqual({ ok: true, cleared: 0 });
+
+		// Unknown session is reported (not thrown).
+		const missing = await rt.clearWire("nope");
+		expect(missing.ok).toBe(false);
+		expect(missing.cleared).toBe(0);
+
+		// Clients are told to refresh: session.update + notice + slots.
+		expect(events.some((e) => e.event === "session.update" && e.sessionId === sid)).toBe(true);
+		expect(
+			events.some((e) => e.event === "notice" && e.sessionId === sid && /cleared/i.test(e.data.text)),
+		).toBe(true);
+
+		// Only the wire was cleared: agents and their logs are untouched.
+		const after = snap(rt, sid);
+		expect(after.agents.length).toBe(3);
+		expect(after.agents.every((a) => (after.logs[a.id] ?? []).length > 0)).toBe(true);
+		await waitForQuiet(rt);
+	}, 15000);
+});
+
+// ===========================================================================
+// 12. dismiss_agent (cancel_agent with { dismiss: true })
+// ===========================================================================
+
+describe("cancel_agent with dismiss", () => {
+	test("dismiss marks a descendant cancelled with cancelReason 'dismissed' and logs 'Dismissed by'", async () => {
+		const fake = new FakeChat();
+		let toStage = 0;
+		let workerStarted = false;
+		fake.on("TO", (ctx) => {
+			if (ctx.text.includes("DISMISS_SETUP") && toStage === 0) {
+				toStage = 1;
+				return toolStep([["spawn_agent", { name: "worker", task: "worker task" }]]);
+			}
+			if (ctx.text.includes("DISMISS_NOW") && toStage === 1) {
+				toStage = 2;
+				return toolStep([["cancel_agent", { target: "worker", dismiss: true }]]);
+			}
+			return res("");
+		});
+		fake.on("worker", (ctx) => {
+			workerStarted = true;
+			return blockUntilAbort(ctx.opts.signal);
+		});
+
+		const rt = newRuntime(fake, { persist: false });
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		const rootId = s.session.rootAgentId;
+		await rt.prompt(sid, "DISMISS_SETUP");
+
+		await waitFor(
+			() => {
+				const w = agentOf(rt, sid, "worker");
+				return workerStarted && w?.status === "running" && agentOf(rt, sid, "TO")?.status === "idle"
+					? true
+					: null;
+			},
+			{ label: "worker running" },
+		);
+
+		await rt.prompt(sid, "DISMISS_NOW");
+		await waitFor(
+			() => {
+				const pairs = toolPairs(logsOf(rt, sid, rootId));
+				const p = findPair(pairs, "cancel_agent", '"dismiss":true');
+				return p ? p : null;
+			},
+			{ label: "cancel_agent dismiss tool result" },
+		);
+
+		const pair = findPair(toolPairs(logsOf(rt, sid, rootId)), "cancel_agent", '"dismiss":true')!;
+		expect(pair.ok).toBe(true);
+		expect(pair.output).toContain("Dismissed 1 agent(s): worker.");
+
+		const worker = agentOf(rt, sid, "worker")!;
+		expect(worker.status).toBe("cancelled");
+		// `cancelReason` lives on the runtime-internal AgentState, not on AgentDef,
+		// so the observable evidence is the "Dismissed by" info log entry.
+		expect(
+			logsOf(rt, sid, worker.id).some((l) => l.type === "info" && l.text === "Dismissed by TO."),
+		).toBe(true);
+		expect(
+			logsOf(rt, sid, worker.id).some((l) => l.type === "info" && l.text.startsWith("Cancelled by")),
+		).toBe(false);
+		expect(worker.inboxCount).toBe(0);
+		await waitFor(() => (rt.getSlots().running === 0 ? true : null), { label: "slot released" });
+		await waitForQuiet(rt);
+	}, 15000);
+
+	test("plain cancel_agent (no dismiss flag) keeps the original wording, and non-descendants are rejected", async () => {
+		const fake = new FakeChat();
+		let toStage = 0;
+		let workerStarted = false;
+		let otherStarted = false;
+		let cousinStarted = false;
+		fake.on("TO", (ctx) => {
+			if (ctx.text.includes("PLAIN_SETUP") && toStage === 0) {
+				toStage = 1;
+				return toolStep([
+					["spawn_agent", { name: "parentx", task: "parentx task" }],
+					["spawn_agent", { name: "other", task: "other task" }],
+					["spawn_agent", { name: "cousin", task: "cousin task" }],
+				]);
+			}
+			if (ctx.text.includes("PLAIN_CANCEL") && toStage === 1) {
+				toStage = 2;
+				return toolStep([
+					["cancel_agent", { target: "workerx" }],
+					["send_message", { to: "other", message: "YOU_ARE_L1" }],
+				]);
+			}
+			return res("");
+		});
+		let parentxSpawned = false;
+		fake.on("parentx", (ctx) => {
+			if (!parentxSpawned && ctx.text.includes("parentx task")) {
+				parentxSpawned = true;
+				return toolStep([["spawn_agent", { name: "workerx", task: "workerx task" }]]);
+			}
+			return res("");
+		});
+		fake.on("workerx", (ctx) => {
+			workerStarted = true;
+			return blockUntilAbort(ctx.opts.signal);
+		});
+		// `other` (a layer-1 sibling of parentx) tries to cancel + dismiss a
+		// non-descendant; both attempts must fail with the existing error style.
+		let otherStage = 0;
+		fake.on("other", (ctx) => {
+			otherStarted = true;
+			if (otherStage === 0 && ctx.text.includes("YOU_ARE_L1")) {
+				otherStage = 1;
+				return toolStep([
+					["cancel_agent", { target: "workerx" }],
+					["cancel_agent", { target: "workerx", dismiss: true }],
+				]);
+			}
+			return res("");
+		});
+		fake.on("cousin", (ctx) => {
+			cousinStarted = true;
+			return res("");
+		});
+
+		const rt = newRuntime(fake, { persist: false });
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		const rootId = s.session.rootAgentId;
+		await rt.prompt(sid, "PLAIN_SETUP");
+
+		await waitFor(
+			() => {
+				const sn = snap(rt, sid);
+				return sn.agents.length === 5 &&
+					workerStarted &&
+					otherStarted &&
+					cousinStarted &&
+					sn.agents.every((a) => a.status === "idle" || a.name === "workerx" || a.name === "TO") &&
+					agentOf(rt, sid, "TO")?.status === "idle"
+					? sn
+					: null;
+			},
+			{ label: "tree built" },
+		);
+		// NOTE: no waitForQuiet() here — `workerx` blocks until aborted, so the
+		// runtime is only quiet again after the cancel below.
+		expect(agentOf(rt, sid, "workerx")?.status).toBe("running");
+
+		// Plain cancel (no dismiss flag): original wording, byte-identical behaviour.
+		await rt.prompt(sid, "PLAIN_CANCEL");
+		await waitFor(
+			() => {
+				const p = findPair(toolPairs(logsOf(rt, sid, rootId)), "cancel_agent", '"target":"workerx"');
+				return p ? p : null;
+			},
+			{ label: "plain cancel_agent result" },
+		);
+		const plain = findPair(toolPairs(logsOf(rt, sid, rootId)), "cancel_agent", '"target":"workerx"')!;
+		expect(plain.ok).toBe(true);
+		expect(plain.output).toContain("Cancelled 1 agent(s): workerx.");
+		expect(plain.output).not.toContain("Dismissed");
+
+		const worker = agentOf(rt, sid, "workerx")!;
+		expect(worker.status).toBe("cancelled");
+		expect(
+			logsOf(rt, sid, worker.id).some((l) => l.type === "info" && l.text === "Cancelled by TO."),
+		).toBe(true);
+		expect(
+			logsOf(rt, sid, worker.id).some((l) => l.type === "info" && l.text.startsWith("Dismissed")),
+		).toBe(false);
+		await waitFor(
+			() => (rt.getSlots().running === 0 ? true : null),
+			{ label: "workerx slot released" },
+		);
+
+		// Non-descendant attempts from a layer-1 sibling: both plain and dismiss are
+		// rejected with the existing cancel_agent error style.
+		const otherId = agentOf(rt, sid, "other")!.id;
+		await rt.prompt(sid, "YOU_ARE_L1");
+		await waitFor(
+			() => {
+				const pairs = toolPairs(logsOf(rt, sid, otherId)).filter((p) => p.name === "cancel_agent");
+				return pairs.length >= 2 ? pairs : null;
+			},
+			{ label: "other's two cancel_agent results" },
+		);
+		const otherPairs = toolPairs(logsOf(rt, sid, otherId)).filter((p) => p.name === "cancel_agent");
+		const nonDescPlain = otherPairs[0];
+		const nonDescDismiss = otherPairs[1];
+		expect(nonDescPlain.ok).toBe(false);
+		expect(nonDescPlain.output).toContain("cancel_agent: you can only cancel your own descendant agents.");
+		expect(nonDescDismiss.ok).toBe(false);
+		expect(nonDescDismiss.output).toContain("cancel_agent: you can only cancel your own descendant agents.");
+		// workerx was already cancelled by TO, and the rejections did not change it.
+		expect(agentOf(rt, sid, "workerx")?.status).toBe("cancelled");
+		await waitForQuiet(rt);
+	}, 20000);
+});
+
+// ===========================================================================
+// Image attachments on user prompts
+// ===========================================================================
+
+// Smallest valid 1x1 PNG (67 bytes) — real image bytes for the data URL.
+const PNG_1X1_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/** Write a real (tiny) PNG into the temp home and return its path. */
+function makePng(name = "shot.png"): string {
+	const p = join(testHome, name);
+	writeFileSync(p, Buffer.from(PNG_1X1_BASE64, "base64"));
+	return p;
+}
+
+describe("image attachments", () => {
+	test("prompt with an image sends array content with a data URL part and the text part", async () => {
+		const fake = new FakeChat();
+		fake.on("TO", () => res("got the image"));
+		const rt = newRuntime(fake, { persist: false });
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		const rootId = s.session.rootAgentId;
+		const png = makePng();
+
+		const p = await rt.prompt(sid, "what is in this picture?", [png]);
+		expect(p).toEqual({ ok: true });
+
+		await waitFor(
+			() => {
+				const to = agentOf(rt, sid, "TO");
+				return to && to.status === "idle" && to.result === "got the image" && rt.getSlots().running === 0
+					? to
+					: null;
+			},
+			{ label: "TO responded to the image prompt" },
+		);
+
+		expect(fake.calls.length).toBe(1);
+		const userMsg = fake.calls[0].messages.find((m) => m.role === "user") as
+			| { role: "user"; content: unknown }
+			| undefined;
+		expect(userMsg).toBeTruthy();
+		expect(Array.isArray(userMsg!.content)).toBe(true);
+		const parts = userMsg!.content as Array<any>;
+		expect(parts.length).toBe(2);
+		expect(parts[0]).toEqual({ type: "text", text: "what is in this picture?" });
+		expect(parts[1].type).toBe("image_url");
+		expect(parts[1].image_url.url).toBe("data:image/png;base64," + PNG_1X1_BASE64);
+
+		// The user log entry carries the attached image paths for the TUI.
+		const logs = logsOf(rt, sid, rootId);
+		const userLog = logs.find((l) => l.type === "user")!;
+		expect(userLog.text).toBe("what is in this picture?");
+		expect(userLog.images).toEqual([png]);
+	});
+
+	test("prompt without images keeps the content a plain string and the log entry imageless", async () => {
+		const fake = new FakeChat();
+		fake.on("TO", () => res("plain"));
+		const rt = newRuntime(fake, { persist: false });
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		const rootId = s.session.rootAgentId;
+
+		expect(await rt.prompt(sid, "just text")).toEqual({ ok: true });
+		await waitFor(
+			() => {
+				const to = agentOf(rt, sid, "TO");
+				return to && to.status === "idle" && rt.getSlots().running === 0 ? to : null;
+			},
+			{ label: "TO answered the text-only prompt" },
+		);
+
+		const userMsg = fake.calls[0].messages.find((m) => m.role === "user") as
+			| { role: "user"; content: unknown }
+			| undefined;
+		expect(userMsg!.content).toBe("just text");
+
+		const userLog = logsOf(rt, sid, rootId).find((l) => l.type === "user")!;
+		expect(userLog.text).toBe("just text");
+		expect(userLog.images).toBeUndefined();
+
+		// An empty prompt is still rejected when no images are attached.
+		const empty = await rt.prompt(sid, "   ");
+		expect(empty).toEqual({ ok: false, error: "Message cannot be empty" });
+	});
+
+	test("rejects a missing file, a non-image extension, a directory and an oversized image", async () => {
+		const rt = newRuntime(new FakeChat(), { persist: false });
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		const rootId = s.session.rootAgentId;
+
+		// Missing file.
+		const missing = await rt.prompt(sid, "look", [join(testHome, "nope.png")]);
+		expect(missing.ok).toBe(false);
+		expect(missing.error).toContain("Image not found");
+		expect(missing.error).toContain("nope.png");
+
+		// Unsupported extension.
+		const txt = join(testHome, "notes.txt");
+		writeFileSync(txt, "hello");
+		const badExt = await rt.prompt(sid, "look", [txt]);
+		expect(badExt.ok).toBe(false);
+		expect(badExt.error).toContain("Unsupported image type");
+		expect(badExt.error).toContain("notes.txt");
+
+		// A directory that happens to end in .png is not a regular file.
+		const dirPng = join(testHome, "adir.png");
+		mkdirSync(dirPng);
+		const notFile = await rt.prompt(sid, "look", [dirPng]);
+		expect(notFile.ok).toBe(false);
+		expect(notFile.error).toContain("Not a regular file");
+
+		// Over 5 MB.
+		const big = join(testHome, "big.png");
+		writeFileSync(big, Buffer.alloc(5 * 1024 * 1024 + 1));
+		const tooBig = await rt.prompt(sid, "look", [big]);
+		expect(tooBig.ok).toBe(false);
+		expect(tooBig.error).toContain("Image too large (max 5 MB)");
+		expect(tooBig.error).toContain("big.png");
+
+		// A rejected prompt queued nothing.
+		expect(rt.getSlots().running).toBe(0);
+		expect(logsOf(rt, sid, rootId).some((l) => l.type === "user")).toBe(false);
+	});
+
+	test("rejects more than 4 images per prompt but accepts 4", async () => {
+		const fake = new FakeChat();
+		fake.on("TO", () => res("four ok"));
+		const rt = newRuntime(fake, { persist: false });
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		const many = [1, 2, 3, 4, 5].map((i) => makePng("img" + i + ".png"));
+
+		const bad = await rt.prompt(sid, "too many", many);
+		expect(bad.ok).toBe(false);
+		expect(bad.error).toContain("Too many images");
+		expect(bad.error).toContain("5");
+
+		// Four is still fine.
+		const ok = await rt.prompt(sid, "four is fine", many.slice(0, 4));
+		expect(ok).toEqual({ ok: true });
+		await waitFor(() => (rt.getSlots().running === 0 ? true : null), { label: "four-image prompt drained" });
+		const parts = (fake.calls[0].messages.find((m) => m.role === "user") as any).content as Array<any>;
+		expect(Array.isArray(parts)).toBe(true);
+		expect(parts.filter((p) => p.type === "image_url").length).toBe(4);
+	});
+
+	test("empty text is allowed when an image is attached, and the image reaches the model", async () => {
+		const fake = new FakeChat();
+		fake.on("TO", () => res("saw it"));
+		const rt = newRuntime(fake, { persist: false });
+		const s = await rt.createSession({ cwd: testHome });
+		const sid = s.session.id;
+		const png = makePng("only.png");
+
+		const p = await rt.prompt(sid, "", [png]);
+		expect(p).toEqual({ ok: true });
+
+		await waitFor(
+			() => {
+				const to = agentOf(rt, sid, "TO");
+				return to && to.status === "idle" && to.result === "saw it" && rt.getSlots().running === 0 ? to : null;
+			},
+			{ label: "TO answered the image-only prompt" },
+		);
+
+		const userMsg = fake.calls[0].messages.find((m) => m.role === "user") as any;
+		const parts = userMsg.content as Array<any>;
+		expect(Array.isArray(parts)).toBe(true);
+		expect(parts.length).toBe(1);
+		expect(parts[0].type).toBe("image_url");
+		expect(parts[0].image_url.url.startsWith("data:image/png;base64,")).toBe(true);
+
+		// The log entry has the empty text and the image path.
+		const userLog = logsOf(rt, sid, s.session.rootAgentId).find((l) => l.type === "user")!;
+		expect(userLog.text).toBe("");
+		expect(userLog.images).toEqual([png]);
+	});
+
+	test("multimodal user messages survive a persist/reload round-trip", async () => {
+		const fake1 = new FakeChat();
+		fake1.on("TO", () => res("stored"));
+		const rt1 = newRuntime(fake1, { persist: true });
+		const s = await rt1.createSession({ cwd: testHome, title: "Images Persist" });
+		const sid = s.session.id;
+		const png = makePng("persist.png");
+		await rt1.prompt(sid, "keep this image", [png]);
+		await waitFor(
+			() => {
+				const to = agentOf(rt1, sid, "TO");
+				return to && to.status === "idle" && rt1.getSlots().running === 0 ? to : null;
+			},
+			{ label: "first runtime finished the image prompt" },
+		);
+		await rt1.flush();
+
+		// The persisted user message is an array of parts, not dropped.
+		const onDisk = JSON.parse(readFileSync(join(testHome, "sessions", sid + ".json"), "utf8"));
+		const rootOnDisk = onDisk.agents.find((a: any) => a.def.name === "TO");
+		expect(
+			rootOnDisk.messages.some(
+				(m: any) =>
+					m.role === "user" && Array.isArray(m.content) && m.content.some((p: any) => p.type === "image_url"),
+			),
+		).toBe(true);
+		await rt1.shutdown();
+
+		const fake2 = new FakeChat();
+		fake2.on("TO", () => res("after reload"));
+		const rt2 = newRuntime(fake2, { persist: true });
+		await rt2.prompt(sid, "and now text");
+		await waitFor(
+			() => {
+				const to = agentOf(rt2, sid, "TO");
+				return to && to.status === "idle" && rt2.getSlots().running === 0 ? to : null;
+			},
+			{ label: "restored runtime answered" },
+		);
+		// The restored conversation still carries the image part to the model.
+		const carried = fake2.calls[0].messages.find(
+			(m) => m.role === "user" && Array.isArray((m as any).content),
+		) as { content: Array<any> } | undefined;
+		expect(carried).toBeTruthy();
+		expect(carried!.content.some((p) => p.type === "image_url")).toBe(true);
+	});
 });

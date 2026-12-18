@@ -4,6 +4,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import {
 	DEFAULT_MAX_STEPS,
@@ -27,7 +28,7 @@ import {
 	type ProviderResolution,
 } from "./providers";
 import { Library, promptFileForLayer, composeSystemPrompt } from "./library";
-import { streamChat, parseToolArguments } from "./llm";
+import { buildUserContent, imageMimeFromPath, streamChat, parseToolArguments } from "./llm";
 import { Store, type PersistedAgent, type PersistedSession } from "./store";
 import {
 	baseToolDefs,
@@ -57,6 +58,7 @@ import type {
 	InceptionConfig,
 	InboxMessage,
 	LibraryTool,
+	LlmContentPart,
 	LlmMessage,
 	LogEntry,
 	LogType,
@@ -78,17 +80,23 @@ export interface RuntimeOptions {
 	home?: string;
 }
 
+/** One queued user prompt: the text plus any local image paths attached to it. */
+interface PendingUser {
+	text: string;
+	images?: string[];
+}
+
 interface AgentState {
 	def: AgentDef;
 	messages: LlmMessage[];
 	log: LogEntry[];
 	inbox: InboxMessage[];
-	pendingUser: string[];
+	pendingUser: PendingUser[];
 	pendingInput: number;
 	running: boolean;
 	abort: AbortController | null;
 	currentRun: Promise<void> | null;
-	cancelReason: "cancel" | "interrupt" | "shutdown" | null;
+	cancelReason: "cancel" | "interrupt" | "shutdown" | "dismissed" | null;
 	initialDone: boolean;
 	sentToParentThisRun: boolean;
 	messageTimes: number[];
@@ -118,6 +126,9 @@ const MAX_QUEUE = 500;
 const RATE_LIMIT_PER_MIN = 120;
 const MAX_LOG_ENTRIES = 1500;
 const MAX_WIRE = 300;
+/** Images are inlined as base64 data URLs, so keep the count and size small. */
+const MAX_IMAGES_PER_PROMPT = 4;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 function now(): number {
 	return Date.now();
@@ -133,8 +144,38 @@ function abortError(): Error {
 	return err;
 }
 
+/** True when a tool arg asks for the "dismiss" (remove-from-map) flavour of cancel. */
+function isDismissFlag(v: any): boolean {
+	if (v === true) return true;
+	if (typeof v === "string") {
+		const s = v.trim().toLowerCase();
+		return s === "true" || s === "1" || s === "yes" || s === "dismiss" || s === "dismissed";
+	}
+	return false;
+}
+
 function isAgentStatus(v: any): v is AgentStatus {
 	return v === "idle" || v === "running" || v === "queued" || v === "error" || v === "cancelled";
+}
+
+/** Keep only well-formed multimodal parts from a persisted user message. */
+function sanitizeContentParts(parts: unknown): LlmContentPart[] {
+	const out: LlmContentPart[] = [];
+	for (const p of Array.isArray(parts) ? parts : []) {
+		if (!p || typeof p !== "object") continue;
+		const part = p as any;
+		if (part.type === "text" && typeof part.text === "string") {
+			out.push({ type: "text", text: part.text });
+		} else if (part.type === "image_url" && typeof part.image_url?.url === "string") {
+			out.push({ type: "image_url", image_url: { url: part.image_url.url } });
+		}
+	}
+	return out;
+}
+
+function baseName(path: string): string {
+	const s = String(path ?? "");
+	return s.slice(Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\")) + 1) || s;
 }
 
 function clampLogText(type: LogType, text: string): string {
@@ -233,7 +274,16 @@ export class InceptionRuntime {
 
 	private logAgent(
 		agent: AgentState,
-		entry: { type: LogType; text: string; name?: string; args?: string; ok?: boolean; from?: string; to?: string },
+		entry: {
+			type: LogType;
+			text: string;
+			name?: string;
+			args?: string;
+			ok?: boolean;
+			from?: string;
+			to?: string;
+			images?: string[];
+		},
 	): LogEntry {
 		const full: LogEntry = {
 			id: `L${++this.logCounter}`,
@@ -246,6 +296,7 @@ export class InceptionRuntime {
 		if (entry.ok !== undefined) full.ok = entry.ok;
 		if (entry.from !== undefined) full.from = entry.from;
 		if (entry.to !== undefined) full.to = entry.to;
+		if (entry.images !== undefined && entry.images.length) full.images = entry.images;
 		agent.log.push(full);
 		if (agent.log.length > MAX_LOG_ENTRIES) {
 			agent.log.splice(0, agent.log.length - MAX_LOG_ENTRIES);
@@ -279,8 +330,15 @@ export class InceptionRuntime {
 		const cleaned: LlmMessage[] = [];
 		for (const m of Array.isArray(messages) ? messages : []) {
 			if (!m || typeof m !== "object") continue;
-			if (m.role === "user" && typeof m.content === "string") cleaned.push({ role: "user", content: m.content });
-			else if (m.role === "assistant") {
+			if (m.role === "user") {
+				if (typeof m.content === "string") cleaned.push({ role: "user", content: m.content });
+				else if (Array.isArray(m.content)) {
+					// Multimodal user message (text + image_url parts) — keep it, otherwise a
+					// restart silently drops the attached images.
+					const parts = sanitizeContentParts(m.content);
+					if (parts.length) cleaned.push({ role: "user", content: parts });
+				}
+			} else if (m.role === "assistant") {
 				const toolCalls = Array.isArray(m.tool_calls) ? m.tool_calls : undefined;
 				cleaned.push({
 					role: "assistant",
@@ -683,6 +741,42 @@ export class InceptionRuntime {
 		return out;
 	}
 
+	/**
+	 * RPC: "/cleanup" — clear the round-table (wire) history for a session.
+	 *
+	 * Empties `session.wire` (and nothing else: logs, agents and inboxes are
+	 * untouched) and returns how many wire messages were removed.
+	 *
+	 * Events emitted so connected clients refresh:
+	 *   - `{ event: "session.update", sessionId, data: { session } }`
+	 *   - `{ event: "notice", sessionId, data: { level: "info", text } }`
+	 *   - `{ event: "slots", data: SlotsInfo }`
+	 *
+	 * NOTE: `RuntimeEvent` (src/types.ts) has no variant that carries the wire,
+	 * so no existing event can reset a client's `state.wire` / `state.links`.
+	 * Clients must clear them locally on the `wire.clear` reply (and/or re-attach).
+	 * The clean long-term fix is a new `{ event: "wire.cleared"; sessionId; data: { cleared } }`
+	 * variant in types.ts.
+	 */
+	async clearWire(sessionId: string): Promise<{ ok: boolean; cleared: number }> {
+		const session = this.sessions.get(sessionId);
+		if (!session) return { ok: false, cleared: 0 };
+		const cleared = session.wire.length;
+		session.wire = [];
+		// talkingPeersForSession() is re-derived from session.wire on every call,
+		// so there is no cached talking-peer state to invalidate here.
+		session.def.updatedAt = now();
+		this.persist(sessionId);
+		this.emitSessionUpdate(sessionId);
+		this.emit({
+			event: "notice",
+			sessionId,
+			data: { level: "info", text: `Round table cleared (${cleared} message${cleared === 1 ? "" : "s"}).` },
+		});
+		this.emitSlots();
+		return { ok: true, cleared };
+	}
+
 	async deleteSession(sessionId: string): Promise<{ ok: boolean; error?: string }> {
 		const session = this.sessions.get(sessionId);
 		if (!session) return { ok: false, error: "Session not found" };
@@ -721,28 +815,93 @@ export class InceptionRuntime {
 	// User input
 	// -----------------------------------------------------------------------
 
-	async prompt(sessionId: string, text: string): Promise<{ ok: boolean; error?: string }> {
+	/**
+	 * Queue a user prompt for the session's root TO agent.
+	 *
+	 * `images` is an optional list of local image file paths (png/jpg/jpeg/gif/webp,
+	 * each <= 5 MB, at most 4 per prompt). They are validated here and inlined as
+	 * base64 data URLs into the multimodal user message when the agent drains its
+	 * pending input. With no images, `text` may not be empty — exactly as before.
+	 */
+	async prompt(
+		sessionId: string,
+		text: string,
+		images?: string[],
+	): Promise<{ ok: boolean; error?: string }> {
 		if (this.shuttingDown) return { ok: false, error: "Daemon is shutting down" };
 		const session = this.sessions.get(sessionId);
 		if (!session) return { ok: false, error: "Session not found" };
-		if (typeof text !== "string" || !text.trim()) return { ok: false, error: "Message cannot be empty" };
-		if (text.length > 64_000) return { ok: false, error: "Message too long (max 64000 chars)" };
+		const body = typeof text === "string" ? text : "";
+		const checked = this.validateImages(images, session.def.cwd);
+		if (!checked.ok) return { ok: false, error: checked.error };
+		const imagePaths = checked.images;
+		if (!body.trim() && imagePaths.length === 0) {
+			return { ok: false, error: "Message cannot be empty" };
+		}
+		if (body.length > 64_000) return { ok: false, error: "Message too long (max 64000 chars)" };
 		const root = this.agents.get(session.def.rootAgentId);
 		if (!root) return { ok: false, error: "Root TO agent missing" };
 
 		const ts = now();
 		const isFirstUserMessage = !root.log.some((l) => l.type === "user");
 		if (isFirstUserMessage && (session.def.title === "New session" || !session.def.title)) {
-			session.def.title = oneLine(text, 64) || "Session";
+			session.def.title = oneLine(body, 64) || (imagePaths.length ? `Image: ${baseName(imagePaths[0])}` : "Session");
 			this.emitSessionUpdate(sessionId);
 		}
 		session.def.updatedAt = ts;
-		this.logAgent(root, { type: "user", text, name: "user" });
-		root.pendingUser.push(text);
+		this.logAgent(root, {
+			type: "user",
+			text: body,
+			name: "user",
+			...(imagePaths.length ? { images: imagePaths } : {}),
+		});
+		root.pendingUser.push(imagePaths.length ? { text: body, images: imagePaths } : { text: body });
 		root.pendingInput += 1;
 		this.requestRun(root);
 		this.persist(sessionId);
 		return { ok: true };
+	}
+
+	/**
+	 * Validate the image paths attached to a prompt: at most 4, each an existing
+	 * regular file with an accepted extension and <= 5 MB. Returns the resolved
+	 * absolute paths so the model step later reads the same file the user meant.
+	 */
+	private validateImages(
+		images: string[] | undefined,
+		cwd: string,
+	): { ok: true; images: string[] } | { ok: false; error: string } {
+		if (images === undefined || images === null) return { ok: true, images: [] };
+		if (!Array.isArray(images)) return { ok: false, error: "images must be an array of file paths" };
+		if (images.length > MAX_IMAGES_PER_PROMPT) {
+			return {
+				ok: false,
+				error: `Too many images (max ${MAX_IMAGES_PER_PROMPT}): got ${images.length}`,
+			};
+		}
+		const out: string[] = [];
+		for (const raw of images) {
+			if (typeof raw !== "string" || !raw.trim()) return { ok: false, error: "Image path cannot be empty" };
+			const abs = resolvePath(cwd || process.cwd(), expandHomePath(raw.trim()));
+			if (!imageMimeFromPath(abs)) {
+				return {
+					ok: false,
+					error: `Unsupported image type (png, jpg, jpeg, gif, webp): ${raw}`,
+				};
+			}
+			let st: ReturnType<typeof statSync>;
+			try {
+				st = statSync(abs);
+			} catch {
+				return { ok: false, error: `Image not found: ${raw}` };
+			}
+			if (!st.isFile()) return { ok: false, error: `Not a regular file: ${raw}` };
+			if (st.size > MAX_IMAGE_BYTES) {
+				return { ok: false, error: `Image too large (max 5 MB): ${raw}` };
+			}
+			out.push(abs);
+		}
+		return { ok: true, images: out };
 	}
 
 	// -----------------------------------------------------------------------
@@ -944,11 +1103,38 @@ export class InceptionRuntime {
 		});
 	}
 
+	/**
+	 * Turn a queued user prompt into model-facing content: a plain string when no
+	 * images are attached (byte-identical to before), otherwise an array of
+	 * multimodal parts with the files inlined as base64 data URLs.
+	 */
+	private pendingUserContent(item: PendingUser): string | LlmContentPart[] {
+		const paths = Array.isArray(item.images) ? item.images : [];
+		if (!paths.length) return item.text;
+		const prepared: { path: string; dataUrl: string }[] = [];
+		for (const path of paths) {
+			const mime = imageMimeFromPath(path);
+			if (!mime) continue;
+			try {
+				const st = statSync(path);
+				if (!st.isFile() || st.size > MAX_IMAGE_BYTES) continue;
+				const buf = readFileSync(path);
+				if (!buf.length || buf.length > MAX_IMAGE_BYTES) continue;
+				prepared.push({ path, dataUrl: `data:${mime};base64,${buf.toString("base64")}` });
+			} catch {
+				// The file vanished or became unreadable between prompt() and now.
+				continue;
+			}
+		}
+		if (!prepared.length) return item.text;
+		return buildUserContent(item.text, prepared);
+	}
+
 	private drainPendingInputs(agent: AgentState): void {
 		if (agent.pendingUser.length) {
 			const items = agent.pendingUser.splice(0);
-			for (const text of items) {
-				agent.messages.push({ role: "user", content: text });
+			for (const item of items) {
+				agent.messages.push({ role: "user", content: this.pendingUserContent(item) });
 			}
 		}
 		if (agent.inbox.length) {
@@ -1631,11 +1817,53 @@ export class InceptionRuntime {
 			throw new Error("cancel_agent: you can only cancel your own descendant agents.");
 		}
 		const subtree = args?.subtree === true;
+		// `dismiss` (aliases: `retire`, `done`) marks the agent as removed from the
+		// agent map instead of a plain cancel: same lifecycle, different wording
+		// and cancelReason = "dismissed" so the map can hide it permanently.
+		if (isDismissFlag(args?.dismiss) || isDismissFlag(args?.retire) || isDismissFlag(args?.done)) {
+			return this.dismissSubtreeTool(target, subtree, agent.def.name);
+		}
 		const cancelled = this.cancelSubtree(target, subtree, agent.def.name);
 		return `Cancelled ${cancelled.length} agent(s): ${cancelled.join(", ")}.`;
 	}
 
-	private cancelSubtree(target: AgentState, subtree: boolean, byName: string): string[] {
+	/**
+	 * Tool handler for the dismiss path of `cancel_agent`
+	 * (`{ target, dismiss: true }` / `retire` / `done`). Mirrors cancelSubtree
+	 * but tags the agents with cancelReason = "dismissed" so that the agent map
+	 * (render.ts / mapview.ts) can permanently hide finished agents.
+	 */
+	private handleDismissAgentTool(agent: AgentState, args: any): string {
+		const ref = String(args.target ?? "").trim();
+		if (!ref) throw new Error("cancel_agent: 'target' is required.");
+		const session = this.sessions.get(agent.def.sessionId);
+		if (!session) throw new Error("Session not found");
+		const target = this.resolveAgent(ref, session.def.id);
+		if (!target) throw new Error(`cancel_agent: agent "${ref}" not found.`);
+		if (target.def.sessionId !== session.def.id) {
+			throw new Error("cancel_agent: you can only cancel agents in your own session subtree.");
+		}
+		if (target.def.id === agent.def.id) {
+			throw new Error("cancel_agent: you cannot cancel yourself; finish your turn instead.");
+		}
+		if (!isDescendant(this.sessionAgents(session.def.id), target.def.id, agent.def.id)) {
+			throw new Error("cancel_agent: you can only cancel your own descendant agents.");
+		}
+		const subtree = args?.subtree === true;
+		return this.dismissSubtreeTool(target, subtree, agent.def.name);
+	}
+
+	private dismissSubtreeTool(target: AgentState, subtree: boolean, byName: string): string {
+		const dismissed = this.cancelSubtree(target, subtree, byName, "dismissed");
+		return `Dismissed ${dismissed.length} agent(s): ${dismissed.join(", ")}.`;
+	}
+
+	private cancelSubtree(
+		target: AgentState,
+		subtree: boolean,
+		byName: string,
+		mode: "cancel" | "dismissed" = "cancel",
+	): string[] {
 		const list: AgentState[] = [target];
 		if (subtree && this.sessions.has(target.def.sessionId)) {
 			const defs = this.sessionAgents(target.def.sessionId);
@@ -1649,11 +1877,14 @@ export class InceptionRuntime {
 			if (a.def.status === "cancelled") continue;
 			a.def.status = "cancelled";
 			a.def.updatedAt = now();
-			a.cancelReason = "cancel";
+			a.cancelReason = mode;
 			this.queue = this.queue.filter((id) => id !== a.def.id);
 			a.inbox = [];
 			a.pendingUser = [];
-			this.logAgent(a, { type: "info", text: `Cancelled by ${byName}.` });
+			this.logAgent(a, {
+				type: "info",
+				text: mode === "dismissed" ? `Dismissed by ${byName}.` : `Cancelled by ${byName}.`,
+			});
 			this.emitUpdate(a);
 			try {
 				a.abort?.abort();

@@ -7,7 +7,14 @@
  */
 
 import { resolveChatEndpoint } from "./config";
-import type { ChatFn, ChatOptions, ChatResult, ChatUsage, ToolCall } from "./types";
+import type {
+  ChatFn,
+  ChatOptions,
+  ChatResult,
+  ChatUsage,
+  LlmContentPart,
+  ToolCall,
+} from "./types";
 
 const MAX_ATTEMPTS = 4;
 const RETRY_BASE_MS = 200;
@@ -476,6 +483,14 @@ async function parseResponse(res: Response, opts: ChatOptions, acc: ChatAccumula
 // Public API
 // ---------------------------------------------------------------------------
 
+/**
+ * Build the JSON body for /chat/completions.
+ *
+ * `opts.messages` is passed through untouched, so a message whose `content` is
+ * an array of multimodal parts (text + image_url, see `buildUserContent`)
+ * reaches the wire verbatim, while plain string content keeps serializing as
+ * `"content": "..."`.
+ */
 function buildRequestBody(opts: ChatOptions): Record<string, any> {
   const body: Record<string, any> = {
     model: opts.model,
@@ -588,6 +603,69 @@ export const streamChat: ChatFn = async (opts: ChatOptions): Promise<ChatResult>
 
   throw lastError ?? new Error("LLM request failed after maximum retries");
 };
+
+// ---------------------------------------------------------------------------
+// Multimodal content helpers (images in user messages)
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the `content` for a user message, carrying text plus images as data
+ * URLs (OpenAI multimodal shape).
+ *
+ * No images (or an empty list) returns the plain `text` string, so text-only
+ * messages serialize exactly as before. With images the result is an array:
+ * the text part first (omitted when `text` is empty), then one `image_url`
+ * part per image, in order.
+ *
+ * Reading the file into a data URL happens in the runtime — this only takes
+ * already-prepared data URLs.
+ */
+export function buildUserContent(
+  text: string,
+  images?: { path: string; dataUrl: string }[],
+): string | LlmContentPart[] {
+  const list = Array.isArray(images) ? images : [];
+  if (list.length === 0) return text;
+  const parts: LlmContentPart[] = [];
+  if (text) parts.push({ type: "text", text });
+  for (const image of list) {
+    parts.push({ type: "image_url", image_url: { url: image.dataUrl } });
+  }
+  return parts;
+}
+
+/** `data:image/<mime>;base64,<payload>` — the shape buildUserContent expects. */
+const IMAGE_DATA_URL_RE = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*;base64,[a-z0-9+/=\s]+$/i;
+
+/** True when `s` is a base64 image data URL (e.g. `data:image/png;base64,iVBOR…`). */
+export function isImageDataUrl(s: string): boolean {
+  if (typeof s !== "string") return false;
+  return IMAGE_DATA_URL_RE.test(s.trim());
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
+/**
+ * MIME type for an image file path, or null when the extension is not one of
+ * the supported image types (png, jpg/jpeg, gif, webp — case-insensitive).
+ */
+export function imageMimeFromPath(path: string): string | null {
+  if (typeof path !== "string") return null;
+  const clean = path.trim().replace(/[?#].*$/, "");
+  // Only look at the basename so directory names with dots don't confuse us.
+  const base = clean.slice(Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\")) + 1);
+  const dot = base.lastIndexOf(".");
+  // A leading dot (".png") is a dotfile without an extension, not an image name.
+  if (dot <= 0) return null;
+  const ext = base.slice(dot + 1).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(IMAGE_MIME_BY_EXT, ext) ? IMAGE_MIME_BY_EXT[ext] : null;
+}
 
 // ---------------------------------------------------------------------------
 // Tool argument parsing

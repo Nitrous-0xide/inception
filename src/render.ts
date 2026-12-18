@@ -45,6 +45,7 @@ import type {
 import {
 	ANSI,
 	bg,
+	charWidth,
 	fg,
 	formatShortClock,
 	oneLine,
@@ -57,7 +58,14 @@ import {
 } from "./format";
 import { statusGlyph, statusLabel } from "./tree";
 import { markdownLines } from "./markdown";
-import { renderAgentMap, mapRowText, type MapRow, type MapSpan } from "./mapview";
+import {
+	renderAgentMap,
+	renderRoundMap,
+	mapRowText,
+	type MapRow,
+	type MapSpan,
+	type RoundMapNode,
+} from "./mapview";
 
 // ---------------------------------------------------------------------------
 // Palette, layout constants & small helpers
@@ -509,8 +517,8 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 	const ts = Number.isFinite(entry?.ts) ? entry.ts : 0;
 	const text = typeof entry.text === "string" ? entry.text : "";
 	switch (entry?.type) {
-		case "user":
-			return blockLines({
+		case "user": {
+			const userBody = blockLines({
 				w,
 				showTs,
 				ts,
@@ -523,6 +531,13 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 				text,
 				textCodes: [ANSI.bold, fg(255)],
 			});
+			// Attached images close the same `▌ ` block as one dim line.
+			const imgs = Array.isArray(entry.images)
+				? entry.images.filter((p) => typeof p === "string" && p.trim().length > 0)
+				: [];
+			if (imgs.length > 0) userBody.push(userImagesLine(imgs, w, showTs));
+			return userBody;
+		}
 		case "assistant": {
 			const raw = singleLine(entry.name ?? "");
 			const name = raw ? truncatePlain(raw, nameBudget(w)) : "assistant";
@@ -824,6 +839,192 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 }
 
 // ---------------------------------------------------------------------------
+// Round map canvas colouring
+// ---------------------------------------------------------------------------
+
+/**
+ * `renderRoundMap()` returns a plain-text canvas (no ANSI) plus `nodes[]`
+ * describing where each agent's robot icon and label ended up. This module turns
+ * that into one styled line per row: cells inside a node's icon box or label run
+ * take that node's layer colour (bold + fg 231 + bg 236 when selected), the
+ * animated `●` dot is highlighted, communication paths are dim, and the ring /
+ * arc glyphs are drawn as structure. The plain text of the result is identical to
+ * the canvas line, so widths never change.
+ */
+
+/** Ring / arc glyphs drawn by the canvas: structure, never text. */
+const ROUND_RING_GLYPHS = new Set([..."─│╱╲╭╮╰╯┼┬┴├┤┌┐└┘═"]);
+/** Dotted communication path body. */
+const ROUND_PATH_GLYPH = "·";
+/** Animated dot travelling along a path. */
+const ROUND_DOT_GLYPH = "●";
+/** Robot icon block: `╭───╮` / `│o_o│` / `╰───╯`. */
+const ROUND_ICON_W = 5;
+const ROUND_ICON_H = 3;
+/** How far a text run may sit from a node's label anchor and still be its label. */
+const ROUND_LABEL_REACH = 14;
+
+interface RoundZone {
+	layer: number;
+	selected: boolean;
+	/** Icon box: rows [iconRow, iconRow + ROUND_ICON_H - 1], columns [col, col + ROUND_ICON_W - 1]. */
+	iconRow: number;
+	col: number;
+	/** Row carrying the node's name/status label, and the column it is centred on. */
+	labelRow: number;
+	labelCol: number;
+}
+
+/** One canvas cell: its text, its start column and its display width. */
+interface RoundCell {
+	text: string;
+	col: number;
+	w: number;
+}
+
+function roundCells(line: string): RoundCell[] {
+	const out: RoundCell[] = [];
+	let col = 0;
+	for (const ch of line) {
+		const cw = charWidth(ch.codePointAt(0)!);
+		out.push({ text: ch, col, w: cw });
+		col += cw;
+	}
+	return out;
+}
+
+function isRoundStructure(text: string): boolean {
+	return ROUND_RING_GLYPHS.has(text) || text === ROUND_PATH_GLYPH || text === ROUND_DOT_GLYPH;
+}
+
+/** Where each node's icon box and label live, derived from `nodes[]`. */
+function roundZones(nodes: RoundMapNode[]): RoundZone[] {
+	const zones: RoundZone[] = [];
+	for (const node of Array.isArray(nodes) ? nodes : []) {
+		if (!node || typeof node !== "object") continue;
+		const col = Math.trunc(Number(node.x));
+		const iconRow = Math.trunc(Number(node.y));
+		if (!Number.isFinite(col) || !Number.isFinite(iconRow)) continue;
+		const layer = Number.isFinite(node.layer) ? node.layer : 0;
+		// TO is drawn OUTSIDE the ring (slot -1): its label sits to the right of the
+		// icon on the icon's middle row. Ring agents have their label one row below
+		// the icon block, centred under it.
+		const onRing = Number.isFinite(node.slot) && node.slot >= 0;
+		zones.push({
+			layer,
+			selected: node.selected === true,
+			iconRow,
+			col,
+			labelRow: onRing ? iconRow + ROUND_ICON_H : iconRow + 1,
+			labelCol: onRing ? col + Math.floor(ROUND_ICON_W / 2) : col + ROUND_ICON_W,
+		});
+	}
+	return zones;
+}
+
+/** Style one plain canvas line: same characters, same width, colours added. */
+function colourRoundLine(line: string, row: number, zones: RoundZone[], w: number): string {
+	const cells = roundCells(String(line ?? ""));
+	// 1. Cells that fall inside a robot icon box.
+	const iconZone = new Array<number>(cells.length).fill(-1);
+	for (let i = 0; i < cells.length; i++) {
+		const c = cells[i]!;
+		if (c.text === " ") continue;
+		for (let z = 0; z < zones.length; z++) {
+			const zone = zones[z]!;
+			if (
+				row >= zone.iconRow &&
+				row < zone.iconRow + ROUND_ICON_H &&
+				c.col >= zone.col &&
+				c.col < zone.col + ROUND_ICON_W
+			) {
+				iconZone[i] = z;
+				break;
+			}
+		}
+	}
+	// 2. Runs of free text (labels, names, status glyphs) and the node they belong to.
+	const runZone = new Array<number>(cells.length).fill(-1);
+	let i = 0;
+	while (i < cells.length) {
+		const c = cells[i]!;
+		if (iconZone[i] !== -1 || c.text === " " || isRoundStructure(c.text)) {
+			i++;
+			continue;
+		}
+		let j = i;
+		while (j + 1 < cells.length) {
+			const n = cells[j + 1]!;
+			if (iconZone[j + 1] !== -1 || n.text === " " || isRoundStructure(n.text)) break;
+			j++;
+		}
+		const from = c.col;
+		const to = cells[j]!.col + cells[j]!.w - 1;
+		const centre = (from + to) / 2;
+		let best = -1;
+		let bestD = Infinity;
+		for (let z = 0; z < zones.length; z++) {
+			const zone = zones[z]!;
+			if (zone.labelRow !== row) continue;
+			const d = Math.abs(centre - zone.labelCol);
+			if (d <= ROUND_LABEL_REACH && d < bestD) {
+				bestD = d;
+				best = z;
+			}
+		}
+		for (let k = i; k <= j; k++) runZone[k] = best;
+		i = j + 1;
+	}
+	// 3. Emit one coloured segment per run of identical styling.
+	const segs: Seg[] = [];
+	let buf = "";
+	let bufKey: string | null = null;
+	let bufCodes: string[] = [];
+	const flush = () => {
+		if (buf) segs.push({ text: buf, codes: bufCodes });
+		buf = "";
+		bufKey = null;
+		bufCodes = [];
+	};
+	const push = (text: string, codes: string[]) => {
+		const key = codes.join("");
+		if (bufKey === key) {
+			buf += text;
+			return;
+		}
+		flush();
+		buf = text;
+		bufKey = key;
+		bufCodes = codes;
+	};
+	for (let k = 0; k < cells.length; k++) {
+		const c = cells[k]!;
+		const iz = iconZone[k]!;
+		const rz = runZone[k]!;
+		let codes: string[];
+		if (iz >= 0 || rz >= 0) {
+			const zone = zones[iz >= 0 ? iz : rz]!;
+			codes = zone.selected
+				? [ANSI.bold, fg(231), bg(236)]
+				: [ANSI.bold, fg(layerColor(zone.layer))];
+		} else if (c.text === " ") {
+			codes = [];
+		} else if (c.text === ROUND_DOT_GLYPH) {
+			codes = [ANSI.bold, fg(213)];
+		} else if (c.text === ROUND_PATH_GLYPH) {
+			codes = [fg(240)];
+		} else if (ROUND_RING_GLYPHS.has(c.text)) {
+			codes = [fg(238)];
+		} else {
+			codes = [fg(252)];
+		}
+		push(c.text, codes);
+	}
+	flush();
+	return fitLine(renderSegs(segs), w);
+}
+
+// ---------------------------------------------------------------------------
 // Right pane: AGENT MAP / ROUND TABLE
 // ---------------------------------------------------------------------------
 
@@ -972,48 +1173,104 @@ function renderRightPane(state: ClientState, w: number, h: number): string[] {
 	if (h <= 0) return [];
 	if (w <= 0) return Array.from({ length: h }, () => "");
 
-	const agents = Object.values(state.agents ?? {}).filter((a) => a && typeof a === "object");
+	// Every known agent, before any filtering: this decides whether the pane shows
+	// the "no agents" placeholder at all.
+	const allAgents = Object.values(state.agents ?? {}).filter((a) => a && typeof a === "object");
 	const rootId = state.session?.rootAgentId ?? "";
-	const links = Object.values(state.links ?? {}).filter(Boolean);
+	const allLinks = Object.values(state.links ?? {}).filter(Boolean);
+
+	// The map shows LIVE work only — finished and dismissed agents leave it.
+	//  - TO (the root of the session) is ALWAYS visible, whatever its status, so
+	//    the map still renders after TO itself is cancelled;
+	//  - another agent is visible only while it is running, queued or in error;
+	//  - `idle` and `cancelled` are hidden, EXCEPT the currently selected agent is
+	//    kept even when idle (the conversation pane may be showing its transcript)
+	//    — cancelled still wins for it.
+	// mapview resolves TO the same way when `rootAgentId` is missing or unknown.
+	let toId = rootId;
+	if (!allAgents.some((a) => String(a.id ?? "") === rootId && rootId !== "")) {
+		const fallbackTo = allAgents.find(
+			(a) => Number(a.layer) === 0 && (a.parentId === null || a.parentId === undefined),
+		);
+		if (fallbackTo) toId = String(fallbackTo.id ?? "");
+	}
+	const selectedId = String(state.selectedAgentId ?? "");
+	const agents = allAgents.filter((a) => {
+		const id = String(a.id ?? "");
+		if (id !== "" && id === toId) return true; // never hide TO
+		if (a.status === "cancelled") return false; // dismissed: gone, selected or not
+		if (a.status === "running" || a.status === "queued" || a.status === "error") return true;
+		if (id !== "" && id === selectedId) return true; // the agent on screen stays
+		return false;
+	});
+	const visibleIds = new Set(agents.map((a) => String(a.id ?? "")));
+	// A link to a hidden agent would draw a dangling path/dot: drop it too.
+	const links = allLinks.filter(
+		(l) => visibleIds.has(String(l.aId ?? "")) && visibleIds.has(String(l.bId ?? "")),
+	);
 
 	const wire = [...(Array.isArray(state.wire) ? state.wire : [])]
 		.filter(Boolean)
 		.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0) || String(a.id ?? "").localeCompare(String(b.id ?? "")));
 
-	const { mapH, wireH } = allocateRight(h, agents.length, wire.length);
+	const { mapH, wireH } = allocateRight(h, agents.length, wire.length); // visible agents only
 	const mapOut: string[] = [];
 	const wireOut: string[] = [];
 
 	// ---- AGENT MAP (top)
 	if (mapH >= 1) {
 		const contentH = Math.max(0, mapH - 1);
+		// Counts in the header describe what is actually drawn: visible agents and
+		// the links that survive between them.
 		const agentsN = agents.length;
 		const linksN = links.length;
 		const rightText = `${agentsN} agent${agentsN === 1 ? "" : "s"} · ${linksN} link${linksN === 1 ? "" : "s"}`;
 		mapOut.push(sectionHeader("AGENT MAP", rightText, w, 51));
 		if (contentH > 0) {
-			if (agentsN === 0) {
+			// "No agents at all" is the only case that shows the placeholder; a session
+			// whose agents were all cancelled still renders the TO-only map.
+			if (allAgents.length === 0) {
 				mapOut.push(fitLine(paint("  (no agents)", [fg(240), ANSI.italic]), w));
 				for (let i = 1; i < contentH; i++) mapOut.push(fitLine("", w));
 			} else {
-				let rows: MapRow[] = [];
+				const mapOpts = {
+					width: w,
+					height: contentH,
+					tick: Number.isFinite(state.tick) ? state.tick : 0,
+					selectedAgentId: String(state.selectedAgentId ?? ""),
+					rootAgentId: rootId,
+					showTask: true,
+					links,
+					agents,
+				};
+				// PRIMARY: the radial round-table canvas (a closed ring with a robot icon
+				// per agent, TO outside it, dotted paths for the talking pairs). Falls
+				// back to the row/tree map when the pane is too small for the ring, when
+				// there are more agents than the ring has slots, or if it throws.
+				let body: string[] = [];
 				try {
-					rows = renderAgentMap({
-						width: w,
-						height: contentH,
-						tick: Number.isFinite(state.tick) ? state.tick : 0,
-						selectedAgentId: String(state.selectedAgentId ?? ""),
-						rootAgentId: rootId,
-						showTask: true,
-						links,
-						agents,
-					});
+					const round = renderRoundMap(mapOpts);
+					if (round && round.fallback !== true && Array.isArray(round.lines) && round.lines.length > 0) {
+						const zones = roundZones(Array.isArray(round.nodes) ? round.nodes : []);
+						const canvas = round.lines.slice(0, contentH);
+						for (let i = 0; i < canvas.length; i++) {
+							body.push(colourRoundLine(canvas[i]!, i, zones, w));
+						}
+					}
 				} catch {
-					rows = [];
+					body = [];
 				}
-				const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
-				for (const row of shown) mapOut.push(mapRowLine(row, w));
-				for (let i = shown.length; i < contentH; i++) mapOut.push(fitLine("", w));
+				if (body.length === 0) {
+					let rows: MapRow[] = [];
+					try {
+						rows = renderAgentMap(mapOpts);
+					} catch {
+						rows = [];
+					}
+					const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
+					for (const row of shown) body.push(mapRowLine(row, w));
+				}
+				for (let i = 0; i < contentH; i++) mapOut.push(body[i] ?? fitLine("", w));
 			}
 		}
 	}
@@ -1055,11 +1312,93 @@ function renderRule(W: number): string {
 }
 
 /**
+ * Wrap the raw input text for display WITHOUT dropping a single character.
+ *
+ * `wrapText` from ./format trims trailing whitespace on every line (correct for
+ * transcript prose, fatal for a text field), which made trailing spaces
+ * invisible: the cursor block did not move until the next visible glyph arrived.
+ * This wrapper keeps every space — leading, interior, trailing — while still
+ * preferring to break at a space so words stay whole.
+ *
+ * Break rule: characters accumulate one by one; when the next character would
+ * exceed `width` the line is flushed at the LAST space it contains (that space
+ * stays at the END of the finished line, so no character is lost and the next
+ * line starts with the word that overflowed); if the line holds no space the
+ * break is hard, at the width boundary. Always returns at least one line.
+ */
+function wrapInputLines(raw: string, width: number): string[] {
+	const W = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1));
+	const text = String(raw ?? "");
+	const out: string[] = [];
+	let cur = "";
+	let curW = 0;
+	let lastSpaceIdx = -1; // index in `cur` of the last space character
+	let lastSpaceW = 0; // display width of `cur` up to and including that space
+
+	const flushAtLastSpace = () => {
+		const head = cur.slice(0, lastSpaceIdx + 1); // the space stays at the END
+		const tail = cur.slice(lastSpaceIdx + 1);
+		out.push(head);
+		cur = tail;
+		curW -= lastSpaceW;
+		lastSpaceIdx = -1;
+		lastSpaceW = 0;
+		// The tail may still contain a space (a later break opportunity).
+		for (let i = 0; i < cur.length; i++) {
+			if (cur[i] === " ") {
+				lastSpaceIdx = i;
+				lastSpaceW = plainWidth(cur.slice(0, i + 1));
+			}
+		}
+	};
+
+	for (const ch of text) {
+		if (ch === "\n" || ch === "\r") {
+			// Explicit newline: hard break, the newline itself is not content.
+			out.push(cur);
+			cur = "";
+			curW = 0;
+			lastSpaceIdx = -1;
+			lastSpaceW = 0;
+			continue;
+		}
+		const cw = charWidth(ch.codePointAt(0)!);
+		if (curW + cw > W) {
+			if (lastSpaceIdx >= 0) {
+				flushAtLastSpace();
+			} else if (cur.length > 0) {
+				out.push(cur);
+				cur = "";
+				curW = 0;
+				lastSpaceIdx = -1;
+				lastSpaceW = 0;
+			}
+			// A single glyph wider than the line still has to go somewhere.
+			if (cw > W) {
+				out.push(ch);
+				continue;
+			}
+		}
+		cur += ch;
+		curW += cw;
+		if (ch === " ") {
+			lastSpaceIdx = cur.length - 1;
+			lastSpaceW = curW;
+		}
+	}
+	out.push(cur);
+	return out.length > 0 ? out : [""];
+}
+
+/**
  * Render the input box as 1..`INPUT_MAX_LINES` wrapped lines. The prompt `"> "`
  * (3 columns) sits on the first shown line, continuation lines are indented by
  * 3 spaces and the cursor block `█` follows the last character of the last
  * line. When the wrapped input is taller than the cap, the TAIL is shown so the
  * caret is always visible.
+ *
+ * Wrapping uses `wrapInputLines`, which preserves every character including
+ * trailing spaces, so pressing space visibly advances the cursor.
  */
 export function renderInputLines(state: ClientState, W: number): string[] {
 	if (W <= 0) return [""];
@@ -1073,8 +1412,9 @@ export function renderInputLines(state: ClientState, W: number): string[] {
 
 	const inputW = Math.max(1, W - INPUT_PROMPT_W);
 	const raw = cleanInput(state.input ?? "");
-	const wrapped = wrapText(raw, inputW);
-	const shown = wrapped.length > INPUT_MAX_LINES ? wrapped.slice(wrapped.length - INPUT_MAX_LINES) : wrapped.slice();
+	const wrapped = wrapInputLines(raw, inputW);
+	const shown =
+		wrapped.length > INPUT_MAX_LINES ? wrapped.slice(wrapped.length - INPUT_MAX_LINES) : wrapped.slice();
 
 	const out: string[] = [];
 	for (let i = 0; i < shown.length; i++) {
@@ -1084,7 +1424,8 @@ export function renderInputLines(state: ClientState, W: number): string[] {
 		if (i === 0) segs.push({ text: "> ", codes: promptCodes });
 		else segs.push({ text: " ".repeat(INPUT_PROMPT_W), codes: [] });
 		if (last) {
-			// The cursor block needs one free column after the last character.
+			// The cursor block needs one free column after the last character, so
+			// the TEXT (never the cursor) is trimmed by exactly the overflow.
 			let body = textPart;
 			if (plainWidth(body) + 1 > inputW) body = truncatePlain(body, Math.max(0, inputW - 1), "");
 			if (body) segs.push({ text: body, codes: [fg(255)] });
@@ -1097,6 +1438,62 @@ export function renderInputLines(state: ClientState, W: number): string[] {
 	if (out.length === 0) out.push(fitLine(prompt + cursor, W));
 	return out;
 }
+
+/** Last path segment of an attachment path (tolerant of both separators). */
+function imageName(p: unknown): string {
+	const s = clean(p);
+	const parts = s.split(/[\\/]/).filter((x) => x.length > 0);
+	return parts.length > 0 ? parts[parts.length - 1] : s;
+}
+
+/**
+ * One line for the images queued on the next prompt, drawn directly above the
+ * input rule: `📎 2 attached: a.png, b.jpg  (Ctrl+U clears)`.
+ * Returns null when nothing is attached (the caller then spends no row).
+ */
+function renderAttachmentsLine(state: ClientState, W: number): string | null {
+	const raw = state.attachments;
+	const list = Array.isArray(raw)
+		? raw.filter((p) => typeof p === "string" && p.trim().length > 0)
+		: [];
+	if (list.length === 0) return null;
+	const n = list.length;
+	const head = `${n} attached: `;
+	const names = list.map(imageName).join(", ");
+	const tail = "  (Ctrl+U clears)";
+	// The paperclip emoji is double-width in ./format, so measure — never count chars.
+	const namesBudget = Math.max(1, W - 1 - plainWidth("📎 ") - plainWidth(head));
+	let namesStr = names;
+	let showTail = false;
+	if (plainWidth(names) + plainWidth(tail) <= namesBudget) showTail = true;
+	else namesStr = truncatePlain(names, namesBudget, "…");
+	const segs: Seg[] = [
+		{ text: " ", codes: [] },
+		{ text: "📎 ", codes: [ANSI.bold, fg(213)] },
+		{ text: head, codes: [ANSI.bold, fg(255)] },
+		{ text: namesStr, codes: [fg(245)] },
+	];
+	if (showTail) segs.push({ text: tail, codes: [fg(240)] });
+	return fitLine(renderSegs(segs), W);
+}
+
+/**
+ * The dim `🖼 2 images: a.png, b.jpg` line that closes a user message block when
+ * the entry carries `images`. Keeps the speaker bar and the continuation indent,
+ * and never exceeds the pane width (the caller pads with fitLine).
+ */
+function userImagesLine(images: string[], w: number, showTs: boolean): string {
+	const indent = (showTs ? TS_WIDTH : 0) + 2;
+	const avail = Math.max(1, w - BAR_W - indent);
+	const label = `🖼 ${images.length} image${images.length === 1 ? "" : "s"}: `;
+	const text = truncatePlain(label + images.map(imageName).join(", "), avail, "…");
+	return renderSegs([
+		{ text: BAR, codes: SPEAKER_BAR.user },
+		{ text: " ".repeat(indent), codes: [] },
+		{ text, codes: [ANSI.dim, fg(245)] },
+	]);
+}
+
 
 function renderFooter(state: ClientState, W: number): string {
 	// Banner takes over the footer line when present (colored by level).
@@ -1261,6 +1658,10 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const inputLines = renderInputLines(state, W);
 	// Degenerate tiny heights show only the newest (cursor-bearing) input line.
 	const tailInput = inputLines[inputLines.length - 1] ?? fitLine("", W);
+	// Pending image attachments: ONE line directly above the input rule. It is
+	// paid for out of the body budget below, so the frame stays exactly H lines.
+	const attachLine = renderAttachmentsLine(state, W);
+	const attachH = attachLine ? 1 : 0;
 
 	const lines: string[] = [renderHeader(state, W)];
 	if (H === 1) return lines.join("\n");
@@ -1284,7 +1685,7 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const chromeH = 3;
 	// The wrapped input may take up to INPUT_MAX_LINES rows, but always leave at
 	// least one body row for the panes.
-	const inputH = Math.max(1, Math.min(inputLines.length, Math.max(1, H - chromeH - 1)));
+	const inputH = Math.max(1, Math.min(inputLines.length, Math.max(1, H - chromeH - attachH - 1)));
 	const shownInput = inputLines.slice(inputLines.length - inputH);
 
 	// Slash-command palette sits directly above the input line, reducing body height.
@@ -1293,10 +1694,10 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 		const itemCount = Array.isArray(state.palette.items) ? state.palette.items.length : 0;
 		const wanted = 1 + Math.max(1, itemCount);
 		// Show the whole command list when there is room (up to 12 rows); otherwise scroll.
-		const maxPal = Math.max(2, Math.min(12, H - chromeH - inputH - 2));
+		const maxPal = Math.max(2, Math.min(12, H - chromeH - inputH - attachH - 2));
 		paletteH = Math.min(wanted, maxPal);
 	}
-	const bodyH = Math.max(0, H - chromeH - inputH - paletteH);
+	const bodyH = Math.max(0, H - chromeH - inputH - paletteH - attachH);
 
 	if (W < 30) {
 		// Very narrow terminal: stack the map pane above the conversation.
@@ -1320,6 +1721,7 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	if (paletteH > 0) {
 		for (const l of renderCommandPalette(state, W, paletteH)) lines.push(l);
 	}
+	if (attachLine) lines.push(attachLine);
 	lines.push(renderRule(W));
 	for (const l of shownInput) lines.push(l);
 	lines.push(renderFooter(state, W));
