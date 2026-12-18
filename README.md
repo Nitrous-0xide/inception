@@ -55,7 +55,7 @@ curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/i
 
 - Installs `/usr/local/bin/inception` (plus a `/usr/bin/inception` symlink so even minimal `PATH`s find it).
 - Detects `x86_64` → `inception-linux-x64`, `aarch64` → `inception-linux-arm64`.
-- Optional env overrides: `INCEPTION_VERSION=v0.1.3`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
+- Optional env overrides: `INCEPTION_VERSION=v0.1.4`, `INCEPTION_INSTALL_DIR=~/.local/bin` (no sudo needed if writable), `INCEPTION_RELEASE_URL=...`.
 
 ### Windows (PowerShell 5.1+)
 
@@ -316,7 +316,7 @@ Type `/` to open the command palette (all commands listed, filtered as you type,
 
 Bare `/model` prints the active model and provider, then the active provider's model list taken from the `models.list` RPC: `model: <id> · provider: <name> · 42 models (live): <first 5 ids> … (+37 more)`. The source in the model list is `live`, `cache`, or `static` (an empty list renders as `0 models (<source>)` with no ids). If `models.list` fails, the banner keeps the model/provider line and instead shows the active route's base URL and its resolution source (e.g. `(config)`, `(no route)`, `(unknown)`), followed by `models unavailable: <error>`. `/model <id>` and `/model auto` switch the model, and `/models [provider]` still lists a provider's models explicitly.
 
-Unknown `/…` input is sent to TO as ordinary prompt text.
+Unknown `/…` input is never sent as a prompt — it shows the error banner `Unknown command <cmd> — type / for the command list (message not sent)`.
 
 ### Key bindings
 
