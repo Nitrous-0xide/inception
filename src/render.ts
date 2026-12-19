@@ -873,6 +873,107 @@ function faceSplash(w: number, viewH: number, tick: number, extraRows: number, o
 	]);
 }
 
+/**
+ * The context-use fields the runtime attaches to every agent snapshot through a
+ * cast: they are NOT declared on `AgentSnapshot` in src/types.ts (another agent
+ * owns that file). All three are optional — a snapshot without them shows no
+ * gauge at all.
+ */
+interface AgentContextUse {
+	contextTokens?: number;
+	contextLimit?: number;
+	contextPercent?: number;
+}
+
+/** A resolved context gauge: `pct` is 0..100, the only number drawn. */
+export interface ContextGauge {
+	pct: number;
+}
+
+/**
+ * Read the context use off one agent snapshot; null when it carries no usable
+ * number, so the caller simply omits the gauge.
+ *
+ * `contextTokens` + `contextLimit` win (they are the ground truth); the
+ * pre-computed `contextPercent` is the fallback. The runtime sends all three
+ * together, so the fallback only guards odd fixtures.
+ */
+export function contextUseOf(agent: unknown): ContextGauge | null {
+	if (!agent || typeof agent !== "object") return null;
+	const a = agent as AgentContextUse;
+	const tokens = a.contextTokens;
+	const limit = a.contextLimit;
+	let pct: number;
+	if (
+		typeof tokens === "number" &&
+		Number.isFinite(tokens) &&
+		tokens >= 0 &&
+		typeof limit === "number" &&
+		Number.isFinite(limit) &&
+		limit > 0
+	) {
+		pct = (tokens / limit) * 100;
+	} else if (typeof a.contextPercent === "number" && Number.isFinite(a.contextPercent)) {
+		pct = a.contextPercent;
+	} else {
+		return null;
+	}
+	if (!Number.isFinite(pct)) return null;
+	return { pct: Math.max(0, Math.min(100, pct)) };
+}
+
+/**
+ * Gauge colour by fill level: < 60% dim green (114), 60-80% yellow (220),
+ * >= 80% red (203), >= 95% bold red (203 + bold).
+ */
+export function contextGaugeCodes(pct: number): string[] {
+	const p = Number.isFinite(pct) ? pct : 0;
+	if (p >= 95) return [ANSI.bold, fg(203)];
+	if (p >= 80) return [fg(203)];
+	if (p >= 60) return [fg(220)];
+	return [ANSI.dim, fg(114)];
+}
+
+/** Cells inside the `[███░░░░░]` context bar (the brackets add 2 columns). */
+const CONTEXT_BAR_CELLS = 8;
+
+/**
+ * Narrowest conversation pane that may carry a context gauge at all. Below
+ * this the title row is already truncating the agent name, so the gauge goes.
+ */
+const CONTEXT_GAUGE_MIN_W = 40;
+
+/**
+ * The coloured context gauge for the conversation title row: ` ctx 42%` with a
+ * small `[███░░░░░]` bar when it fits, the bare percentage when it does not,
+ * and null when not even that fits (the gauge is the first thing dropped).
+ *
+ * Tick-stable by construction: nothing here reads `state.tick`, so the gauge is
+ * byte-identical on every frame — no animation.
+ */
+export function contextGauge(agent: unknown, room: number): string | null {
+	const use = contextUseOf(agent);
+	if (!use) return null;
+	// One number drives BOTH the text and the colour, so the row can never read
+	// `ctx 60%` in the green of the 59.x band.
+	const pct = Math.round(use.pct);
+	const codes = contextGaugeCodes(pct);
+	const label = ` ctx ${pct}%`;
+	const filled = Math.max(
+		0,
+		Math.min(CONTEXT_BAR_CELLS, Math.round((pct / 100) * CONTEXT_BAR_CELLS)),
+	);
+	const bar = "[" + "█".repeat(filled) + "░".repeat(CONTEXT_BAR_CELLS - filled) + "]";
+	const withBar = renderSegs([
+		{ text: label, codes },
+		{ text: " " + bar, codes },
+	]);
+	if (strWidth(withBar) <= room) return withBar;
+	const plain = renderSegs([{ text: label, codes }]);
+	if (strWidth(plain) <= room) return plain;
+	return null;
+}
+
 function renderConversationPane(state: ClientState, w: number, h: number): string[] {
 	if (h <= 0) return [];
 	if (w <= 0) return Array.from({ length: h }, () => "");
@@ -942,7 +1043,35 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		}
 		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
 		rights.push(paint(" (Tab: switch agent) ", [fg(240)]), paint(" (Tab ⇄) ", [fg(240)]));
-		title = titleWithRights(left, rights, w);
+		// Context gauge: appended LAST on the left run, and only after the right-hand
+		// label the row would otherwise show has been paid for — so it is the FIRST
+		// thing dropped when the row runs out of width (bar first, then the whole
+		// gauge), and it never pushes the switch-agent hint out of the row.
+		let leftWithGauge = left;
+		let lwWithGauge = strWidth(left);
+		if (w >= CONTEXT_GAUGE_MIN_W) {
+			// The right-hand label the row will show keeps a column of padding.
+			let reserve = 0;
+			for (const r of rights) {
+				const rw = strWidth(r);
+				if (rw > 0 && lwWithGauge + rw + 1 <= w) {
+					reserve = rw + 1;
+					break;
+				}
+			}
+			const gauge = contextGauge(agent, w - lwWithGauge - reserve);
+			if (gauge) {
+				// `titleWithRights` needs one blank column between the two runs: a
+				// gauge that would swallow it is traded for the bare percentage.
+				const room = w - lwWithGauge - reserve - 1;
+				const fitted = strWidth(gauge) <= room ? gauge : contextGauge(agent, room);
+				if (fitted) {
+					leftWithGauge = left + fitted;
+					lwWithGauge += strWidth(fitted);
+				}
+			}
+		}
+		title = titleWithRights(leftWithGauge, rights, w);
 	} else {
 		const left = renderSegs([
 			{ text: "▸ ", codes: [ANSI.bold, fg(245)] },

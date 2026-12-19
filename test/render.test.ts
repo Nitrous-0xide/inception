@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { renderFrame, renderInputLines } from "../src/render";
+import {
+	renderFrame,
+	renderInputLines,
+	contextGauge,
+	contextGaugeCodes,
+	contextUseOf,
+} from "../src/render";
 import { markdownToPlain } from "../src/markdown";
 import { charWidth, plainWidth, stripAnsi, strWidth, formatShortClock } from "../src/format";
 import {
@@ -1142,6 +1148,167 @@ describe("full-screen agent map", () => {
 		assertDims(withAtt, 100, 24);
 		expect(plainText(withAtt)).toContain("📎 1 attached: a.png  (Ctrl+U clears)");
 		expect(plainText(withAtt)).not.toContain("ROUND TABLE");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Context gauge (conversation pane title row)
+// ---------------------------------------------------------------------------
+
+describe("context gauge", () => {
+	/** A state whose selected agent reports a given token usage. */
+	const withCtx = (tokens: number, limit = 10000) =>
+		mkState({
+			agents: {
+				...STATE.agents,
+				a0: { ...STATE.agents.a0!, contextTokens: tokens, contextLimit: limit } as AgentSnapshot,
+			},
+		});
+	/** The raw title row of the conversation pane. */
+	const titleRaw = (frame: string) => frame.split("\n")[1]!;
+
+	test("helpers: contextUseOf, thresholds and the bar form", () => {
+		// percent from tokens/limit, or from a precomputed contextPercent
+		expect(contextUseOf({ contextTokens: 4200, contextLimit: 10000 })).toEqual({ pct: 42 });
+		expect(contextUseOf({ contextPercent: 42 })).toEqual({ pct: 42 });
+		expect(contextUseOf({})).toBeNull();
+		expect(contextUseOf(null)).toBeNull();
+
+		// colour thresholds: <60 dim green, 60-79 yellow, >=80 red, >=95 bold red
+		expect(contextGaugeCodes(42)).toEqual(["\x1b[2m", "\x1b[38;5;114m"]);
+		expect(contextGaugeCodes(59)).toEqual(["\x1b[2m", "\x1b[38;5;114m"]);
+		expect(contextGaugeCodes(60)).toEqual(["\x1b[38;5;220m"]);
+		expect(contextGaugeCodes(79)).toEqual(["\x1b[38;5;220m"]);
+		expect(contextGaugeCodes(80)).toEqual(["\x1b[38;5;203m"]);
+		expect(contextGaugeCodes(94)).toEqual(["\x1b[38;5;203m"]);
+		expect(contextGaugeCodes(95)).toEqual(["\x1b[1m", "\x1b[38;5;203m"]);
+
+		// the gauge string: label + 8-cell bar, then degrade to the bare label, then null
+		const full = stripAnsi(contextGauge({ contextTokens: 4200, contextLimit: 10000 }, 80)!);
+		expect(full).toBe(" ctx 42% [███░░░░░]");
+		const bare = stripAnsi(contextGauge({ contextTokens: 4200, contextLimit: 10000 }, 8)!);
+		expect(bare).toBe(" ctx 42%");
+		expect(contextGauge({ contextTokens: 4200, contextLimit: 10000 }, 3)).toBeNull();
+		expect(contextGauge({ contextTokens: 4200, contextLimit: 10000 }, 0)).toBeNull();
+		expect(contextGauge({}, 80)).toBeNull();
+	});
+
+	test("the title row shows the gauge between the status and the switch hint", () => {
+		const f = renderFrame(withCtx(4200), 120, 30);
+		assertDims(f, 120, 30);
+		const title = plainLines(f)[1]!;
+		expect(title).toContain("▸ TO [L0]");
+		expect(title).toContain("◒ running");
+		expect(title).toContain(" ctx 42% [███░░░░░]");
+		expect(title).toContain("(Tab: switch agent)");
+		// order: status -> gauge -> switch hint
+		expect(title.indexOf("running")).toBeLessThan(title.indexOf("ctx 42%"));
+		expect(title.indexOf("ctx 42%")).toBeLessThan(title.indexOf("(Tab: switch agent)"));
+	});
+
+	test("the bar fills in proportion to the percentage", () => {
+		for (const [pct, bar] of [
+			[10, "[█░░░░░░░]"],
+			[42, "[███░░░░░]"],
+			[50, "[████░░░░]"],
+			[60, "[█████░░░]"],
+			[80, "[██████░░]"],
+			[95, "[████████]"],
+			[100, "[████████]"],
+		] as const) {
+			const f = renderFrame(withCtx(pct * 100), 120, 30);
+			const title = plainLines(f)[1]!;
+			expect(title).toContain(`ctx ${pct}%`);
+			expect(title).toContain(bar);
+		}
+	});
+
+	test("the gauge colour follows the same rounded percentage as the text", () => {
+		// <60% -> dim green (114)
+		const low = renderFrame(withCtx(4200), 120, 30);
+		expect(titleRaw(low)).toContain("\x1b[2m");
+		expect(titleRaw(low)).toContain("\x1b[38;5;114m");
+		// 60-79% -> yellow (220), and no dim on the gauge
+		const mid = renderFrame(withCtx(6000), 120, 30);
+		expect(plainLines(mid)[1]!).toContain("ctx 60%");
+		expect(titleRaw(mid)).toContain("\x1b[38;5;220m");
+		// 80-94% -> red (203)
+		const high = renderFrame(withCtx(8000), 120, 30);
+		expect(plainLines(high)[1]!).toContain("ctx 80%");
+		expect(titleRaw(high)).toContain("\x1b[38;5;203m");
+		// >=95% -> bold red
+		const hot = renderFrame(withCtx(9500), 120, 30);
+		expect(plainLines(hot)[1]!).toContain("ctx 95%");
+		expect(titleRaw(hot)).toContain("\x1b[1m");
+		expect(titleRaw(hot)).toContain("\x1b[38;5;203m");
+	});
+
+	test("no context data means no gauge at all (existing fixtures unchanged)", () => {
+		const f = renderFrame(STATE, 120, 30);
+		assertDims(f, 120, 30);
+		expect(plainLines(f)[1]!).not.toContain("ctx ");
+		expect(plainText(f)).not.toContain("%");
+	});
+
+	test("the gauge is the first thing dropped when the pane gets narrow", () => {
+		// 100 cols still has room for the full bar
+		const wide = renderFrame(withCtx(4200), 100, 24);
+		assertDims(wide, 100, 24);
+		expect(plainLines(wide)[1]!).toContain("ctx 42% [███░░░░░]");
+		// 80 cols keeps only the bare percentage
+		const mid = renderFrame(withCtx(4200), 80, 24);
+		assertDims(mid, 80, 24);
+		expect(plainLines(mid)[1]!).toContain("ctx 42%");
+		expect(plainLines(mid)[1]!).not.toContain("[███");
+		// 60 cols (pane width below the minimum) drops it entirely
+		const narrow = renderFrame(withCtx(4200), 60, 16);
+		assertDims(narrow, 60, 16);
+		expect(plainLines(narrow)[1]!).not.toContain("ctx ");
+		// geometry holds at every size, with and without the gauge
+		for (const [w, h] of [
+			[120, 40],
+			[100, 24],
+			[80, 24],
+			[60, 16],
+			[40, 10],
+			[20, 10],
+		] as const) {
+			assertDims(renderFrame(withCtx(4200), w, h), w, h);
+		}
+	});
+
+	test("the gauge is tick-stable (no animation)", () => {
+		const base = renderFrame(withCtx(4200), 120, 30);
+		for (const t of [0, 1, 2, 5, 7]) {
+			const f = renderFrame({ ...withCtx(4200), tick: t }, 120, 30);
+			// the title row's gauge bytes do not depend on the tick
+			expect(plainLines(f)[1]).toContain(" ctx 42% [███░░░░░]");
+		}
+		expect(base).toBeDefined();
+	});
+
+	test("the gauge sits before the inbox badge's neighbour and keeps the status glyph", () => {
+		// an agent with an inbox count keeps ✉ N, the gauge follows it
+		const f = renderFrame(
+			mkState({
+				agents: {
+					...STATE.agents,
+					a0: {
+						...STATE.agents.a0!,
+						inboxCount: 3,
+						contextTokens: 4200,
+						contextLimit: 10000,
+					} as AgentSnapshot,
+				},
+			}),
+			120,
+			30,
+		);
+		assertDims(f, 120, 30);
+		const title = plainLines(f)[1]!;
+		expect(title).toContain("✉ 3");
+		expect(title).toContain("ctx 42%");
+		expect(title.indexOf("✉ 3")).toBeLessThan(title.indexOf("ctx 42%"));
 	});
 });
 

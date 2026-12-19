@@ -58,6 +58,12 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 		takesArgs: false,
 	},
 	{
+		name: "compact",
+		usage: "/compact [name]",
+		description: "Summarise the conversation history to free context",
+		takesArgs: true,
+	},
+	{
 		name: "cancel",
 		usage: "/cancel <name>",
 		description: "Cancel an agent, or interrupt TO's current run",

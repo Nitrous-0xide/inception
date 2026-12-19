@@ -227,6 +227,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 				return { max: runtime.getMaxAgents(), slots };
 			}
 
+			case "context.get": {
+				const sessionId = requireSessionId(params, "context.get");
+				const ref = params.agent ?? params.agentRef ?? params.name;
+				return runtime.contextInfo(sessionId, typeof ref === "string" && ref.trim() ? ref : undefined);
+			}
+
+			case "agent.compact": {
+				const sessionId = requireSessionId(params, "agent.compact");
+				const ref = params.agent ?? params.agentRef ?? params.name;
+				return await runtime.compactAgent(sessionId, typeof ref === "string" && ref.trim() ? ref : undefined);
+			}
+
 			case "daemon.stop": {
 				// Defer so the RPC reply is written to the socket before the server closes.
 				// The timer stays referenced so the daemon cannot exit before stopping.

@@ -2,9 +2,22 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InceptionRuntime } from "../src/runtime";
+import {
+	autoCompactThreshold,
+	compactKeepCount,
+	contextLimitFor,
+	DEFAULT_AUTOCOMPACT_THRESHOLD,
+	DEFAULT_COMPACT_KEEP,
+	DEFAULT_CONTEXT_LIMIT,
+	estimateTokens,
+	IMAGE_TOKEN_COST,
+	InceptionRuntime,
+	MESSAGE_TOKEN_OVERHEAD,
+	MIN_COMPACT_MESSAGES,
+} from "../src/runtime";
 import type {
 	AgentSnapshot,
+	LlmMessage,
 	ChatFn,
 	ChatOptions,
 	ChatResult,
@@ -28,6 +41,9 @@ const ENV_KEYS = [
 	"OPENAI_API_KEY",
 	"OPENAI_MODEL",
 	"HOME",
+	"INCEPTION_CONTEXT_LIMIT",
+	"INCEPTION_CONTEXT_AUTOCOMPACT_THRESHOLD",
+	"INCEPTION_CONTEXT_COMPACT_KEEP",
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -2896,5 +2912,715 @@ describe("image attachments", () => {
 		) as { content: Array<any> } | undefined;
 		expect(carried).toBeTruthy();
 		expect(carried!.content.some((p) => p.type === "image_url")).toBe(true);
+	});
+});
+
+// ===========================================================================
+// Context usage accounting & auto-compaction
+// ===========================================================================
+
+/** Self-contained fake chat for the context tests (own dispatch, no FakeChat coupling). */
+class CtxChat {
+	calls: ChatOptions[] = [];
+	summariserCalls = 0;
+	mainCalls = 0;
+	private onMain: (ctx: { lastUser: string; messages: ChatOptions["messages"] }) => ChatResult | Promise<ChatResult>;
+	private onSummary: (body: string) => ChatResult | Promise<ChatResult>;
+
+	constructor(
+		onMain: (ctx: { lastUser: string; messages: ChatOptions["messages"] }) => ChatResult | Promise<ChatResult>,
+		onSummary?: (body: string) => ChatResult | Promise<ChatResult>,
+	) {
+		this.onMain = onMain;
+		this.onSummary = onSummary ?? (() => res("SUMMARY_OF_EARLIER_TURNS"));
+	}
+
+	static isSummariserCall(opts: ChatOptions): boolean {
+		const system = opts.messages.find((m) => m.role === "system") as { content: string } | undefined;
+		return /compacting an agent's conversation history/i.test(system?.content ?? "");
+	}
+
+	get chatFn(): ChatFn {
+		return async (opts: ChatOptions) => {
+			this.calls.push(opts);
+			const userMsgs = opts.messages
+				.filter((m) => m.role === "user")
+				.map((m) => String((m as { content: string }).content ?? ""));
+			const lastUser = userMsgs.length ? userMsgs[userMsgs.length - 1] : "";
+			if (CtxChat.isSummariserCall(opts)) {
+				this.summariserCalls += 1;
+				return await this.onSummary(lastUser);
+			}
+			this.mainCalls += 1;
+			return await this.onMain({ lastUser, messages: opts.messages });
+		};
+	}
+}
+
+function ctxRuntime(fake: CtxChat, opts: { persist?: boolean } = {}): InceptionRuntime {
+	const rt = new InceptionRuntime({
+		chatFn: fake.chatFn,
+		persist: opts.persist ?? false,
+		home: testHome,
+	});
+	runtimes.push(rt);
+	return rt;
+}
+
+/** Long deterministic filler text. */
+function ctxFiller(n: number, ch = "x"): string {
+	return ch.repeat(n);
+}
+
+/** The runtime's model-facing history for an agent (root TO unless a ref is given). */
+function ctxMessages(rt: InceptionRuntime, sid: string, ref?: string): LlmMessage[] {
+	const anyRt = rt as any;
+	const agent = anyRt.resolveContextAgent(sid, ref) as { messages: LlmMessage[] } | null;
+	if (!agent) throw new Error("no agent");
+	return agent.messages;
+}
+
+/** Seed `pairs` user/assistant exchanges straight into an agent's history. */
+function seedPairs(rt: InceptionRuntime, sid: string, pairs: number, ref?: string): void {
+	const msgs = ctxMessages(rt, sid, ref);
+	for (let i = 0; i < pairs; i++) {
+		msgs.push({ role: "user", content: `turn ${i}` });
+		msgs.push({ role: "assistant", content: `ack ${i}` });
+	}
+}
+
+/** Run a TO prompt and wait until the runtime is quiet again. */
+async function ctxPrompt(rt: InceptionRuntime, sid: string, text: string): Promise<void> {
+	const p = await rt.prompt(sid, text);
+	expect(p.ok).toBe(true);
+	await waitForQuiet(rt);
+}
+
+/** Temporarily set context env vars for the duration of `fn`. */
+async function withCtxEnv<T>(
+	env: { limit?: string; threshold?: string; keep?: string },
+	fn: () => Promise<T>,
+): Promise<T> {
+	const keys = [
+		"INCEPTION_CONTEXT_LIMIT",
+		"INCEPTION_CONTEXT_AUTOCOMPACT_THRESHOLD",
+		"INCEPTION_CONTEXT_COMPACT_KEEP",
+	] as const;
+	const saved: Record<string, string | undefined> = {};
+	for (const k of keys) saved[k] = process.env[k];
+	if (env.limit !== undefined) process.env.INCEPTION_CONTEXT_LIMIT = env.limit;
+	if (env.threshold !== undefined) process.env.INCEPTION_CONTEXT_AUTOCOMPACT_THRESHOLD = env.threshold;
+	if (env.keep !== undefined) process.env.INCEPTION_CONTEXT_COMPACT_KEEP = env.keep;
+	try {
+		return await fn();
+	} finally {
+		for (const k of keys) {
+			if (saved[k] === undefined) delete process.env[k];
+			else process.env[k] = saved[k];
+		}
+	}
+}
+
+describe("context usage and auto-compaction", () => {
+	// -----------------------------------------------------------------------
+	// estimateTokens
+	// -----------------------------------------------------------------------
+
+	test("estimateTokens counts text at ~4 chars/token plus per-message overhead", () => {
+		expect(estimateTokens([])).toBe(0);
+
+		// 400 chars / 4 = 100 tokens + 4 overhead
+		expect(estimateTokens([{ role: "user", content: ctxFiller(400) }])).toBe(104);
+
+		expect(
+			estimateTokens([
+				{ role: "user", content: ctxFiller(400) },
+				{ role: "assistant", content: ctxFiller(800) },
+			]),
+		).toBe(104 + 204);
+
+		// Partial tokens round up.
+		expect(estimateTokens([{ role: "user", content: "abcde" }])).toBe(
+			MESSAGE_TOKEN_OVERHEAD + Math.ceil(5 / 4),
+		);
+		// Null content on an assistant message costs only the overhead.
+		expect(estimateTokens([{ role: "assistant", content: null }])).toBe(MESSAGE_TOKEN_OVERHEAD);
+	});
+
+	test("estimateTokens adds extraText (a system prompt) at chars/4", () => {
+		const msgs: LlmMessage[] = [{ role: "user", content: ctxFiller(400) }];
+		const base = estimateTokens(msgs);
+		expect(estimateTokens(msgs, ctxFiller(2000))).toBe(base + 500);
+		expect(estimateTokens(msgs, "")).toBe(base);
+	});
+
+	test("estimateTokens charges a flat IMAGE_TOKEN_COST per image part, not the base64 payload", () => {
+		const huge = "A".repeat(4_000_000); // ~1M tokens if the payload were counted
+		const withImage = estimateTokens([
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: ctxFiller(400) },
+					{ type: "image_url", image_url: { url: `data:image/png;base64,${huge}` } },
+				],
+			},
+		]);
+		expect(withImage).toBe(MESSAGE_TOKEN_OVERHEAD + 100 + IMAGE_TOKEN_COST);
+		expect(withImage).toBeLessThan(2000);
+
+		const twoImages = estimateTokens([
+			{
+				role: "user",
+				content: [
+					{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+					{ type: "image_url", image_url: { url: "https://example.com/a.png" } },
+				],
+			},
+		]);
+		expect(twoImages).toBe(MESSAGE_TOKEN_OVERHEAD + 2 * IMAGE_TOKEN_COST);
+	});
+
+	test("estimateTokens counts tool_calls JSON at chars/4 and tool message content", () => {
+		const call = toolCall("read", { path: "src/runtime.ts" }, "call_ctx_1");
+		const assistant: LlmMessage = { role: "assistant", content: null, tool_calls: [call] };
+		const tokens = estimateTokens([assistant]);
+		expect(tokens).toBe(MESSAGE_TOKEN_OVERHEAD + Math.ceil(JSON.stringify([call]).length / 4));
+
+		const withResult = estimateTokens([
+			assistant,
+			{ role: "tool", tool_call_id: "call_ctx_1", name: "read", content: ctxFiller(800) },
+		]);
+		expect(withResult).toBe(tokens + MESSAGE_TOKEN_OVERHEAD + 200);
+	});
+
+	// -----------------------------------------------------------------------
+	// contextLimitFor / thresholds
+	// -----------------------------------------------------------------------
+
+	test("contextLimitFor derives the window from the model, with a 128k default", () => {
+		withCtxEnv({}, async () => {
+			delete process.env.INCEPTION_CONTEXT_LIMIT;
+			expect(contextLimitFor("openai", "gpt-4o")).toBe(128_000);
+			expect(contextLimitFor("openai", "gpt-4.1-mini")).toBe(128_000);
+			expect(contextLimitFor("openai", "gpt-5")).toBe(128_000);
+			expect(contextLimitFor("anthropic", "claude-sonnet-4-20250514")).toBe(200_000);
+			expect(contextLimitFor("google", "gemini-2.0-flash")).toBe(1_000_000);
+			expect(contextLimitFor("google", "gemini-1.5-pro-latest")).toBe(2_000_000);
+			expect(contextLimitFor("deepseek", "deepseek-chat")).toBe(65_536);
+			expect(contextLimitFor("alibaba", "qwen-max")).toBe(32_768);
+			// Unknown model -> default.
+			expect(contextLimitFor("some-local", "fake-model")).toBe(DEFAULT_CONTEXT_LIMIT);
+			expect(contextLimitFor()).toBe(DEFAULT_CONTEXT_LIMIT);
+			// A provider name alone still identifies the family.
+			expect(contextLimitFor("anthropic")).toBe(200_000);
+		});
+	});
+
+	test("INCEPTION_CONTEXT_LIMIT overrides the model table; garbage is ignored", () => {
+		withCtxEnv({ limit: "4242" }, async () => {
+			expect(contextLimitFor("anthropic", "claude-sonnet-4")).toBe(4242);
+			expect(contextLimitFor("openai", "gpt-4o")).toBe(4242);
+		});
+		withCtxEnv({ limit: "not-a-number" }, async () => {
+			expect(contextLimitFor("openai", "gpt-4o")).toBe(128_000);
+		});
+		withCtxEnv({ limit: "0" }, async () => {
+			expect(contextLimitFor("openai", "gpt-4o")).toBe(128_000);
+		});
+	});
+
+	test("autoCompactThreshold defaults to 0.8 and honors the env override", () => {
+		withCtxEnv({}, async () => {
+			delete process.env.INCEPTION_CONTEXT_AUTOCOMPACT_THRESHOLD;
+			expect(autoCompactThreshold()).toBe(0.8);
+			expect(DEFAULT_AUTOCOMPACT_THRESHOLD).toBe(0.8);
+		});
+		withCtxEnv({ threshold: "0.5" }, async () => {
+			expect(autoCompactThreshold()).toBe(0.5);
+		});
+		withCtxEnv({ threshold: " 0.65 " }, async () => {
+			expect(autoCompactThreshold()).toBe(0.65);
+		});
+		withCtxEnv({ threshold: "9" }, async () => {
+			expect(autoCompactThreshold()).toBe(1); // clamped
+		});
+		withCtxEnv({ threshold: "0" }, async () => {
+			expect(autoCompactThreshold()).toBe(0); // disabled
+		});
+		withCtxEnv({ threshold: "off" }, async () => {
+			expect(autoCompactThreshold()).toBe(0); // disabled
+		});
+		withCtxEnv({ threshold: "" }, async () => {
+			expect(autoCompactThreshold()).toBe(0.8); // unparseable -> default
+		});
+	});
+
+	test("compactKeepCount defaults to 8 and honors INCEPTION_CONTEXT_COMPACT_KEEP", () => {
+		withCtxEnv({}, async () => {
+			delete process.env.INCEPTION_CONTEXT_COMPACT_KEEP;
+			expect(compactKeepCount()).toBe(8);
+			expect(DEFAULT_COMPACT_KEEP).toBe(8);
+		});
+		withCtxEnv({ keep: "4" }, async () => {
+			expect(compactKeepCount()).toBe(4);
+		});
+		withCtxEnv({ keep: "1" }, async () => {
+			expect(compactKeepCount()).toBe(2); // floor of 2
+		});
+	});
+
+	// -----------------------------------------------------------------------
+	// contextInfo + snapshot gauges
+	// -----------------------------------------------------------------------
+
+	test("contextInfo reports tokens/limit/percent/messages for the root TO by default", async () => {
+		const fake = new CtxChat(() => res("ok"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Ctx" });
+		const sid = s.session.id;
+
+		const empty = rt.contextInfo(sid);
+		expect(empty.agent).toBe("TO");
+		expect(empty.tokens).toBe(0);
+		expect(empty.messages).toBe(0);
+		expect(empty.limit).toBeGreaterThan(0);
+		expect(empty.percent).toBe(0);
+		expect(empty.threshold).toBeGreaterThan(0);
+
+		await ctxPrompt(rt, sid, "hello there");
+		const after = rt.contextInfo(sid);
+		expect(after.messages).toBe(2); // user + assistant
+		expect(after.tokens).toBeGreaterThan(0);
+		expect(after.percent).toBeCloseTo((after.tokens / after.limit) * 100, 1);
+
+		// Unknown session / agent are errors.
+		expect(() => rt.contextInfo("s-does-not-exist")).toThrow("Session not found");
+		expect(() => rt.contextInfo(sid, "nobody")).toThrow("Agent not found: nobody");
+	});
+
+	test("snapshots carry optional contextTokens/contextLimit/contextPercent gauges", async () => {
+		const fake = new CtxChat(() => res("sure"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Gauge" });
+		const sid = s.session.id;
+		await ctxPrompt(rt, sid, "hi");
+
+		const to = snap(rt, sid).agents.find((a) => a.name === "TO") as any;
+		expect(typeof to.contextTokens).toBe("number");
+		expect(typeof to.contextLimit).toBe("number");
+		expect(typeof to.contextPercent).toBe("number");
+		expect(to.contextTokens).toBe(rt.contextInfo(sid).tokens);
+		expect(to.contextLimit).toBe(rt.contextInfo(sid).limit);
+		expect(to.contextPercent).toBeCloseTo((to.contextTokens / to.contextLimit) * 100, 1);
+		// Pre-existing snapshot fields untouched.
+		expect(to.inboxCount).toBe(0);
+		expect(to.name).toBe("TO");
+	});
+
+	// -----------------------------------------------------------------------
+	// compactAgent (on demand)
+	// -----------------------------------------------------------------------
+
+	test("compactAgent summarises the prefix, keeps the tail, reports before/after", async () => {
+		const fake = new CtxChat(() => res("ack"), () => res("SUMMARY_OF_EARLIER_TURNS"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Compact" });
+		const sid = s.session.id;
+
+		seedPairs(rt, sid, 8); // 16 messages
+		const before = rt.contextInfo(sid);
+		expect(before.messages).toBe(16);
+		expect(ctxMessages(rt, sid).length).toBe(16);
+
+		const r = await rt.compactAgent(sid);
+		expect(r.ok).toBe(true);
+		expect(r.agent).toBe("TO");
+		expect(r.error).toBeUndefined();
+		expect(fake.summariserCalls).toBe(1);
+		expect(r.messagesBefore).toBe(16);
+		expect(r.messagesAfter).toBe(DEFAULT_COMPACT_KEEP + 1); // 8 kept + marker
+		expect(r.before).toBe(before.tokens);
+		expect(r.after).toBeLessThan(r.before);
+
+		const msgs = ctxMessages(rt, sid);
+		expect(msgs.length).toBe(r.messagesAfter);
+		// Head = marker + summary.
+		expect(msgs[0].role).toBe("user");
+		expect(String((msgs[0] as any).content).startsWith("[compacted history — 8 earlier messages summarised]")).toBe(true);
+		expect(String((msgs[0] as any).content)).toContain("SUMMARY_OF_EARLIER_TURNS");
+		// Recent tail kept verbatim.
+		const tail = msgs.slice(1).map((m) => String((m as any).content ?? ""));
+		expect(tail).toContain("turn 7");
+		expect(tail).toContain("ack 7");
+		expect(tail).toContain("turn 4"); // 8 kept = turns 4..7
+		// Dropped prefix is gone.
+		expect(tail).not.toContain("turn 0");
+		expect(tail).not.toContain("turn 3");
+
+		// Logged as an info entry; contextInfo agrees afterwards.
+		const logs = logsOf(rt, sid, rt.contextInfo(sid).agentId);
+		expect(logs.some((l) => l.type === "info" && /Compacted context: 16 messages → summary/.test(l.text))).toBe(true);
+		const after = rt.contextInfo(sid);
+		expect(after.messages).toBe(r.messagesAfter);
+		expect(after.tokens).toBe(r.after);
+	});
+
+	test("compactAgent on a tiny history is a no-op and never calls the summariser", async () => {
+		const fake = new CtxChat(() => res("ack"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Tiny" });
+		const sid = s.session.id;
+		await ctxPrompt(rt, sid, "only one");
+		expect(rt.contextInfo(sid).messages).toBe(2);
+
+		const r = await rt.compactAgent(sid);
+		expect(r.ok).toBe(true);
+		expect(r.messagesBefore).toBe(2);
+		expect(r.messagesAfter).toBe(2);
+		expect(r.before).toBe(r.after);
+		expect(fake.summariserCalls).toBe(0);
+		expect(ctxMessages(rt, sid).length).toBe(2);
+	});
+
+	test("a second compaction of an already-compacted history is idempotent-ish (no-op)", async () => {
+		const fake = new CtxChat(() => res("ack"), () => res("ANOTHER_SUMMARY"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Idem" });
+		const sid = s.session.id;
+		seedPairs(rt, sid, 8);
+
+		const first = await rt.compactAgent(sid);
+		expect(first.ok).toBe(true);
+		expect(fake.summariserCalls).toBe(1);
+		const lenAfterFirst = ctxMessages(rt, sid).length;
+		expect(lenAfterFirst).toBeLessThan(MIN_COMPACT_MESSAGES);
+
+		const second = await rt.compactAgent(sid);
+		expect(second.ok).toBe(true);
+		expect(second.messagesBefore).toBe(lenAfterFirst);
+		expect(second.messagesAfter).toBe(lenAfterFirst);
+		expect(second.before).toBe(second.after);
+		expect(fake.summariserCalls).toBe(1); // no second summariser call
+	});
+
+	test("compactAgent resolves a non-root agent by name and by id", async () => {
+		const fake = new CtxChat(() => res("ack"), () => res("WORKER_SUMMARY"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Named" });
+		const sid = s.session.id;
+
+		const anyRt = rt as any;
+		const root = anyRt.resolveContextAgent(sid, undefined);
+		const child = {
+			def: {
+				id: rt.nextAgentId(),
+				sessionId: sid,
+				name: "worker",
+				layer: 1,
+				parentId: root.def.id,
+				cwd: testHome,
+				task: "t",
+				context: null,
+				status: "idle",
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
+				completedAt: null,
+				result: null,
+				error: null,
+				runs: 0,
+				turns: 0,
+			},
+			messages: [] as LlmMessage[],
+			log: [],
+			inbox: [],
+			pendingUser: [],
+			pendingInput: 0,
+			running: false,
+			abort: null,
+			currentRun: null,
+			cancelReason: null,
+			initialDone: false,
+			sentToParentThisRun: false,
+			messageTimes: [],
+		};
+		anyRt.agents.set(child.def.id, child);
+		anyRt.sessions.get(sid).agentIds.add(child.def.id);
+		seedPairs(rt, sid, 8, child.def.id);
+
+		const byName = await rt.compactAgent(sid, "worker");
+		expect(byName.ok).toBe(true);
+		expect(byName.agent).toBe("worker");
+		expect(byName.agentId).toBe(child.def.id);
+		expect(byName.messagesBefore).toBe(16);
+		expect(byName.messagesAfter).toBe(DEFAULT_COMPACT_KEEP + 1);
+		expect(String((child.messages[0] as any).content)).toContain("WORKER_SUMMARY");
+		// The root TO was NOT touched.
+		expect(ctxMessages(rt, sid).length).toBe(0);
+
+		// By id, on a fresh history.
+		child.messages.length = 0;
+		seedPairs(rt, sid, 8, child.def.id);
+		const byId = await rt.compactAgent(sid, child.def.id);
+		expect(byId.ok).toBe(true);
+		expect(byId.agent).toBe("worker");
+		expect(byId.messagesAfter).toBe(DEFAULT_COMPACT_KEEP + 1);
+		// contextInfo can target the same agent.
+		expect(rt.contextInfo(sid, "worker").agent).toBe("worker");
+		expect(rt.contextInfo(sid, "worker").messages).toBe(DEFAULT_COMPACT_KEEP + 1);
+	});
+
+	test("compactAgent returns ok:false with an error for an unknown session/agent (never throws)", async () => {
+		const rt = ctxRuntime(new CtxChat(() => res("ack")));
+		const s = await rt.createSession({ cwd: testHome, title: "Err" });
+		const sid = s.session.id;
+
+		const badSession = await rt.compactAgent("s-nope");
+		expect(badSession.ok).toBe(false);
+		expect(badSession.error).toBe("Session not found");
+		expect(badSession.before).toBe(0);
+		expect(badSession.after).toBe(0);
+		expect(badSession.messagesBefore).toBe(0);
+
+		const badAgent = await rt.compactAgent(sid, "ghost");
+		expect(badAgent.ok).toBe(false);
+		expect(badAgent.error).toBe("Agent not found: ghost");
+		expect(badAgent.agent).toBe("");
+	});
+
+	// -----------------------------------------------------------------------
+	// Correctness: never orphan a tool message
+	// -----------------------------------------------------------------------
+
+	test("the kept tail never orphans a tool message from its assistant tool_call", async () => {
+		const fake = new CtxChat(() => res("ack"), () => res("TOOL_SUMMARY"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Tools" });
+		const sid = s.session.id;
+
+		// History laid out so `n - keep` (13 - 8 = 5) lands EXACTLY on the tool
+		// message, forcing the tail start to walk back over the tool result AND its
+		// assistant tool_call message.
+		const msgs = ctxMessages(rt, sid);
+		msgs.push({ role: "user", content: "q0" });
+		msgs.push({ role: "assistant", content: "a0" });
+		msgs.push({ role: "user", content: "q1" });
+		msgs.push({ role: "assistant", content: "a1" });
+		msgs.push({ role: "assistant", content: null, tool_calls: [toolCall("list_agents", {}, "call_pair_1")] });
+		msgs.push({ role: "tool", tool_call_id: "call_pair_1", name: "list_agents", content: "[]" });
+		for (let i = 0; i < 3; i++) {
+			msgs.push({ role: "user", content: `tail u${i}` });
+			msgs.push({ role: "assistant", content: `tail a${i}` });
+		}
+		msgs.push({ role: "user", content: "final question" });
+		expect(msgs.length).toBe(13);
+
+		const r = await rt.compactAgent(sid);
+		expect(r.ok).toBe(true);
+		expect(r.messagesBefore).toBe(13);
+
+		const after = ctxMessages(rt, sid);
+		expect(after[0].role).toBe("user");
+		expect(String((after[0] as any).content).startsWith("[compacted history — 3 earlier messages summarised]")).toBe(true);
+		// Invariant: every tool message is immediately preceded by the assistant
+		// message that requested it (its tool_call_id is in that message's calls).
+		for (let i = 0; i < after.length; i++) {
+			const m = after[i];
+			if (m.role !== "tool") continue;
+			expect(i).toBeGreaterThan(0);
+			const prev = after[i - 1] as any;
+			const requested = Array.isArray(prev?.tool_calls)
+				? prev.tool_calls.map((c: any) => c.id)
+				: [];
+			expect(requested).toContain((m as any).tool_call_id);
+		}
+		// The tail did not start on a bare tool message.
+		expect(after[1].role).not.toBe("tool");
+		// And the recent messages survived.
+		expect(after.map((m) => String((m as any).content ?? ""))).toContain("final question");
+	});
+
+	// -----------------------------------------------------------------------
+	// Summariser failure -> mechanical fallback
+	// -----------------------------------------------------------------------
+
+	test("a failing summariser falls back to mechanical truncation and never crashes", async () => {
+		const fake = new CtxChat(
+			() => res("ack"),
+			() => {
+				throw new Error("boom-summariser");
+			},
+		);
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "Fallback" });
+		const sid = s.session.id;
+		seedPairs(rt, sid, 8);
+
+		const r = await rt.compactAgent(sid);
+		expect(r.ok).toBe(true);
+		expect(r.messagesBefore).toBe(16);
+		expect(r.messagesAfter).toBe(DEFAULT_COMPACT_KEEP + 1);
+		expect(r.after).toBeLessThan(r.before);
+
+		const msgs = ctxMessages(rt, sid);
+		expect(String((msgs[0] as any).content).startsWith("[compacted history — 8 earlier messages summarised]")).toBe(true);
+		expect(String((msgs[0] as any).content)).toContain("mechanical truncation");
+		expect(msgs.slice(1).map((m) => String((m as any).content ?? ""))).toContain("turn 7");
+
+		const logs = logsOf(rt, sid, rt.contextInfo(sid).agentId);
+		expect(logs.some((l) => l.type === "info" && /summariser failed \(boom-summariser\)/i.test(l.text))).toBe(true);
+	});
+
+	test("an EMPTY summariser reply also falls back to mechanical truncation", async () => {
+		const fake = new CtxChat(
+			() => res("ack"),
+			() => res("   "),
+		);
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "EmptySummary" });
+		const sid = s.session.id;
+		seedPairs(rt, sid, 8);
+
+		const r = await rt.compactAgent(sid);
+		expect(r.ok).toBe(true);
+		expect(r.messagesAfter).toBe(DEFAULT_COMPACT_KEEP + 1);
+		expect(String((ctxMessages(rt, sid)[0] as any).content)).toContain("mechanical truncation");
+	});
+
+	// -----------------------------------------------------------------------
+	// Auto-compaction inside the agent loop
+	// -----------------------------------------------------------------------
+
+	test("auto-compaction does NOT fire below the threshold", async () => {
+		await withCtxEnv({ limit: "1000000", threshold: "0.99" }, async () => {
+			const fake = new CtxChat(() => res("ack"));
+			const rt = ctxRuntime(fake);
+			const s = await rt.createSession({ cwd: testHome, title: "BelowThreshold" });
+			const sid = s.session.id;
+			for (let i = 0; i < 8; i++) await ctxPrompt(rt, sid, `turn ${i}`);
+			expect(fake.summariserCalls).toBe(0);
+			expect(ctxMessages(rt, sid).length).toBe(16);
+			expect(rt.contextInfo(sid).percent).toBeLessThan(99);
+		});
+	});
+
+	test("auto-compaction fires at/over the threshold and logs the compaction", async () => {
+		await withCtxEnv({ limit: "400", threshold: "0.5" }, async () => {
+			const fake = new CtxChat(() => res("ack " + ctxFiller(120)), () => res("AUTO_SUMMARY"));
+			const rt = ctxRuntime(fake);
+			const s = await rt.createSession({ cwd: testHome, title: "Auto" });
+			const sid = s.session.id;
+			for (let i = 0; i < 8; i++) await ctxPrompt(rt, sid, `turn ${i}`);
+
+			expect(fake.summariserCalls).toBeGreaterThanOrEqual(1);
+			const msgs = ctxMessages(rt, sid);
+			expect(
+				msgs.some(
+					(m) =>
+						m.role === "user" &&
+						String((m as any).content).startsWith("[compacted history") &&
+						String((m as any).content).includes("AUTO_SUMMARY"),
+				),
+			).toBe(true);
+			const logs = logsOf(rt, sid, rt.contextInfo(sid).agentId);
+			expect(
+				logs.some((l) => l.type === "info" && /Compacted context: \d+ messages → summary/.test(l.text)),
+			).toBe(true);
+			// The most recent assistant reply is still the last message.
+			expect(String((msgs[msgs.length - 1] as any).content ?? "")).toContain("ack ");
+			// A marker message was logged, not crashed the run.
+			const to = agentOf(rt, sid, "TO")!;
+			expect(to.status).toBe("idle");
+			expect(to.error).toBeNull();
+		});
+	});
+
+	test("threshold 0 / off disables auto-compaction entirely", async () => {
+		await withCtxEnv({ limit: "400", threshold: "off" }, async () => {
+			const fake = new CtxChat(() => res("ack " + ctxFiller(120)), () => res("NOPE"));
+			const rt = ctxRuntime(fake);
+			const s = await rt.createSession({ cwd: testHome, title: "Off" });
+			const sid = s.session.id;
+			for (let i = 0; i < 8; i++) await ctxPrompt(rt, sid, `turn ${i}`);
+			expect(fake.summariserCalls).toBe(0);
+			expect(ctxMessages(rt, sid).length).toBe(16);
+			expect(
+				ctxMessages(rt, sid).some((m) => String((m as any).content ?? "").startsWith("[compacted history")),
+			).toBe(false);
+			expect(rt.contextInfo(sid).percent).toBeGreaterThan(50); // over the default threshold, still not compacted
+		});
+	});
+
+	test("auto-compaction never fires for a history below MIN_COMPACT_MESSAGES", async () => {
+		await withCtxEnv({ limit: "10", threshold: "0.5" }, async () => {
+			const fake = new CtxChat(() => res("a".repeat(4000)), () => res("NOPE"));
+			const rt = ctxRuntime(fake);
+			const s = await rt.createSession({ cwd: testHome, title: "Small" });
+			const sid = s.session.id;
+			await ctxPrompt(rt, sid, "one");
+			expect(rt.contextInfo(sid).messages).toBe(2);
+			expect(rt.contextInfo(sid).percent).toBeGreaterThan(50);
+			expect(fake.summariserCalls).toBe(0);
+			expect(ctxMessages(rt, sid).length).toBe(2);
+		});
+	});
+
+	test("a summariser failure during auto-compaction does not break the run", async () => {
+		await withCtxEnv({ limit: "400", threshold: "0.5" }, async () => {
+			const fake = new CtxChat(
+				() => res("ack " + ctxFiller(120)),
+				() => {
+					throw new Error("auto-boom");
+				},
+			);
+			const rt = ctxRuntime(fake);
+			const s = await rt.createSession({ cwd: testHome, title: "AutoFail" });
+			const sid = s.session.id;
+			// 7 prompts: the 7th pushes the history past MIN_COMPACT_MESSAGES (12) while
+			// the estimated prompt is already over the 0.5 threshold.
+			for (let i = 0; i < 7; i++) await ctxPrompt(rt, sid, `turn ${i}`);
+
+			const to = agentOf(rt, sid, "TO")!;
+			expect(to.status).toBe("idle"); // the run finished, no error status
+			expect(to.error).toBeNull();
+			const logs = logsOf(rt, sid, to.id);
+			expect(logs.some((l) => l.type === "info" && /summariser failed \(auto-boom\)/i.test(l.text))).toBe(true);
+			expect(
+				ctxMessages(rt, sid).some((m) => String((m as any).content ?? "").includes("mechanical truncation")),
+			).toBe(true);
+		});
+	});
+
+	// -----------------------------------------------------------------------
+	// Persistence
+	// -----------------------------------------------------------------------
+
+	test("a compaction is persisted; the restored session carries the compacted history", async () => {
+		const fake = new CtxChat(() => res("ack"), () => res("PERSISTED_SUMMARY"));
+		const rt1 = ctxRuntime(fake, { persist: true });
+		const s = await rt1.createSession({ cwd: testHome, title: "PersistCompact" });
+		const sid = s.session.id;
+		seedPairs(rt1, sid, 8);
+		// Make sure the seeded history is what gets persisted.
+		await ctxPrompt(rt1, sid, "one more");
+		const r = await rt1.compactAgent(sid);
+		expect(r.ok).toBe(true);
+		const afterLen = ctxMessages(rt1, sid).length;
+		await rt1.flush();
+		await rt1.shutdown();
+
+		const onDisk = JSON.parse(readFileSync(join(testHome, "sessions", `${sid}.json`), "utf8"));
+		const persistedRoot = onDisk.agents.find((a: any) => a.def.name === "TO");
+		expect(persistedRoot.messages.length).toBe(afterLen);
+		expect(String(persistedRoot.messages[0].content).startsWith("[compacted history")).toBe(true);
+		expect(String(persistedRoot.messages[0].content)).toContain("PERSISTED_SUMMARY");
+		// The agent log was NOT rewritten by compaction.
+		expect(persistedRoot.log.some((l: any) => l.type === "assistant")).toBe(true);
+		expect(persistedRoot.log.some((l: any) => l.type === "user")).toBe(true);
+
+		const fake2 = new CtxChat(() => res("resumed"));
+		const rt2 = ctxRuntime(fake2, { persist: true });
+		expect(ctxMessages(rt2, sid).length).toBe(afterLen);
+		expect(String((ctxMessages(rt2, sid)[0] as any).content)).toContain("PERSISTED_SUMMARY");
+		expect(rt2.contextInfo(sid).messages).toBe(afterLen);
 	});
 });

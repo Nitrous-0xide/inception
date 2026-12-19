@@ -626,6 +626,130 @@ describe("daemon RPC", () => {
 		unsub();
 	});
 
+	test("context.get and agent.compact answer over RPC (root agent, no-op compact, error shapes)", async () => {
+		await startTestDaemon();
+		const c = await connectClient();
+
+		const snap = await c.call<SessionSnapshot>("session.create", { cwd: tempHome }, 2000);
+		const sid = snap.session.id;
+		const rootId = snap.session.rootAgentId;
+
+		// Both RPCs validate sessionId the same way as the rest of the daemon.
+		await expect(c.call("context.get", {}, 2000)).rejects.toThrow(
+			"context.get requires a 'sessionId' parameter",
+		);
+		await expect(c.call("agent.compact", {}, 2000)).rejects.toThrow(
+			"agent.compact requires a 'sessionId' parameter",
+		);
+
+		// Drive one real turn so the root agent has a small (non-empty) history.
+		const events: any[] = [];
+		const unsub = c.onEvent((ev) => events.push(ev));
+		const prompted = await c.call<any>(
+			"session.prompt",
+			{ sessionId: sid, text: "seed some history" },
+			2000,
+		);
+		expect(prompted).toEqual({ ok: true });
+		await waitFor(
+			() =>
+				events.some(
+					(e) =>
+						e.event === "agent.update" &&
+						e.data?.agent?.id === rootId &&
+						e.data?.agent?.status === "idle",
+				),
+			2000,
+			"TO idle after the seed prompt",
+		);
+		unsub();
+
+		// context.get with no agent ref targets the session's root TO.
+		const ctx = await c.call<any>("context.get", { sessionId: sid }, 2000);
+		expect(ctx.agent).toBe("TO");
+		expect(ctx.agentId).toBe(rootId);
+		expect(typeof ctx.tokens).toBe("number");
+		expect(ctx.tokens).toBeGreaterThan(0);
+		expect(typeof ctx.limit).toBe("number");
+		expect(ctx.limit).toBeGreaterThan(0);
+		// percent = tokens/limit*100 rounded to one decimal by the runtime.
+		expect(ctx.percent).toBe(Math.round((ctx.tokens / ctx.limit) * 1000) / 10);
+		expect(ctx.messages).toBeGreaterThanOrEqual(2);
+		expect(typeof ctx.threshold).toBe("number");
+
+		// A named ref is resolved case-insensitively to the same agent.
+		const byName = await c.call<any>("context.get", { sessionId: sid, agent: "to" }, 2000);
+		expect(byName.agentId).toBe(rootId);
+		expect(byName.tokens).toBe(ctx.tokens);
+
+		// agent.compact on a small history is a successful no-op (before === after).
+		const compacted = await c.call<any>("agent.compact", { sessionId: sid }, 2000);
+		expect(compacted.ok).toBe(true);
+		expect(compacted.agent).toBe("TO");
+		expect(compacted.agentId).toBe(rootId);
+		expect(typeof compacted.before).toBe("number");
+		expect(compacted.before).toBeGreaterThan(0);
+		expect(compacted.after).toBe(compacted.before);
+		expect(compacted.messagesBefore).toBe(compacted.messagesAfter);
+		expect(compacted.error).toBeUndefined();
+		// Same result when the ref is spelled out (tui sends { sessionId, agent }).
+		const compactedAgain = await c.call<any>(
+			"agent.compact",
+			{ sessionId: sid, agent: "TO" },
+			2000,
+		);
+		expect(compactedAgain.ok).toBe(true);
+		expect(compactedAgain.agentId).toBe(rootId);
+		expect(compactedAgain.before).toBe(compacted.before);
+		expect(compactedAgain.after).toBe(compacted.before);
+
+		// Unknown session: context.get throws (RPC error), compactAgent reports ok:false.
+		await expect(c.call("context.get", { sessionId: "missing" }, 2000)).rejects.toThrow(
+			"Session not found",
+		);
+		const missingCompact = await c.call<any>(
+			"agent.compact",
+			{ sessionId: "missing" },
+			2000,
+		);
+		expect(missingCompact).toEqual({
+			ok: false,
+			agent: "",
+			agentId: "",
+			before: 0,
+			after: 0,
+			messagesBefore: 0,
+			messagesAfter: 0,
+			error: "Session not found",
+		});
+
+		// Unknown agent ref: same split — RPC error for context.get, ok:false for compact.
+		await expect(
+			c.call("context.get", { sessionId: sid, agent: "nobody" }, 2000),
+		).rejects.toThrow("Agent not found: nobody");
+		const badRef = await c.call<any>(
+			"agent.compact",
+			{ sessionId: sid, agent: "nobody" },
+			2000,
+		);
+		expect(badRef.ok).toBe(false);
+		expect(badRef.error).toBe("Agent not found: nobody");
+
+		// A blank ref is treated as omitted (falls back to the root agent).
+		const blankRef = await c.call<any>("context.get", { sessionId: sid, agent: "   " }, 2000);
+		expect(blankRef.agentId).toBe(rootId);
+		const blankCompact = await c.call<any>(
+			"agent.compact",
+			{ sessionId: sid, agent: "  " },
+			2000,
+		);
+		expect(blankCompact.ok).toBe(true);
+		expect(blankCompact.agentId).toBe(rootId);
+
+		// Nothing was compacted away: the session still has its single agent.
+		const after = await c.call<SessionSnapshot>("session.attach", { sessionId: sid }, 2000);
+		expect(after.agents.some((a) => a.id === rootId)).toBe(true);
+	});
 	test("daemon.stop flushes replies, closes cleanly, and removes pid file + socket (double-stop safe)", async () => {
 		const sigintBefore = process.listenerCount("SIGINT");
 		const sigtermBefore = process.listenerCount("SIGTERM");

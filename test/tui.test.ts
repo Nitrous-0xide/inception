@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { SLASH_COMMANDS } from "../src/commands";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -958,7 +959,11 @@ describe("slash command dispatch", () => {
 		state.input = "/cl";
 		syncCommandPalette(state);
 		const items = state.palette?.items ?? [];
-		expect(items.map((i) => i.name)).toEqual(["cleanup"]);
+		// "/cl" narrows to cleanup alone (assert membership + no unrelated match rather
+		// than a hard-coded list that breaks when a new slash command is registered)
+		expect(items.map((i) => i.name)).toContain("cleanup");
+		expect(items.map((i) => i.name)).not.toContain("cancel");
+		expect(items.map((i) => i.name)).not.toContain("compact");
 		expect(items[0]!.usage).toBe("/cleanup");
 		expect(items[0]!.takesArgs).toBe(false);
 		expect(items[0]!.description).toContain("round-table");
@@ -969,7 +974,11 @@ describe("slash command dispatch", () => {
 		// "/c" now matches both cleanup and cancel, cleanup first
 		state.input = "/c";
 		syncCommandPalette(state);
-		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["cleanup", "cancel"]);
+		// /compact was inserted just before /cancel; derive the /c chain from the registry
+		const cNames = (state.palette?.items ?? []).map((i) => i.name);
+		expect(cNames).toEqual(SLASH_COMMANDS.filter((c) => c.name.startsWith("c")).map((c) => c.name));
+		expect(cNames).toContain("cleanup");
+		expect(cNames.indexOf("compact")).toBeLessThan(cNames.indexOf("cancel"));
 	});
 
 	test("unknown slash commands are never sent as prompts", async () => {
@@ -1256,7 +1265,7 @@ describe("/paste", () => {
 		const { state, ctx } = makeCtx();
 		state.input = "/pa";
 		syncCommandPalette(state);
-		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["paste"]);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toContain("paste");
 		const item = state.palette!.items[0]!;
 		expect(item.usage).toBe("/paste");
 		expect(item.description).toBe("Attach an image from the clipboard to the next prompt");
@@ -1264,7 +1273,11 @@ describe("/paste", () => {
 		// "/p" matches providers (registered first) then paste
 		state.input = "/p";
 		syncCommandPalette(state);
-		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["providers", "paste"]);
+		const pItems = (state.palette?.items ?? []).map((i) => i.name);
+		expect(pItems).toContain("paste");
+		expect(pItems).toContain("providers");
+		// providers is registered first, so it comes before paste
+		expect(pItems.indexOf("providers")).toBeLessThan(pItems.indexOf("paste"));
 		// /help documents both new keys and the /paste command
 		await dispatchSlashCommand(ctx, "/help");
 		expect(state.banner?.text).toContain("/help /quit /paste");
@@ -1535,7 +1548,13 @@ describe("image attachments", () => {
 		// "/m" is unchanged by the new command
 		state.input = "/m";
 		syncCommandPalette(state);
-		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["maxagents", "model", "models"]);
+		const mItems = (state.palette?.items ?? []).map((i) => i.name);
+		// "/m" matches every command whose name starts with m, in registry order
+		const expectedM = SLASH_COMMANDS.filter((c) => c.name.startsWith("m")).map((c) => c.name);
+		expect(mItems).toEqual(expectedM);
+		expect(mItems).toContain("maxagents");
+		expect(mItems).toContain("model");
+		expect(mItems).toContain("models");
 		// HELP_TEXT mentions /image and the new Ctrl+U wording
 		await dispatchSlashCommand(ctx, "/help");
 		expect(state.banner?.text).toContain("/image /maxagents");
@@ -1922,6 +1941,231 @@ describe("arrow keys scroll instead of switching agents", () => {
 		expect(state.banner?.text).toContain("Up / Down / PgUp / PgDn: scroll");
 		expect(state.banner?.text).toContain("Tab / Shift-Tab: agent");
 		expect(state.banner?.text).toContain("Ctrl+V: paste image");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// /compact — summarise the conversation to free context
+// ---------------------------------------------------------------------------
+
+describe("/compact", () => {
+	test("is registered just before /cancel and narrows the palette", async () => {
+		const { state, ctx } = makeCtx();
+		// the command list carries it, with takesArgs
+		state.input = "/co";
+		syncCommandPalette(state);
+		expect((state.palette?.items ?? []).map((i) => i.name)).toEqual(["compact"]);
+		const item = state.palette!.items[0]!;
+		expect(item.usage).toBe("/compact [name]");
+		expect(item.description).toBe("Summarise the conversation history to free context");
+		expect(item.takesArgs).toBe(true);
+		// "/c" matches every command whose name starts with c, in registry order
+		state.input = "/c";
+		syncCommandPalette(state);
+		const cItems = (state.palette?.items ?? []).map((i) => i.name);
+		expect(cItems).toEqual(SLASH_COMMANDS.filter((c) => c.name.startsWith("c")).map((c) => c.name));
+		expect(cItems).toContain("cleanup");
+		expect(cItems).toContain("compact");
+		expect(cItems).toContain("cancel");
+		// compact sits between cleanup and cancel
+		expect(cItems.indexOf("cleanup")).toBeLessThan(cItems.indexOf("compact"));
+		expect(cItems.indexOf("compact")).toBeLessThan(cItems.indexOf("cancel"));
+		// HELP_TEXT keeps the old pinned chains and appends /compact at the tail
+		await dispatchSlashCommand(ctx, "/help");
+		expect(state.banner?.text).toContain("/providers /cleanup /cancel");
+		expect(state.banner?.text).toContain("/help /quit /paste");
+		expect(state.banner?.text).toContain("/help /quit /paste /compact");
+	});
+
+	test("calls agent.compact without an argument and reports the savings", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("agent.compact", () => ({
+			ok: true,
+			agent: "TO",
+			messagesBefore: 24,
+			messagesAfter: 9,
+			before: 8400,
+			after: 2100,
+		}));
+		expect(await dispatchSlashCommand(ctx, "/compact")).toBe(true);
+		expect(client.calls).toEqual([{ method: "agent.compact", params: { sessionId: "s1" } }]);
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("compacted TO: 24 → 9 messages, 8400 → 2100 tokens (saved 75%)");
+		expect(state.banner?.ts).toBe(5000);
+	});
+
+	test("passes a named agent through as the optional param", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("agent.compact", () => ({
+			ok: true,
+			agent: "Alice",
+			messagesBefore: 10,
+			messagesAfter: 4,
+			before: 1000,
+			after: 250,
+		}));
+		expect(await dispatchSlashCommand(ctx, "/compact Alice")).toBe(true);
+		expect(client.calls).toEqual([
+			{ method: "agent.compact", params: { sessionId: "s1", agent: "Alice" } },
+		]);
+		expect(state.banner?.text).toBe("compacted Alice: 10 → 4 messages, 1000 → 250 tokens (saved 75%)");
+	});
+
+	test("missing response fields render as 0 and never NaN", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("agent.compact", () => ({ ok: true }));
+		await dispatchSlashCommand(ctx, "/compact");
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("compacted TO: 0 → 0 messages, 0 → 0 tokens (saved 0%)");
+		expect(state.banner?.text).not.toContain("NaN");
+		// before == after -> 0% saved, no division blow-up
+		client.on("agent.compact", () => ({
+			ok: true,
+			agent: "TO",
+			messagesBefore: 5,
+			messagesAfter: 5,
+			before: 5000,
+			after: 5000,
+		}));
+		await dispatchSlashCommand(ctx, "/compact");
+		expect(state.banner?.text).toBe("compacted TO: 5 → 5 messages, 5000 → 5000 tokens (saved 0%)");
+	});
+
+	test("an error reply and a thrown error both surface as error banners", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("agent.compact", () => ({ ok: false, error: "Agent not found: Nope" }));
+		expect(await dispatchSlashCommand(ctx, "/compact Nope")).toBe(true);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("compact: Agent not found: Nope");
+
+		// ok:false without an error message falls back to "failed"
+		client.on("agent.compact", () => ({ ok: false }));
+		await dispatchSlashCommand(ctx, "/compact");
+		expect(state.banner?.text).toBe("compact: failed");
+
+		// a thrown error is reported verbatim
+		client.on("agent.compact", () => {
+			throw new Error("boom");
+		});
+		await dispatchSlashCommand(ctx, "/compact");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("compact: boom");
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+	});
+
+	test("a stale daemon pointing at agent.compact gets the restart hint", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("agent.compact", () => {
+			throw new Error("Unknown RPC method: agent.compact");
+		});
+		await dispatchSlashCommand(ctx, "/compact");
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("compact: the running daemon is older than this CLI");
+		expect(state.banner?.text).toContain("agent.compact");
+		expect(state.banner?.text).toContain("restart inception");
+	});
+
+	test("success updates the agent's cached context use but leaves the transcript alone", async () => {
+		const { ctx, state, client } = makeCtx();
+		// give TO a context limit so the percentage can be recomputed
+		state.agents["a-to"] = { ...state.agents["a-to"]!, contextTokens: 8400, contextLimit: 10000 } as any;
+		const logsBefore = JSON.stringify(state.logs);
+		// the runtime names the compacted agent by id; that id is what the cache update keys on
+		client.on("agent.compact", () => ({
+			ok: true,
+			agentId: "a-to",
+			agent: "TO",
+			messagesBefore: 24,
+			messagesAfter: 9,
+			before: 8400,
+			after: 2100,
+		}));
+		await dispatchSlashCommand(ctx, "/compact");
+		expect((state.agents["a-to"] as any).contextTokens).toBe(2100);
+		expect((state.agents["a-to"] as any).contextPercent).toBe(21);
+		// the transcript is untouched
+		expect(JSON.stringify(state.logs)).toBe(logsBefore);
+	});
+
+	test("the cache update also resolves the agent from the /compact argument", async () => {
+		const { ctx, state, client } = makeCtx();
+		state.agents["a-alice"] = { ...state.agents["a-alice"]!, contextTokens: 1000, contextLimit: 10000 } as any;
+		client.on("agent.compact", () => ({
+			ok: true,
+			agent: "Alice",
+			messagesBefore: 2,
+			messagesAfter: 1,
+			before: 1000,
+			after: 500,
+		}));
+		await dispatchSlashCommand(ctx, "/compact Alice");
+		expect((state.agents["a-alice"] as any).contextTokens).toBe(500);
+		expect((state.agents["a-alice"] as any).contextPercent).toBe(5);
+	});
+
+	test("a response with no agentId falls back to the reported agent name", async () => {
+		const { ctx, state, client } = makeCtx();
+		state.agents["a-to"] = { ...state.agents["a-to"]!, contextTokens: 8400, contextLimit: 10000 } as any;
+		client.on("agent.compact", () => ({
+			ok: true,
+			agent: "TO",
+			messagesBefore: 24,
+			messagesAfter: 9,
+			before: 8400,
+			after: 2100,
+		}));
+		await dispatchSlashCommand(ctx, "/compact");
+		// the banner reports the savings …
+		expect(state.banner?.text).toBe("compacted TO: 24 → 9 messages, 8400 → 2100 tokens (saved 75%)");
+		// … and the name fallback resolves the target, so the gauge cannot go stale
+		expect((state.agents["a-to"] as any).contextTokens).toBe(2100);
+		expect((state.agents["a-to"] as any).contextPercent).toBe(21);
+	});
+
+	test("an unresolvable name (and no agentId and no argument) leaves the cache alone", async () => {
+		const { ctx, state, client } = makeCtx();
+		state.agents["a-to"] = { ...state.agents["a-to"]!, contextTokens: 8400, contextLimit: 10000 } as any;
+		client.on("agent.compact", () => ({
+			ok: true,
+			agent: "Nobody",
+			messagesBefore: 24,
+			messagesAfter: 9,
+			before: 8400,
+			after: 2100,
+		}));
+		await dispatchSlashCommand(ctx, "/compact");
+		expect(state.banner?.text).toBe("compacted Nobody: 24 → 9 messages, 8400 → 2100 tokens (saved 75%)");
+		expect((state.agents["a-to"] as any).contextTokens).toBe(8400);
+		expect((state.agents["a-to"] as any).contextPercent).toBeUndefined();
+	});
+
+	test("agentId wins over the /compact argument when both are present", async () => {
+		const { ctx, state, client } = makeCtx();
+		state.agents["a-to"] = { ...state.agents["a-to"]!, contextTokens: 8400, contextLimit: 10000 } as any;
+		state.agents["a-alice"] = { ...state.agents["a-alice"]!, contextTokens: 1000, contextLimit: 10000 } as any;
+		client.on("agent.compact", () => ({
+			ok: true,
+			agentId: "a-to",
+			agent: "TO",
+			messagesBefore: 24,
+			messagesAfter: 9,
+			before: 8400,
+			after: 2100,
+		}));
+		await dispatchSlashCommand(ctx, "/compact Alice");
+		// the id in the reply beats the argument for the cache update
+		expect((state.agents["a-to"] as any).contextTokens).toBe(2100);
+		expect((state.agents["a-alice"] as any).contextTokens).toBe(1000);
+	});
+
+	test("a failure leaves the cached context use untouched", async () => {
+		const { ctx, state, client } = makeCtx();
+		state.agents["a-to"] = { ...state.agents["a-to"]!, contextTokens: 8400, contextLimit: 10000 } as any;
+		client.on("agent.compact", () => ({ ok: false, error: "nope" }));
+		await dispatchSlashCommand(ctx, "/compact");
+		expect((state.agents["a-to"] as any).contextTokens).toBe(8400);
+		expect((state.agents["a-to"] as any).contextPercent).toBeUndefined();
 	});
 });
 

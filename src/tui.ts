@@ -56,7 +56,7 @@ const MAX_SCROLL = 50_000;
 const WHEEL_STEP_LINES = 3;
 
 export const HELP_TEXT =
-	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste · " +
+	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact · " +
 	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach";
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1098,52 @@ function setBanner(state: ClientState, level: "info" | "error", text: string, ts
 	state.banner = { level, text, ts };
 }
 
+/** A finite number from an RPC result, or `fallback` (undefined/garbage-safe). */
+function finiteOr(v: unknown, fallback: number): number {
+	const n = typeof v === "number" ? v : Number(v);
+	return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * After a successful /compact the agent's cached context use is stale: the
+ * model-facing history just shrank. Scale the snapshot fields the title-row
+ * gauge reads (contextTokens / contextPercent) when they are present.
+ *
+ * Which agent? In order of authority:
+ *   1. `res.agentId` — the runtime's own id (it always sends one; the primary path);
+ *   2. the /compact argument, resolved by id or name (the user's intent);
+ *   3. `res.agent` — the NAME the runtime reported. This is the fallback that
+ *      keeps the gauge honest if a reply ever arrives with a name but no id;
+ *      without it such a reply would refresh nothing and the gauge would sit
+ *      on a stale percentage until the next snapshot.
+ * Nothing is invented: no resolvable agent → no write; an agent without a
+ * contextLimit keeps no percentage.
+ *
+ * The fields are not on AgentSnapshot in src/types.ts (the runtime attaches
+ * them through a cast), so they are read and written through this local view.
+ */
+function applyCompactedContext(state: ClientState, res: any, arg: string): void {
+	const after = typeof res?.after === "number" && Number.isFinite(res.after) ? res.after : null;
+	if (after === null) return;
+	const reportedName = typeof res?.agent === "string" ? res.agent : "";
+	const agent =
+		(typeof res?.agentId === "string" && res.agentId ? state.agents?.[res.agentId] : undefined) ??
+		(arg ? findAgentByName(state, arg) : null) ??
+		(reportedName ? findAgentByName(state, reportedName) : null) ??
+		undefined;
+	if (!agent) return;
+	const widened = agent as AgentSnapshot & {
+		contextTokens?: number;
+		contextLimit?: number;
+		contextPercent?: number;
+	};
+	widened.contextTokens = after;
+	const limit = widened.contextLimit;
+	if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+		widened.contextPercent = Math.round((after / limit) * 1000) / 10;
+	}
+}
+
 function extractMax(res: any, fallback: number): number {
 	if (typeof res === "number" && Number.isFinite(res)) return Math.max(0, Math.floor(res));
 	if (res && typeof res === "object") {
@@ -1261,6 +1307,42 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 			} catch (err) {
 				if (!warnStaleDaemonRpc(state, "cleanup", "wire.clear", err, now())) {
 					setBanner(state, "error", `cleanup: ${errorMessage(err)}`, now());
+				}
+			}
+			return true;
+		}
+
+		case "compact": {
+			// /compact summarises the model-facing history of one agent (no argument →
+			// the session's root agent) so the next turns fit the context window
+			// again. It never falls through to a prompt: whatever the RPC says, the
+			// answer is a banner. The transcript pane is left alone — the runtime
+			// logs its own info entry for the compaction and the pane shows that.
+			try {
+				const res: any = await client.call(
+					"agent.compact",
+					arg ? { sessionId, agent: arg } : { sessionId },
+				);
+				if (res && typeof res === "object" && (res.ok === false || res.error)) {
+					setBanner(state, "error", `compact: ${res.error ?? "failed"}`, now());
+					return true;
+				}
+				const before = finiteOr(res?.before, 0);
+				const after = finiteOr(res?.after, 0);
+				const msgsBefore = finiteOr(res?.messagesBefore, 0);
+				const msgsAfter = finiteOr(res?.messagesAfter, 0);
+				const saved = before > 0 ? Math.round((1 - after / before) * 100) : 0;
+				const who = String(res?.agent ?? (arg || "TO"));
+				setBanner(
+					state,
+					"info",
+					`compacted ${who}: ${msgsBefore} → ${msgsAfter} messages, ${before} → ${after} tokens (saved ${saved}%)`,
+					now(),
+				);
+				applyCompactedContext(state, res, arg);
+			} catch (err) {
+				if (!warnStaleDaemonRpc(state, "compact", "agent.compact", err, now())) {
+					setBanner(state, "error", `compact: ${errorMessage(err)}`, now());
 				}
 			}
 			return true;

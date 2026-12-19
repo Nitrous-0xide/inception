@@ -263,6 +263,17 @@ format.ts). Layout:
   `state.scrollOffset` lines up from bottom; show scroll indicator when > 0. An empty transcript (and the no-agent pane) shows the same pink cat face
   (`faceSplash()`, centred, `LOGO_PINK`, `null` when it does not fit) above the hint text;
   there is no multi-line art.
+- The conversation title row also carries the CONTEXT GAUGE for the selected agent
+  (`contextGauge(agent, room)`): ` ctx <N>%` plus an 8-cell bar `[███░░░░░]`
+  (`CONTEXT_BAR_CELLS` 8, `█`/`░`, rounded from the same number as the label). Colour by fill
+  (`contextGaugeCodes`): < 60% dim green (114), 60–80% yellow (220), ≥ 80% red (203), ≥ 95%
+  bold red. The figures come from the optional snapshot fields `contextTokens` /
+  `contextLimit` (ground truth, `tokens / limit`) with `contextPercent` as the fallback
+  (`contextUseOf`); a snapshot carrying none of them draws no gauge. The gauge is
+  tick-stable — it never reads `state.tick`, so it is byte-identical every frame. It is
+  dropped bar-first and then entirely as the row runs out of room, never pushes the
+  switch-agent hint out, and is never drawn below `CONTEXT_GAUGE_MIN_W` (40 columns of
+  conversation pane).
 - Right top = **AGENT MAP** (`◆ AGENT MAP`, the single section that replaces the old AGENT
   TREE + LIVE LINKS pair). Primary is the round canvas from `renderRoundMap()` (described
   in the next bullet); the row view below is the fallback used when the canvas cannot be
@@ -335,10 +346,10 @@ format.ts). Layout:
 - Command palette (while the input starts with `/`): drawn directly above the input
   rule, only when `H >= 10`; its rows come out of the body budget. One header row plus at
   most 11 item rows — `paletteH = Math.min(1 + items.length, Math.max(2, Math.min(12,
-  H - chromeH - inputH - attachH - 2)))` — so with the 13 registered commands at least two
+  H - chromeH - inputH - attachH - 2)))` — so with the 14 registered commands at least three
   are always off-screen; the list windows with the selection
   (`start = clamp(selected - floor(avail / 2), 0, items.length - avail)`). The header shows
-  the selected index and the true count (`3/13`).
+  the selected index and the true count (`3/14`).
 - Use sensible 256-color styling; reset at line ends. No `Date.now()` dependence for
   determinism except static formatting of timestamps already in entries.
 - Animation is colour-only except for the streaming cursor, and a pure function of
@@ -367,7 +378,8 @@ lists up to 5 model ids from the active provider via `models.list`, then `… (+
 `/model <id>` / `/model auto` switch the model), `/models [provider]`, `/providers`,
 `/image <path|clear>` (alias `/img`), `/cleanup`, `/help`, `/cancel <name>`,
 `/sessions`, `/select <name>`, `/quit`, `/exit`, `/paste` (attaches the OS clipboard
-image; takes no arguments); other text →
+image; takes no arguments), `/compact [name]` (summarise that agent's model-facing history;
+no name targets the session's root agent; never falls through to a prompt); other text →
 `client.call("session.prompt", { sessionId, text, images? })` (send `images` only when
 `state.attachments` is non-empty, so a plain prompt's params stay `{ sessionId, text }`);
 clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (clear input), Tab /
@@ -385,9 +397,9 @@ updates links (`LinkState`, pair key = sorted ids joined by `|`, TTL 12s pruned 
 loop), pending streams, and returns true when a redraw is needed. Catch RPC errors and show
 in `state.banner`.
 
-`HELP_TEXT` (shown by `/help`) lists `/image`, `/cleanup` and `/paste` in its command run
+`HELP_TEXT` (shown by `/help`) lists `/image`, `/cleanup`, `/paste` and `/compact` in its
 (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help
-/quit /paste`) and its key line reads
+/quit /paste /compact`) and its key line reads
 `Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map ·
 Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image ·
 Ctrl+C: detach`.
@@ -452,7 +464,61 @@ banner whenever an RPC rejects with `unknown RPC method`: `/cleanup` (`what` `cl
 and a rejected `session.prompt` with images attached (`what` `prompt`, `method`
 `image attachments`) shows
 `prompt: the running daemon is older than this CLI (v<VERSION>) and has no image attachments — restart inception to enable it`
-while leaving the attachments queued. Every other error keeps its ordinary message.
+while leaving the attachments queued; `/compact` (`what` `compact`, `method` `agent.compact`)
+shows `compact: the running daemon is older than this CLI (v<VERSION>) and has no
+agent.compact — restart inception to enable it`. Every other error keeps its ordinary
+message.
+
+### Compaction (runtime + TUI)
+
+`context.get` (daemon case `context.get` → `runtime.contextInfo(sessionId, agentRef?)`) returns
+`{ agent, agentId, tokens, limit, percent, messages, threshold }` and throws
+`Session not found` / `Agent not found: <ref>`. `agent.compact` →
+`runtime.compactAgent(sessionId, agentRef?)` returns
+`{ ok, agent, agentId, before, after, messagesBefore, messagesAfter, error? }` and never
+rejects for expected failures (it reports `ok: false` with `error`).
+
+The compaction itself (`maybeAutoCompact` / `compact`) is guarded by
+`MIN_COMPACT_MESSAGES` (12 — shorter histories are never touched), a per-agent
+re-entrancy set, and `autoCompactThreshold()` (`INCEPTION_CONTEXT_AUTOCOMPACT_THRESHOLD`,
+default `DEFAULT_AUTOCOMPACT_THRESHOLD` 0.8; `0`/`off` disables). It keeps the last
+`compactKeepCount()` messages verbatim (`INCEPTION_CONTEXT_COMPACT_KEEP`, default
+`DEFAULT_COMPACT_KEEP` 8, floor 2; `computeTailStart` never orphans a `tool` message from
+its assistant `tool_call`) and replaces the older prefix with ONE summariser chat call as a
+single `user` message:
+`[compacted history — <n> earlier messages summarised]\n<summary>`
+(`COMPACT_MARKER_PREFIX`). If the summariser throws or returns nothing it logs
+`Context compaction warning: …` and falls back to `mechanicalSummary()` (a mechanical
+truncation tagged with the original count); if even that would not shrink the history it
+returns a no-op instead of making things worse. On success it logs
+`Compacted context: <N> messages → summary (<before>% → <after>%)`, emits an update and
+persists. The agent loop calls `maybeAutoCompact` before every model call and catches
+failures (`Context compaction warning: … (continuing with the full history).`).
+
+`contextLimitFor(provider, model, config)` resolves the window: `INCEPTION_CONTEXT_LIMIT`
+env → `config.contextLimit` → model table → provider-family table →
+`DEFAULT_CONTEXT_LIMIT` (128k). The model table matches most-specific-first: `gemini-1.5-pro`
+2M, `gemini` 1M, `claude` 200k, `gpt-5` / `gpt-4.1` / `gpt-4o` / `gpt-4-turbo` 128k, `gpt-4-`
+8192, `gpt-3.5` 16385, `o1`/`o3`/`o4` 128k, `deepseek` 65536, `qwen3` 128k, `qwen` 32768,
+`llama-3` 128k, `llama` 32768, `mistral-large` 128k, `mistral`/`mixtral` 32768, `grok` 131072,
+`kimi`/`moonshot` 128k, `glm` 128k, `command-r` 128k; a bare provider name still maps to a
+family (anthropic/claude 200k, gemini/google 1M, deepseek 65536, qwen/dashscope 32768).
+
+`estimateTokens(messages, extraText?)` is a cheap heuristic: ~4 chars per token for text
+(`CHARS_PER_TOKEN` 4, `Math.ceil`), a flat `IMAGE_TOKEN_COST` (1000) per `image_url` part,
+`MESSAGE_TOKEN_OVERHEAD` (4) per message, `tool_calls` JSON at chars/4, plus optional
+`extraText` (e.g. a system prompt). Every agent snapshot carries `contextTokens`,
+`contextLimit` and `contextPercent` (rounded to 0.1%) through an intersection cast —
+`AgentSnapshot` in `src/types.ts` is NOT widened, so consumers read them as optional fields
+(the same fields the TUI's title-row gauge reads, see the render.ts contract above).
+
+In the TUI, `/compact [name]` calls `agent.compact` with `{ sessionId, agent: arg }` when a
+name is given and `{ sessionId }` otherwise, then shows the info banner
+`compacted <agent>: <messagesBefore> → <messagesAfter> messages, <before> → <after> tokens (saved <pct>%)`
+and scales the cached snapshot fields down (`applyCompactedContext`) so the title-row gauge
+updates without a refresh. A rejection or `ok: false` shows `compact: <message>` (except the
+`unknown RPC method` case, which `warnStaleDaemonRpc` rewrites — see above). The transcript
+pane is not touched: the runtime's own info log entry is what appears there.
 
 ### src/update.ts
 
@@ -465,11 +531,11 @@ optional `onProgress(received, total | null, done)` callback, which feeds
 
 While the asset downloads one live progress line is written to STDERR (never stdout —
 that would corrupt `-p` print mode and the TUI):
-`inception: downloading v0.1.6 — 42% [██████░░░░░░░░░░] 48.1/115.8 MB`.
+`inception: downloading vX.Y.Z — 42% [██████░░░░░░░░░░] 48.1/115.8 MB`.
 On a TTY it is redrawn in place with `\r`, throttled to at most 10 writes/s (default
 `throttleMs` 100); when stderr is redirected only the start line, every 10% step and the
 final 100% line are printed on their own lines. Without a `Content-Length` the bar and
-percentage are omitted (`inception: downloading v0.1.6 — 48.1 MB`). Then
+percentage are omitted (`inception: downloading vX.Y.Z — 48.1 MB`). Then
 `inception: verifying checksum…` and the existing
 `inception: updated to vX.Y.Z — restarting`; a failure prints
 `inception: update failed (<reason>)`. Progress is silent when up to date, offline or
@@ -483,7 +549,7 @@ goes through a try/catch and the default sink is `process.stderr.write`.
 : Promise<{ runtime: InceptionRuntime; server: RpcServer; stop: () => Promise<void> }>`
 and runs when `import.meta.main`. Methods to handle (delegate to runtime; wrap errors):
 `ping`, `session.create`, `session.list`, `session.attach`, `session.prompt`,
-`agent.cancel`, `session.delete`, `wire.clear`, `maxagents.get`, `maxagents.set`,
+`agent.cancel`, `session.delete`, `wire.clear`, `context.get`, `agent.compact`, `maxagents.get`, `maxagents.set`,
 `daemon.stop`. `session.prompt` accepts an optional `images: string[]` (local file
 paths) and may omit `text` for an image-only prompt — it forwards to
 `runtime.prompt(sessionId, text, params.images)`. `wire.clear` takes `{ sessionId }` and
@@ -508,6 +574,8 @@ class InceptionRuntime {
   cancelAgent(sessionId: string, target: string, subtree?: boolean): Promise<{ ok: boolean; cancelled?: string[]; error?: string }>;
   deleteSession(sessionId: string): Promise<{ ok: boolean; error?: string }>;
   clearWire(sessionId: string): Promise<{ ok: boolean; cleared: number }>;
+  contextInfo(sessionId: string, agentRef?: string | null): { agent: string; agentId: string; tokens: number; limit: number; percent: number; messages: number; threshold: number };
+  compactAgent(sessionId: string, agentRef?: string | null): Promise<{ ok: boolean; agent: string; agentId: string; before: number; after: number; messagesBefore: number; messagesAfter: number; error?: string }>;
   getSession(sessionId: string): SessionDef | null;
   flush(): Promise<void>;
   shutdown(): Promise<void>;

@@ -199,6 +199,260 @@ function summarizeArgs(raw: string, max = 200): string {
 	return oneLine(s, max);
 }
 
+
+// ---------------------------------------------------------------------------
+// Context usage: token estimate, context-window lookup, compaction knobs
+// ---------------------------------------------------------------------------
+
+/** Flat token cost charged for one image part (its base64 payload is never counted). */
+export const IMAGE_TOKEN_COST = 1000;
+/** Per-message framing overhead (role markers, separators). */
+export const MESSAGE_TOKEN_OVERHEAD = 4;
+/** Context window assumed when neither env, config nor the model table says otherwise. */
+export const DEFAULT_CONTEXT_LIMIT = 128_000;
+/** Auto-compaction fires at this fraction of the context window (0..1). */
+export const DEFAULT_AUTOCOMPACT_THRESHOLD = 0.8;
+/** How many trailing messages compaction keeps verbatim. */
+export const DEFAULT_COMPACT_KEEP = 8;
+/** Histories shorter than this are never compacted. */
+export const MIN_COMPACT_MESSAGES = 12;
+/** First line of the marker message a compacted prefix becomes. */
+export const COMPACT_MARKER_PREFIX = "[compacted history";
+
+/** Chars per estimated token for text. */
+const CHARS_PER_TOKEN = 4;
+
+const SUMMARIZER_SYSTEM_PROMPT =
+	"You are compacting an agent's conversation history. Write a dense summary that preserves " +
+	"decisions, file paths, commands, errors, open tasks and the agent's current goal. " +
+	"Keep it under ~600 words.";
+
+/** Model id -> context window, most specific first. First match wins. */
+const CONTEXT_LIMIT_TABLE: Array<[RegExp, number]> = [
+	[/^gemini-1\.5-pro/i, 2_000_000],
+	[/^gemini/i, 1_000_000],
+	[/^claude/i, 200_000],
+	[/^gpt-5/i, 128_000],
+	[/^gpt-4\.1/i, 128_000],
+	[/^gpt-4o/i, 128_000],
+	[/^gpt-4-turbo/i, 128_000],
+	[/^gpt-4-/i, 8_192],
+	[/^gpt-3\.5/i, 16_385],
+	[/^o[134](-|$)/i, 128_000],
+	[/^deepseek/i, 65_536],
+	[/^qwen3/i, 128_000],
+	[/^qwen/i, 32_768],
+	[/^llama-3/i, 128_000],
+	[/^llama/i, 32_768],
+	[/^mistral-large/i, 128_000],
+	[/^mistral/i, 32_768],
+	[/^mixtral/i, 32_768],
+	[/^grok/i, 131_072],
+	[/^kimi|^moonshot/i, 128_000],
+	[/^glm/i, 128_000],
+	[/^command-r/i, 128_000],
+];
+
+function envPositiveInt(name: string): number | undefined {
+	const raw = process.env[name];
+	if (raw === undefined || raw.trim() === "") return undefined;
+	const n = Number.parseInt(raw.trim(), 10);
+	if (!Number.isFinite(n) || n <= 0) return undefined;
+	return Math.floor(n);
+}
+
+/**
+ * Context window (in tokens) for a provider/model.
+ *
+ * Priority: INCEPTION_CONTEXT_LIMIT env -> config.contextLimit -> model table
+ * -> provider-name family -> DEFAULT_CONTEXT_LIMIT (128k).
+ */
+export function contextLimitFor(
+	providerOrModel?: string | null,
+	model?: string | null,
+	config?: InceptionConfig,
+): number {
+	const fromEnv = envPositiveInt("INCEPTION_CONTEXT_LIMIT");
+	if (fromEnv !== undefined) return fromEnv;
+
+	let cfg: InceptionConfig | undefined = config;
+	if (!cfg) {
+		try {
+			cfg = loadConfig();
+		} catch {
+			cfg = undefined;
+		}
+	}
+	const cfgLimit = (cfg as any)?.contextLimit;
+	if (typeof cfgLimit === "number" && Number.isFinite(cfgLimit) && cfgLimit > 0) {
+		return Math.floor(cfgLimit);
+	}
+
+	const args = [providerOrModel, model].filter(
+		(x): x is string => typeof x === "string" && x.trim() !== "",
+	);
+	for (const raw of args) {
+		const candidate = raw.trim();
+		for (const [re, limit] of CONTEXT_LIMIT_TABLE) {
+			if (re.test(candidate)) return limit;
+		}
+	}
+	// A provider name alone ("anthropic", "google", ...) still tells us the family.
+	for (const raw of args) {
+		const p = raw.trim().toLowerCase();
+		if (p.includes("anthropic") || p.includes("claude")) return 200_000;
+		if (p.includes("gemini") || p.includes("google")) return 1_000_000;
+		if (p.includes("deepseek")) return 65_536;
+		if (p.includes("qwen") || p.includes("dashscope")) return 32_768;
+	}
+	return DEFAULT_CONTEXT_LIMIT;
+}
+
+/** Auto-compaction threshold in (0,1]. `INCEPTION_CONTEXT_AUTOCOMPACT_THRESHOLD=0|off` disables it. */
+export function autoCompactThreshold(): number {
+	const raw = process.env.INCEPTION_CONTEXT_AUTOCOMPACT_THRESHOLD;
+	if (raw !== undefined) {
+		const s = raw.trim().toLowerCase();
+		if (s !== "") {
+			if (s === "off" || s === "false" || s === "no" || s === "disabled" || s === "none") return 0;
+			const n = Number(s);
+			if (Number.isFinite(n)) {
+				if (n <= 0) return 0;
+				return n >= 1 ? 1 : n;
+			}
+		}
+	}
+	return DEFAULT_AUTOCOMPACT_THRESHOLD;
+}
+
+/** How many trailing messages compaction keeps verbatim. */
+export function compactKeepCount(): number {
+	const fromEnv = envPositiveInt("INCEPTION_CONTEXT_COMPACT_KEEP");
+	if (fromEnv !== undefined) return Math.max(2, fromEnv);
+	return DEFAULT_COMPACT_KEEP;
+}
+
+/** Rough token cost of a string: chars / 4, rounded up. */
+function textTokens(text: string): number {
+	if (!text) return 0;
+	return Math.ceil(text.length / CHARS_PER_TOKEN);
+}
+
+/**
+ * Cheap heuristic estimate of the prompt size (in tokens) of a message list.
+ *
+ * ~4 chars per token for text (string content or text parts of an array),
+ * a flat IMAGE_TOKEN_COST per image part, MESSAGE_TOKEN_OVERHEAD per message,
+ * tool_calls JSON at chars/4, plus optional `extraText` (e.g. a system prompt).
+ */
+export function estimateTokens(
+	messages: Array<LlmMessage | { role: "system"; content: string }>,
+	extraText?: string,
+): number {
+	let total = 0;
+	for (const m of Array.isArray(messages) ? messages : []) {
+		if (!m || typeof m !== "object") continue;
+		total += MESSAGE_TOKEN_OVERHEAD;
+		const content = (m as any).content;
+		if (typeof content === "string") {
+			total += textTokens(content);
+		} else if (Array.isArray(content)) {
+			for (const part of content as LlmContentPart[]) {
+				if (!part || typeof part !== "object") continue;
+				if ((part as any).type === "text") {
+					total += textTokens(String((part as any).text ?? ""));
+				} else if ((part as any).type === "image_url" || (part as any).image_url) {
+					total += IMAGE_TOKEN_COST;
+				}
+			}
+		}
+		const calls = (m as any).tool_calls;
+		if (Array.isArray(calls) && calls.length) {
+			let json = "";
+			try {
+				json = JSON.stringify(calls);
+			} catch {
+				json = "";
+			}
+			total += textTokens(json);
+		}
+	}
+	if (typeof extraText === "string" && extraText.length) total += textTokens(extraText);
+	return total;
+}
+
+/** Render one message as compact text for the summariser prompt. */
+function serializeMessageForSummary(m: LlmMessage): string {
+	if (!m || typeof m !== "object") return "";
+	if (m.role === "user") {
+		const content = (m as any).content;
+		if (typeof content === "string") return `user:\n${content}`;
+		if (Array.isArray(content)) {
+			const bits: string[] = [];
+			let images = 0;
+			for (const part of content as LlmContentPart[]) {
+				if (!part || typeof part !== "object") continue;
+				if ((part as any).type === "text") bits.push(String((part as any).text ?? ""));
+				else if ((part as any).type === "image_url") images += 1;
+			}
+			return `user:\n${bits.join("\n")}${images ? `\n[${images} image${images === 1 ? "" : "s"} attached]` : ""}`;
+		}
+		return `user:\n${String(content ?? "")}`;
+	}
+	if (m.role === "assistant") {
+		const content = typeof (m as any).content === "string" ? (m as any).content : "";
+		const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+		const lines: string[] = [];
+		if (content.trim()) lines.push(content);
+		for (const call of calls) {
+			lines.push(`[tool_call ${call?.function?.name ?? ""}] ${call?.function?.arguments ?? ""}`);
+		}
+		return `assistant:\n${lines.join("\n")}`;
+	}
+	if (m.role === "tool") {
+		const name = (m as any).name ? ` ${(m as any).name}` : "";
+		return `tool${name} (${String((m as any).tool_call_id ?? "")}):\n${String(m.content ?? "")}`;
+	}
+	return `${(m as any).role ?? "unknown"}:`;
+}
+
+/**
+ * Index where the verbatim tail must start so that no `tool` message is ever
+ * orphaned: every tool result stays with the assistant message that requested
+ * it. Returns 0 when the whole history has to be kept.
+ */
+function computeTailStart(messages: LlmMessage[], keep: number): number {
+	const n = messages.length;
+	let start = Math.max(0, n - Math.max(1, Math.floor(keep)));
+	let guard = 0;
+	while (start > 0 && guard++ < n + 4) {
+		// Never cut between an assistant tool_call and its tool results.
+		if (messages[start]?.role === "tool") {
+			start--;
+			continue;
+		}
+		const m = messages[start];
+		if (
+			m &&
+			m.role === "assistant" &&
+			Array.isArray((m as any).tool_calls) &&
+			(m as any).tool_calls.length
+		) {
+			start--;
+			continue;
+		}
+		break;
+	}
+	return start;
+}
+
+/** Optional context-usage gauges attached to snapshots (not in src/types.ts). */
+export interface AgentContextFields {
+	contextTokens: number;
+	contextLimit: number;
+	contextPercent: number;
+}
+
 export class InceptionRuntime {
 	private config: InceptionConfig;
 	private provider: ProviderConfig | null = null;
@@ -218,6 +472,8 @@ export class InceptionRuntime {
 	private logCounter = 0;
 	private msgCounter = 0;
 	private shuttingDown = false;
+	/** Agents currently being compacted (re-entrancy guard). */
+	private compacting = new Set<string>();
 
 	constructor(opts: RuntimeOptions = {}) {
 		if (opts.home) process.env.INCEPTION_HOME = opts.home;
@@ -257,7 +513,19 @@ export class InceptionRuntime {
 	}
 
 	private snapshotAgent(agent: AgentState): AgentSnapshot {
-		return { ...agent.def, inboxCount: agent.inbox.length };
+		const limit = this.contextLimitForAgent();
+		const tokens = estimateTokens(agent.messages);
+		// Context gauges ride on the snapshot as OPTIONAL fields. `AgentSnapshot`
+		// (src/types.ts) is not widened, so the object is cast through an
+		// intersection here; the TUI reads `contextTokens` / `contextLimit` /
+		// `contextPercent` when present and omits the gauge when absent.
+		return {
+			...agent.def,
+			inboxCount: agent.inbox.length,
+			contextTokens: tokens,
+			contextLimit: limit,
+			contextPercent: Math.round((tokens / limit) * 1000) / 10,
+		} as AgentSnapshot & AgentContextFields;
 	}
 
 	private emitUpdate(agent: AgentState): void {
@@ -320,6 +588,287 @@ export class InceptionRuntime {
 		const session = this.sessions.get(sessionId);
 		if (!session) return;
 		this.emit({ event: "session.update", sessionId, data: { session: { ...session.def } } });
+	}
+
+	// -----------------------------------------------------------------------
+	// Context accounting & compaction (RPC-level API)
+	// -----------------------------------------------------------------------
+
+	/** Context window for the runtime's active provider/model. Never throws. */
+	private contextLimitForAgent(config?: InceptionConfig): number {
+		let model = this.provider?.model;
+		let prov = this.provider?.provider;
+		if (!model) {
+			try {
+				const cfg = config ?? this.config ?? loadConfig();
+				const d = resolveProviderDetailed(cfg, { requireModel: false });
+				model = d.model || cfg.model;
+				prov = d.name || cfg.provider;
+			} catch {
+				model = undefined;
+				prov = undefined;
+			}
+		}
+		return contextLimitFor(prov, model, config ?? this.config);
+	}
+
+	/** Resolve the agent a context RPC targets: default = the session's root TO. */
+	private resolveContextAgent(sessionId: string, agentRef?: string | null): AgentState | null {
+		const session = this.sessions.get(sessionId);
+		if (!session) return null;
+		const ref = typeof agentRef === "string" ? agentRef.trim() : "";
+		if (!ref) return this.agents.get(session.def.rootAgentId) ?? null;
+		return this.resolveAgent(ref, sessionId);
+	}
+
+	/**
+	 * RPC `context.get`: context usage for one agent of a session.
+	 *
+	 * Throws "Session not found" / "Agent not found: <ref>" so the daemon layer
+	 * turns them into RPC errors.
+	 */
+	contextInfo(
+		sessionId: string,
+		agentRef?: string | null,
+	): {
+		agent: string;
+		agentId: string;
+		tokens: number;
+		limit: number;
+		percent: number;
+		messages: number;
+		threshold: number;
+	} {
+		const session = this.sessions.get(sessionId);
+		if (!session) throw new Error("Session not found");
+		const agent = this.resolveContextAgent(sessionId, agentRef);
+		if (!agent) throw new Error(`Agent not found: ${String(agentRef ?? "")}`);
+		const limit = this.contextLimitForAgent();
+		const tokens = estimateTokens(agent.messages);
+		return {
+			agent: agent.def.name,
+			agentId: agent.def.id,
+			tokens,
+			limit,
+			percent: Math.round((tokens / limit) * 1000) / 10,
+			messages: agent.messages.length,
+			threshold: autoCompactThreshold(),
+		};
+	}
+
+	/**
+	 * RPC `agent.compact`: compact one agent's model-facing history NOW.
+	 *
+	 * Never rejects for expected failures — returns `{ ok: false, error }`.
+	 */
+	async compactAgent(
+		sessionId: string,
+		agentRef?: string | null,
+	): Promise<{
+		ok: boolean;
+		agent: string;
+		agentId: string;
+		before: number;
+		after: number;
+		messagesBefore: number;
+		messagesAfter: number;
+		error?: string;
+	}> {
+		const session = this.sessions.get(sessionId);
+		if (!session) {
+			return {
+				ok: false,
+				agent: "",
+				agentId: "",
+				before: 0,
+				after: 0,
+				messagesBefore: 0,
+				messagesAfter: 0,
+				error: "Session not found",
+			};
+		}
+		const agent = this.resolveContextAgent(sessionId, agentRef);
+		if (!agent) {
+			return {
+				ok: false,
+				agent: "",
+				agentId: "",
+				before: 0,
+				after: 0,
+				messagesBefore: 0,
+				messagesAfter: 0,
+				error: `Agent not found: ${String(agentRef ?? "")}`,
+			};
+		}
+		const res = await this.compact(agent);
+		return {
+			ok: res.ok,
+			agent: agent.def.name,
+			agentId: agent.def.id,
+			before: res.before,
+			after: res.after,
+			messagesBefore: res.messagesBefore,
+			messagesAfter: res.messagesAfter,
+			...(res.error ? { error: res.error } : {}),
+		};
+	}
+
+	/**
+	 * The compaction itself. Keeps the last `compactKeepCount()` messages
+	 * verbatim (never orphaning a `tool` message from its assistant tool_call),
+	 * summarises the older prefix with ONE chatFn call, and replaces the prefix
+	 * with a single user message:
+	 *   `[compacted history — <n> earlier messages summarised]\n<summary>`
+	 * On summariser failure it falls back to a mechanical truncation.
+	 */
+	private async compact(agent: AgentState): Promise<{
+		ok: boolean;
+		before: number;
+		after: number;
+		messagesBefore: number;
+		messagesAfter: number;
+		error?: string;
+	}> {
+		const messagesBefore = agent.messages.length;
+		const before = estimateTokens(agent.messages);
+		const limit = this.contextLimitForAgent();
+		const noop = { ok: true, before, after: before, messagesBefore, messagesAfter: messagesBefore };
+
+		// Re-entrancy guard: never compact the same agent twice at once.
+		if (this.compacting.has(agent.def.id)) return noop;
+		if (messagesBefore < MIN_COMPACT_MESSAGES) return noop;
+
+		const tailStart = computeTailStart(agent.messages, compactKeepCount());
+		if (tailStart <= 0) return noop;
+		const prefix = agent.messages.slice(0, tailStart);
+		if (!prefix.length) return noop;
+
+		this.compacting.add(agent.def.id);
+		try {
+			let summary = "";
+			let usedFallback = false;
+			try {
+				summary = await this.summarizePrefix(agent, prefix);
+			} catch (err: any) {
+				usedFallback = true;
+				const reason = String(err?.message ?? err ?? "unknown error");
+				this.logAgent(agent, {
+					type: "info",
+					text: `Context compaction warning: summariser failed (${reason}); falling back to mechanical truncation.`,
+				});
+			}
+			if (!usedFallback && !summary.trim()) {
+				usedFallback = true;
+				this.logAgent(agent, {
+					type: "info",
+					text: "Context compaction warning: summariser returned an empty summary; falling back to mechanical truncation.",
+				});
+			}
+			if (usedFallback) summary = this.mechanicalSummary(prefix);
+
+			const tail = agent.messages.slice(tailStart);
+			const build = (text: string): LlmMessage[] => [
+				{
+					role: "user",
+					content:
+						`[compacted history — ${tailStart} earlier messages summarised]\n` +
+						String(text).trim(),
+				},
+				...tail,
+			];
+
+			let nextMessages = build(summary);
+			let after = estimateTokens(nextMessages);
+			if (usedFallback && after >= before) {
+				// The excerpt form did not save tokens (tiny messages) — retry with the
+				// bare marker note, and if even that does not shrink the history, leave
+				// the history exactly as it was (a no-op, not a regression).
+				nextMessages = build(this.mechanicalSummary(prefix, 0));
+				after = estimateTokens(nextMessages);
+				if (after >= before) return noop;
+			}
+
+			agent.messages = nextMessages;
+			const messagesAfter = agent.messages.length;
+			const pctBefore = Math.round((before / limit) * 1000) / 10;
+			const pctAfter = Math.round((after / limit) * 1000) / 10;
+			this.logAgent(agent, {
+				type: "info",
+				text:
+					`Compacted context: ${messagesBefore} messages → summary ` +
+					`(${pctBefore}% → ${pctAfter}%)`,
+			});
+			agent.def.updatedAt = now();
+			this.emitUpdate(agent);
+			this.persist(agent.def.sessionId);
+			return { ok: true, before, after, messagesBefore, messagesAfter };
+		} finally {
+			this.compacting.delete(agent.def.id);
+		}
+	}
+
+	/** One summarisation LLM call over the old prefix. Throws on failure. */
+	private async summarizePrefix(agent: AgentState, prefix: LlmMessage[]): Promise<string> {
+		const provider = await this.getProvider();
+		const body = prefix.map((m) => serializeMessageForSummary(m)).join("\n\n");
+		const userText =
+			`Summarise the following ${prefix.length} messages from an agent's conversation ` +
+			`history. Preserve decisions, file paths, commands, errors, open tasks and the ` +
+			`agent's current goal.\n\n${body}`;
+		const result = await this.chatFn({
+			baseUrl: provider.baseUrl,
+			apiKey: provider.apiKey,
+			model: provider.model,
+			messages: [
+				{ role: "system", content: SUMMARIZER_SYSTEM_PROMPT },
+				{ role: "user", content: userText },
+			],
+			tools: [],
+			signal: agent.abort?.signal,
+			maxTokens: provider.maxTokens ?? this.config.maxTokens,
+			headers: provider.headers,
+		});
+		const text = typeof result?.content === "string" ? result.content.trim() : "";
+		if (!text) throw new Error("summariser returned no content");
+		return text;
+	}
+
+	/**
+	 * Mechanical fallback: a marker line plus as many trailing one-line message
+	 * excerpts as fit in a budget of HALF the tokens the dropped prefix cost.
+	 * That way the fallback can never make a tiny history bigger.
+	 */
+	private mechanicalSummary(prefix: LlmMessage[], budgetCharsOverride?: number): string {
+		const note = `(mechanical truncation — summariser unavailable; ${prefix.length} earlier messages dropped)`;
+		const prefixTokens = estimateTokens(prefix);
+		let charBudget =
+			budgetCharsOverride !== undefined
+				? budgetCharsOverride
+				: Math.floor((prefixTokens / 2) * CHARS_PER_TOKEN) - note.length;
+		const kept: string[] = [];
+		if (charBudget > 0) {
+			const lines = prefix.map((m) => oneLine(serializeMessageForSummary(m), 240));
+			for (let i = lines.length - 1; i >= 0 && charBudget > 0; i--) {
+				const line = lines[i];
+				if (!line || line.length > charBudget) break;
+				kept.unshift(line);
+				charBudget -= line.length + 1;
+			}
+		}
+		return kept.length ? `${note}\n${kept.join("\n")}` : note;
+	}
+
+	/** Agent-loop guard: compact only at/over the threshold and only when it helps. */
+	private async maybeAutoCompact(agent: AgentState): Promise<boolean> {
+		const threshold = autoCompactThreshold();
+		if (threshold <= 0) return false;
+		if (agent.messages.length < MIN_COMPACT_MESSAGES) return false;
+		const limit = this.contextLimitForAgent();
+		if (limit <= 0) return false;
+		const tokens = estimateTokens(agent.messages);
+		if (tokens / limit < threshold) return false;
+		const res = await this.compact(agent);
+		return res.ok && res.messagesAfter < res.messagesBefore;
 	}
 
 	// -----------------------------------------------------------------------
@@ -576,6 +1125,7 @@ export class InceptionRuntime {
 		agent.abort = new AbortController();
 		agent.cancelReason = null;
 		agent.sentToParentThisRun = false;
+		this.compacting.delete(agent.def.id);
 		agent.def.status = "running";
 		agent.def.runs += 1;
 		agent.def.updatedAt = now();
@@ -1173,6 +1723,20 @@ export class InceptionRuntime {
 				if (signal?.aborted || this.shuttingDown) throw abortError();
 
 				this.drainPendingInputs(agent);
+
+				// Auto-compaction: before every model call, compact the history when
+				// the estimated prompt is at/over the threshold. A compaction failure
+				// must never break the run, so it is caught and logged.
+				try {
+					await this.maybeAutoCompact(agent);
+				} catch (err: any) {
+					this.logAgent(agent, {
+						type: "info",
+						text:
+							`Context compaction warning: ${String(err?.message ?? err)} ` +
+							`(continuing with the full history).`,
+					});
+				}
 
 				const systemPrompt = this.buildSystemPrompt(agent);
 				const customDefs = this.safeCustomToolDefs();
