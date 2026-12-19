@@ -270,6 +270,12 @@ function visibleAgents(agents: AgentDef[], toId: string, selectedId: string): Ag
  * Drop the links that touch an agent we deliberately hid (idle or cancelled), so
  * no link is drawn to a node that is not on the map and no dot is placed for it.
  *
+ * DROPPED ON PURPOSE, NOT CLIPPED: a link that comes in here and produces no ● is
+ * this filter, not a layout squeeze. There are two call sites (buildMap for the
+ * row view, buildRoundMap for the star); both hand us the ids that
+ * visibleAgents() hid, so a link disappears whenever either endpoint was hidden
+ * — that is by design and it is covered by tests.
+ *
  * A link whose endpoint is simply UNKNOWN (an id that matches no agent at all)
  * is kept: the row view draws it on a ghost row and the round map ignores it, as
  * before. "Hidden" and "unknown" are different things.
@@ -604,6 +610,8 @@ function buildMap(opts: MapOptions): MapRow[] {
 	const toAgentRow = resolveToAgent(parsedAgents, rootAgentId);
 	const toIdRow = toAgentRow ? String(toAgentRow.id ?? "") : "";
 	const agents: AgentDef[] = visibleAgents(parsedAgents, toIdRow, selectedAgentId);
+	// a link touching a HIDDEN (idle/cancelled) agent is dropped here on purpose:
+	// a link in with no ● out is this filter, not clipping (see visibleLinks).
 	const links: MapLinkLike[] = visibleLinks(parsedLinks, hiddenIds(parsedAgents, agents));
 
 	// --- no agents: idle round table placeholder -----------------------------
@@ -822,8 +830,11 @@ export function mapRowText(row: MapRow): string {
 }
 
 /**
- * Total number of active links represented in the rows (one `●` per link).
- * Handy for callers/tests that want to verify no link was lost.
+ * Total number of VISIBLE links represented in the rows (one `●` per visible
+ * link). Handy for callers/tests that want to verify no VISIBLE link was lost —
+ * a link touching a hidden (idle/cancelled) agent is dropped before drawing, so
+ * it counts here only when BOTH of its endpoints survived visibleAgents(); see
+ * visibleLinks() for the filter.
  */
 export function mapLinkCount(rows: MapRow[]): number {
 	let n = 0;
@@ -1471,6 +1482,8 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 	const toAgent: AgentDef | null = resolveToAgent(parsedAgents, rootAgentId);
 	const toId = toAgent ? String(toAgent.id ?? "") : "";
 	const agents = visibleAgents(parsedAgents, toId, selectedAgentId);
+	// a link touching a HIDDEN (idle/cancelled) agent is dropped here on purpose:
+	// a link in with no ● out is this filter, not clipping (see visibleLinks).
 	const links = visibleLinks(parsedLinks, hiddenIds(parsedAgents, agents));
 
 	const order = (x: AgentDef, y: AgentDef): number =>
