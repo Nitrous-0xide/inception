@@ -150,10 +150,14 @@ TUI KEYS
   /sessions              list sessions
   /quit                  exit the UI (daemon and agents keep running)
   Tab / Shift-Tab        switch which agent's conversation you are viewing
-  Up / Down              switch agent (when input is empty)
-  PgUp / PgDn            scroll the conversation
+  Up / Down              scroll the conversation (3 lines per press)
+  PgUp / PgDn            scroll the conversation (one page)
+  Ctrl+A                 full-screen agent map
+  Ctrl+T                 collapse thinking/tool calls
+  Ctrl+U                 clear input + images
+  Ctrl+V                 paste an image from the clipboard
+  Ctrl+L                 redraw the screen
   Ctrl+C                 detach/exit
-  Ctrl+U                 clear input
 `;
 
 function writeOut(s: string): void {

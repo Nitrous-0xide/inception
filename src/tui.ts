@@ -42,6 +42,9 @@ import type {
 // Constants
 // ---------------------------------------------------------------------------
 
+/** Transient banner shown while the clipboard probe (powershell.exe) runs. */
+export const READING_CLIPBOARD_BANNER = "reading the clipboard…";
+
 export const LINK_TTL_MS = 12_000;
 export const BANNER_TTL_MS = 12_000;
 const TICK_MS = 100;
@@ -49,10 +52,12 @@ const ESC_FLUSH_MS = 35;
 const MAX_WIRE = 500;
 const MAX_LOGS_PER_AGENT = 1000;
 const MAX_SCROLL = 50_000;
+/** Transcript lines scrolled per Up/Down press (PgUp/PgDn scroll a page). */
+const WHEEL_STEP_LINES = 3;
 
 export const HELP_TEXT =
 	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste · " +
-	"Tab / Shift-Tab: agent · PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+C: detach";
+	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach";
 
 // ---------------------------------------------------------------------------
 // TUI options / minimal client contracts
@@ -92,7 +97,7 @@ export type Key =
 	| { type: "pgup" }
 	| { type: "pgdn" }
 	| { type: "esc" }
-	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" };
+	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" | "v" };
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -241,6 +246,11 @@ export class KeyParser {
 				keys.push({ type: "ctrl", key: "t" });
 			} else if (cp === 0x01) {
 				keys.push({ type: "ctrl", key: "a" });
+			} else if (cp === 0x16) {
+				// Ctrl+V. A real terminal usually delivers a paste as a
+				// bracketed paste (see PASTE_START) and never sends 0x16, but
+				// Windows Terminal in raw mode hands it to us literally.
+				keys.push({ type: "ctrl", key: "v" });
 			} else if (cp < 0x20) {
 				// Other control characters: ignore.
 			} else {
@@ -875,6 +885,168 @@ export async function readClipboardImage(
 	return { ok: false, error: lastReason };
 }
 
+/**
+ * The per-platform commands that print the clipboard TEXT on stdout.
+ *
+ * Only consulted when the clipboard holds no image (see pasteClipboard). The
+ * point is that Ctrl+V must not silently do nothing: many terminals never
+ * forward Ctrl+V as a keystroke at all, and the ones that do (Windows Terminal
+ * in raw mode) send a bare 0x16 with no bracketed-paste wrapper.
+ *
+ *  - win32: `Get-Clipboard -Raw` (UTF-8 forced on stdout, no STA needed).
+ *  - darwin: `pbpaste`.
+ *  - linux: `wl-paste` (Wayland) then `xclip -o` (X11).
+ */
+export function clipboardTextCommands(): string[][] {
+	if (process.platform === "win32") {
+		return [
+			[
+				"powershell.exe",
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+			],
+		];
+	}
+	if (process.platform === "darwin") return [["pbpaste"]];
+	return [
+		["wl-paste", "--no-newline"],
+		["xclip", "-selection", "clipboard", "-o"],
+	];
+}
+
+/**
+ * Read the clipboard as TEXT — the no-image half of Ctrl+V.
+ *
+ * Returns null when the clipboard holds no text (or the platform helper is
+ * missing / failed), so the caller can say "no image on the clipboard".
+ * Never throws.
+ */
+export async function readClipboardText(
+	timeoutMs: number = CLIPBOARD_TIMEOUT_MS,
+): Promise<string | null> {
+	for (const cmd of clipboardTextCommands()) {
+		let res: Awaited<ReturnType<typeof runClipboardCommand>>;
+		try {
+			res = await runClipboardCommand({ cmd }, timeoutMs);
+		} catch {
+			continue;
+		}
+		if (res.code !== 0) continue;
+		let out = "";
+		try {
+			out = new TextDecoder().decode(res.stdout);
+		} catch {
+			continue;
+		}
+		// Get-Clipboard -Raw appends a line terminator that was never on the
+		// clipboard: strip ONE trailing CRLF/LF so a copied `foo` pastes as
+		// `foo`, not as `foo` plus a space.
+		out = out.replace(/\r?\n$/, "");
+		if (out.length > 0) return out;
+	}
+	return null;
+}
+
+/** Options for pasteClipboard / ctrlVPaste (all injectable, so it is testable). */
+export interface PasteClipboardOptions {
+	/** Override the banner timestamp source (defaults to Date.now()). */
+	now?: () => number;
+	/** Per-probe timeout passed to the clipboard helpers. */
+	timeoutMs?: number;
+	/** Replace the image probe (tests). */
+	readImage?: () => Promise<ClipboardImageResult>;
+	/** Replace the text probe (tests). */
+	readText?: () => Promise<string | null>;
+}
+
+/**
+ * Ctrl+V — the keyboard twin of /paste.
+ *
+ *  1. An image on the clipboard is queued exactly like /paste does it
+ *     (queueImageAttachment owns the `attached <name> (N/4) — …` banner, so
+ *     the two paths stay byte-identical).
+ *  2. No image but text on the clipboard → the sanitized text is typed into
+ *     the composer, so Ctrl+V keeps working as a plain paste.
+ *  3. Neither → the error banner `paste: no image on the clipboard`.
+ *
+ * The caller shows the transient `reading the clipboard…` banner first: a
+ * clipboard probe shells out to powershell.exe (~0.5-1.3s warm, longer cold),
+ * so this is awaited off the key loop, never inside it.
+ *
+ * Returns true when the banner or the composer changed.
+ */
+export async function pasteClipboard(
+	state: ClientState,
+	opts: PasteClipboardOptions = {},
+): Promise<boolean> {
+	const now = () => (opts.now ? opts.now() : Date.now());
+	let res: ClipboardImageResult;
+	try {
+		res = opts.readImage ? await opts.readImage() : await readClipboardImage(opts.timeoutMs);
+	} catch (err: any) {
+		res = { ok: false, error: String(err?.message ?? err) };
+	}
+	if (res && res.ok) {
+		queueImageAttachment(state, res.path, now());
+		return true;
+	}
+	// No image: a clipboard that holds text pastes as text instead of vanishing.
+	// The probe's own error string is deliberately dropped — `no image on the
+	// clipboard` is the same wording /paste ends up with, so both read alike.
+	let text: string | null = null;
+	try {
+		text = opts.readText ? await opts.readText() : await readClipboardText(opts.timeoutMs);
+	} catch {
+		text = null;
+	}
+	if (typeof text === "string" && text.length > 0) {
+		const clean = sanitizePaste(text);
+		if (clean.length > 0) {
+			state.input += clean;
+			syncCommandPalette(state);
+			// No banner: the text landing in the composer is its own feedback,
+			// exactly like a bracketed paste that carries no image.
+			state.banner = null;
+			return true;
+		}
+	}
+	setBanner(state, "error", "paste: no image on the clipboard", now());
+	return true;
+}
+
+/**
+ * Fire-and-forget Ctrl+V for the terminal loop: show the transient
+ * `reading the clipboard…` banner, run pasteClipboard, call `done` so the
+ * caller can redraw. Never throws, never blocks the key loop.
+ */
+export async function ctrlVPaste(
+	state: ClientState,
+	opts: PasteClipboardOptions & { done?: () => void; isExiting?: () => boolean } = {},
+): Promise<boolean> {
+	const now = () => (opts.now ? opts.now() : Date.now());
+	const alive = () => !(opts.isExiting ? opts.isExiting() : false);
+	setBanner(state, "info", READING_CLIPBOARD_BANNER, now());
+	let changed = false;
+	try {
+		changed = await pasteClipboard(state, opts);
+		// The TUI may have exited while powershell.exe was answering: do not
+		// write into a state nobody will ever render.
+		if (!alive()) return false;
+	} catch (err: any) {
+		if (alive()) setBanner(state, "error", `paste: ${String(err?.message ?? err)}`, now());
+		return false;
+	} finally {
+		try {
+			opts.done?.();
+		} catch {
+			// ignore
+		}
+	}
+	return changed;
+}
+
 // ---------------------------------------------------------------------------
 // Slash commands / input submission
 // ---------------------------------------------------------------------------
@@ -1446,6 +1618,10 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 	const stdoutAny = stdout as any;
 
 	let exiting = false;
+	// Re-entrancy guard for Ctrl+V: a clipboard probe shells out to
+	// powershell.exe and takes ~0.5-1.3s, so a double tap must not attach the
+	// same image twice or interleave two `reading the clipboard…` banners.
+	let pasting = false;
 	let restored = false;
 	let screenActive = false;
 	let resolveDone!: () => void;
@@ -1680,7 +1856,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						}
 						break;
 					}
-					if (state.input === "" && cycleAgent(state, -1)) needsRedraw = true;
+					// The arrow keys scroll the CONVERSATION, never the agent
+					// selection: Tab / Shift-Tab own that (see cycleAgent above).
+					// scrollTranscript's sign convention: positive = back in time
+					// (pgup passes +pageLines(), pgdn -pageLines()).
+					if (scrollTranscript(state, WHEEL_STEP_LINES)) needsRedraw = true;
 					break;
 				}
 				case "down": {
@@ -1692,7 +1872,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						}
 						break;
 					}
-					if (state.input === "" && cycleAgent(state, 1)) needsRedraw = true;
+					if (scrollTranscript(state, -WHEEL_STEP_LINES)) needsRedraw = true;
 					break;
 				}
 				case "pgup": {
@@ -1725,6 +1905,24 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						// Ctrl+A toggles the full-screen agent map.
 						toggleMapFullscreen(state);
 						needsRedraw = true;
+					} else if (key.key === "v") {
+						// Ctrl+V is /paste from the keyboard: attach the clipboard image,
+						// or type the clipboard text when there is no image. The probe
+						// is slow, so it runs detached and never blocks the key loop;
+						// ctrlVPaste sets the transient `reading the clipboard…` banner
+						// first and redraws when the result lands.
+						if (!pasting) {
+							pasting = true;
+							needsRedraw = true;
+							void ctrlVPaste(state, {
+								now: () => ctx.now?.() ?? Date.now(),
+								isExiting: () => exiting,
+								done: () => {
+									pasting = false;
+									if (!exiting) redraw();
+								},
+							});
+						}
 					}
 					break;
 				}

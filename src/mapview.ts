@@ -9,15 +9,21 @@
  *
  * TWO RENDERERS live here:
  *
- *  1. `renderRoundMap` — the round-table view, PRIMARY. The agents are spread
- *     evenly around an INVISIBLE ellipse (no circle is drawn: no ─ │ ╱ ╲ ╭ ╮ ╰ ╯
- *     outside the 5x3 robot faces). Visible LAYER-1 agents are robot faces, TO
- *     sits outside them alone on the top row, visible LAYER >= 2 agents are
- *     single-cell dots ORBITING their supervisor's face (animated by `tick`),
- *     and every active link is a dotted path with one animated ●. Returns a
- *     character canvas (`lines`) plus node coordinates (`nodes`, each tagged
- *     kind "face" | "orbit"). Falls back when the pane is too small, or the
- *     faces cannot be placed at the minimum separation, for a legible map.
+ *  1. `renderRoundMap` — the round-table view, PRIMARY, drawn as a STAR /
+ *     HUB-AND-SPOKE tree: TO is the HUB — a 5x3 robot face at the CENTRE of
+ *     the canvas — and every other visible agent sits on a RING around it at a
+ *     radius that grows with its depth (layer 1 = the inner ring of robot
+ *     faces, layer 2 = the next ring, layer 3 = the next …), spread evenly in
+ *     angle. A SPOKE (box-drawing ─ │ ╱ ╲, dim structure) runs from the hub to
+ *     every layer-1 face and from each agent's supervisor (its nearest visible
+ *     ancestor) to it, so the map reads as a tree radiating from TO. Layer >= 2
+ *     agents are single-cell DOTS (kind "orbit" — the name is historical: the
+ *     dot sits on its ring and does not move; only its glyph blinks). Every
+ *     active link is a DOTTED path (·) with one animated ●, kept visually
+ *     distinct from the solid spokes. Returns a character canvas (`lines`)
+ *     plus node coordinates (`nodes`, each with kind "face" | "orbit" and its
+ *     `ring`). Falls back when the pane is too small, or the faces cannot be
+ *     placed at the minimum separation, for a legible map.
  *  2. `renderAgentMap` — the row view, the FALLBACK (and what the TUI showed
  *     before the round map): the agent family as indented rows, each active
  *     link drawn inline on its SENDER's row as a connector with an animated
@@ -828,59 +834,76 @@ export function mapLinkCount(rows: MapRow[]): number {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Round map — the radial "round table" view (primary renderer)
 // ---------------------------------------------------------------------------
 //
-// GEOMETRY (rewritten — there is NO DRAWN CIRCLE any more).
+// GEOMETRY: a STAR / HUB-AND-SPOKE tree. TO is the HUB at the centre of the
+// canvas and every other visible agent sits on a RING around it, at a radius
+// that grows with its depth:
 //
-// The agents are still arranged AROUND a circle, but the circle itself is
-// invisible: no ring/arc glyphs are ever drawn (no ─ │ ╱ ╲ ╭ ╮ ╰ ╯ outside the
-// 5x3 robot faces). What is left on the canvas is the arrangement:
-//
-//   - TO sits OUTSIDE the arrangement, alone on the top rows (y === 0), label
-//     to the right of its face. Always. (Unchanged requirement.)
-//   - every OTHER visible agent at LAYER 1 is a 5x3 robot face, placed on an
-//     INVISIBLE ELLIPSE that spans the whole canvas:
-//         cx = (width - 1) / 2,  cy = (bandTop + bandBottom) / 2
-//         rx = (width - ROBOT_W - 2) / 2
-//         ry = (bandH - ROBOT_H - LABEL_H - 1) / 2
-//     and placed EVENLY BY ANGLE:  th = π + 2π·i/n, x = cx + rx·cos th,
-//     y = cy + ry·sin th  (top-left of the face box, then clamped so the box
-//     always stays inside the canvas).
-//   - MINIMUM SEPARATION is the real gate (the old fixed 8-slot cap is gone —
-//     see roundSlotCap()). Two faces must be at least GAP_COLS columns apart OR
-//     GAP_ROWS rows apart (i.e. 2 clear columns / 2 clear rows around the
-//     5x3 box). If the evenly-spread positions collide, the conflicting angles
-//     are nudged apart along the ellipse a few times; if that does not resolve
-//     them the whole map falls back to the row view (`fallback: true`).
-//   - every visible agent at LAYER >= 2 is NOT a face: it is a single-cell DOT
-//     (· ∘ • o, chosen from where it sits on its little ellipse) ORBITING its
-//     nearest visible ancestor — its supervisor — on a small ellipse around
-//     that supervisor's face box, at an angle that advances with `tick`.
-//     Layer-1 agents stay full faces because they report to TO. An orbiter
-//     whose supervisor is not on the canvas orbits TO.
+//   - TO (the resolved root) is a 5x3 robot face at the CENTRE of the canvas,
+//     with its name label above or below it. It is the hub of every spoke.
+//   - every OTHER visible agent sits on the STAR:
+//       layer 1 -> the INNER ring   (r1)
+//       layer 2 -> the next ring    (r2)
+//       layer 3 -> the next ring    (r3)   … r1 < r2 < r3 < …
+//     and is spread EVENLY IN ANGLE on its ring. A layer-1 agent is a 5x3 robot
+//     FACE, a layer >= 2 agent is a single-cell DOT (kind "orbit", the name is
+//     historical — the dot sits on its ring, it no longer circles its parent).
+//     Wrapped in one ellipse because terminal cells are ~2:1 tall: the ring
+//     radius is (radX, radY) with radY ~ radX/2, so the ring reads circular.
+//   - SPOKES: a line from the hub (TO's box) to every layer-1 face, and from
+//     each deeper agent's supervisor (its nearest visible ancestor) to it. The
+//     hub fans out to its layer-1 agents and each of those fans out to its own
+//     children — a star / tree radiating from TO. Spokes are drawn with the
+//     box-drawing glyphs (─ │ ╱ ╲, kind "spoke": dim STRUCTURE) so they are
+//     visually distinct from communication traffic, which stays the dotted `·`
+//     with the animated `●` (kind "path" / "dot").
+//   - a spoke NEVER overwrites a face, a label, an orbit dot or a link path.
+//   - MINIMUM SEPARATION is the real gate: two FACES must be at least GAP_COLS
+//     columns apart OR GAP_ROWS rows apart, and two dots, or a dot and a face,
+//     must not land on the same column/row unless they are GAP_ROWS apart. If
+//     the evenly-spread positions collide, the ring radius/angles are nudged a
+//     few times; if that does not resolve them the map falls back to the row
+//     view (`fallback: true`).
 //   - communication paths stay: a dotted `·` body (Bresenham line / elbow) with
-//     one animated `●` per link, connecting the faces / orbit dots of the two
-//     agents that are talking.
+//     one animated `●` per link, connecting the boxes / dots of the two agents
+//     that are talking.
+//   - the orbit DOTS keep the BLINK (BLINK_PERIOD / BLINK_ON_TICKS, phase =
+//     hashStr(agentId)); their POSITION is FIXED on the ring (the star must not
+//     wobble), so `tick` drives the blink, the link dots and the status
+//     spinners — never the dot's cell.
 //
 // `nodes[]` reports where everything ended up: a `RoundMapNode` per visible
 // agent, with `kind: "face" | "orbit"` (additive field). For a face, (x, y) is
-// the top-left of the 5x3 robot box and `slot` is its 0-based index around the
+// the top-left of the 5x3 robot box and `slot` is its 0-based index on its
 // ring; for an orbit dot, (x, y) is the single dot cell itself and `slot` is
-// -1 (so `slot` alone no longer identifies TO — use `kind`).
+// -1 (so `slot` alone no longer identifies TO — use `kind`). `ring` is the
+// depth ring (0 = the hub TO, 1 = the inner ring, 2 = the next one, …) and
+// `supervisorId` names the agent the spoke to this node comes from.
 
 /** A 3-row robot face: rounded box, two eyes, a mouth. */
 const ROBOT_ART: readonly string[] = ["╭───╮", "│o_o│", "╰───╯"];
 const ROBOT_W = 5; // columns
 const ROBOT_H = 3; // rows
 /**
- * Body glyph of a communication path. The circle is no longer drawn at all, so
- * the only structure on the canvas is the dotted path (·) and the animated ●.
+ * Body glyph of a communication path (dotted traffic). Spokes use the
+ * box-drawing set below, so "who is talking" never blurs into "who reports to
+ * whom".
  */
 const PATH = "·";
 /**
- * Orbit dot glyphs, picked from where the dot sits on its little ellipse so the
- * orbit reads as a ring of dots even in a still frame.
+ * Spoke glyphs: the structure of the star (hub -> layer-1 -> layer-2 …). They
+ * are the classic box-drawing strokes, picked from the spoke's direction.
+ */
+const SPOKE_H = "─";
+const SPOKE_V = "│";
+const SPOKE_DOWN = "╲"; // y grows downward
+const SPOKE_UP = "╱";
+/**
+ * Orbit dot glyphs, picked from where the dot sits on its ring so the dot reads
+ * as part of a ring even in a still frame.
  */
 const ORBIT_GLYPHS: readonly string[] = ["•", "∘", "•", "o"]; // SE, SW, NW, NE quadrants
 /** Below this pane size the arrangement cannot be laid out legibly — fallback. */
@@ -892,32 +915,26 @@ const ROUND_MAX_SLOTS = 8;
 const ROUND_SLOT_CAP_MAX = 20;
 /** Smallest a name label may be truncated to. */
 const LABEL_MIN = 4;
-/** Rows a face's label may occupy under it (reserved when fitting the ellipse). */
+/** Rows a face's label may occupy under it (reserved when fitting the rings). */
 const LABEL_H = 1;
+/** Name label of an orbit dot: never longer than this. */
+const DOT_LABEL_MAX = 8;
 /**
  * MINIMUM SEPARATION between two face boxes: 5x3 faces must be at least
- * GAP_COLS columns apart (i.e. 2 clear columns between the boxes) OR at least
+ * GAP_COLS columns apart (2 clear columns between the boxes) OR at least
  * GAP_ROWS rows apart (2 clear rows).
  */
 const GAP_COLS = ROBOT_W + 2;
 const GAP_ROWS = ROBOT_H + 2;
-/** Orbit ellipse around a supervisor's face: columns and rows. */
-const ORBIT_RX = 6;
-const ORBIT_RY = 3;
-
-/**
- * Ticks per full lap of an orbit dot. The TUI redraws every ~100 ms, so 60
- * ticks is about a 6-second lap — slow enough to follow with the eye. With the
- * ORBIT_RX/ORBIT_RY ellipse that is ~2 ticks per cell, so the dot still steps
- * a few times per second.
- */
-const ORBIT_PERIOD = 60;
+/** Smallest clear gap between a dot and anything else on its ring. */
+const DOT_GAP = 2;
 
 /**
  * Blink pattern for the orbit dots: BLINK_PERIOD ticks, ON_TICKS of them bright
  * and the rest dim. 3 on / 3 off at ~100 ms is 3.3 Hz — visibly flashing
  * without strobing. Every dot has its own phase (hash of its agentId) so they
- * do not blink in lockstep.
+ * do not blink in lockstep. PHASE-LOCKED with render.ts (ORBIT_BLINK_PERIOD /
+ * ORBIT_BLINK_ON, same FNV-1a): do not change one without the other.
  */
 const BLINK_PERIOD = 6;
 const BLINK_ON_TICKS = 3;
@@ -925,26 +942,31 @@ const BLINK_ON_TICKS = 3;
  *  counts as the dot: the dot never disappears, it only dims. */
 const ORBIT_DIM_GLYPH = "∘";
 /**
- * Cell kinds a FACE label may be drawn over: a dotted path (and a link's ●),
- * never a face, never another label, never an orbit dot.
+ * Cell kinds a FACE label may be drawn over: a dotted path (and a link's ●) or
+ * a spoke, never a face, never another label, never an orbit dot.
  */
-const STRUCTURE: readonly string[] = ["path", "dot"];
+const STRUCTURE: readonly string[] = ["path", "dot", "spoke"];
 
 export interface RoundMapNode {
 	agentId: string;
 	layer: number;
 	status: AgentStatus;
-	/** 0-based index around the (invisible) ring; -1 for TO and for orbit dots. */
+	/** 0-based index on its RING; -1 for TO (the hub) and for the layer >= 2 dots. */
 	slot: number;
 	/**
-	 * "face" — a 5x3 robot face whose top-left is (x, y).
-	 * "orbit" — a single-cell dot at (x, y) orbiting its supervisor's face.
+	 * "face" — a 5x3 robot face whose top-left is (x, y). TO is a face too.
+	 * "orbit" — a single-cell dot at (x, y) sitting on its depth ring.
 	 */
 	kind?: "face" | "orbit";
 	/**
-	 * For kind "orbit" only: the agentId of the FACE this dot orbits (its
-	 * nearest visible ancestor drawn as a face — an orbit chain flattens onto a
-	 * face, so a layer-3 dot orbits the same face as its layer-2 parent).
+	 * Depth ring: 0 for the hub (TO), 1 for the inner ring, 2 for the next one …
+	 * A ring index is also the agent's depth from the hub.
+	 */
+	ring?: number;
+	/**
+	 * The agentId of this node's SUPERVISOR — the agent its spoke runs to: the
+	 * nearest visible FACE ancestor, or the hub (TO) when there is none. Empty
+	 * / absent on the hub itself.
 	 */
 	supervisorId?: string;
 	/** Top-left of the face box (kind "face") or the dot cell (kind "orbit"). */
@@ -964,17 +986,15 @@ export interface RoundMapResult {
 }
 
 /**
- * How many agents may share the ring on this canvas. The old fixed 8-slot cap
- * is gone: a full-screen map gets more seats, a narrow pane keeps the old 8.
+ * How many agents may share the star on this canvas. The count is over the
+ * faces (TO included), and the ring area is smaller than it used to be because
+ * the hub now takes the middle of the canvas.
  *
  *   roundSlotCap(w, h) = clamp(floor((w · (h - 4)) / 220), 8, 20)
  *
- * The numerator is the free area of the ring band (the 4 top rows are TO's);
  * 220 is the area one 5x3 face needs to breathe, derived from the minimum
- * separation (a 7x5 exclusion box = 35 cells, ~6.3 configurations per box ->
- * ~220). Measured capacities (TO + N layer-1 faces): 40x22 -> 8, 60x22 -> 8,
- * 80x30 -> 9, 120x34 -> 16, 160x40 -> 20. The SEPARATION check in placeFaces()
- * stays the real gate — this is only a sanity ceiling.
+ * separation. The SEPARATION check in placeOnRings() stays the real gate — this
+ * is only a sanity ceiling.
  */
 function roundSlotCap(width: number, height: number): number {
 	const w = Number.isFinite(width) ? Math.max(0, Math.trunc(width)) : 0;
@@ -1139,7 +1159,7 @@ function lineCells(x0: number, y0: number, x1: number, y1: number): Array<[numbe
 	return out;
 }
 
-// --- face placement -------------------------------------------------------
+// --- star placement -------------------------------------------------------
 
 interface FaceSpot {
 	x: number;
@@ -1153,90 +1173,202 @@ function facesApart(a: FaceSpot, b: FaceSpot): boolean {
 	return dx >= GAP_COLS || dy >= GAP_ROWS;
 }
 
+/** Glyph for a spoke whose overall direction is (dx, dy) columns/rows. */
+function spokeGlyph(dx: number, dy: number): string {
+	const adx = Math.abs(dx);
+	const ady = Math.abs(dy);
+	if (adx === 0 && ady === 0) return SPOKE_V;
+	// terminal cells are ~2:1, so compare columns against 2x the rows
+	const vx = adx;
+	const vy = ady * 2;
+	if (vx > vy * 1.4) return SPOKE_H;
+	if (vy > vx * 1.4) return SPOKE_V;
+	return dx * dy > 0 ? SPOKE_DOWN : SPOKE_UP;
+}
+
 /**
- * Place `n` face boxes on the INVISIBLE ellipse, EVENLY BY ANGLE.
+ * Ring geometry for the star: one ellipse radius per depth ring.
  *
- * Returns null when the canvas cannot hold them: either a pair is still closer
- * than the minimum separation after the push-apart passes, or the band is too
- * short for even one face. The caller then falls back to the row view.
+ * The hub (TO) is a 5x3 box at the centre, so ring 1 must clear half a box in
+ * each direction plus a gutter before it starts, and each further ring steps
+ * out. Every ring is squashed to the 2:1 shape of terminal cells (y radius ~
+ * half the x radius) so a ring reads circular.
  *
- * `bandTop..bandBottom` is the vertical band the faces must stay inside (below
- * TO's block).
+ * Returns [(radX, radY)] — index 0 is ring 1 — or null when even ring 1 does
+ * not fit on the canvas.
  */
-function placeFaces(
-	n: number,
+function starRings(maxRing: number, width: number, height: number): Array<[number, number]> | null {
+	if (maxRing < 1) return [];
+	const halfW = (width - 1) / 2;
+	const halfH = (height - 1) / 2;
+	// Clearance from the centre: the hub's half-size plus a gutter.
+	const baseX = Math.ceil(ROBOT_W / 2) + 3;
+	const baseY = Math.ceil(ROBOT_H / 2) + 1;
+	// Room left for the outer ring after the box that sits on it.
+	const deepestX = halfW - ROBOT_W / 2 - 1;
+	const deepestY = halfH - ROBOT_H / 2 - 1;
+	if (deepestX < baseX || deepestY < baseY) return null;
+
+	const rings: Array<[number, number]> = [];
+	for (let r = 1; r <= maxRing; r++) {
+		const t = maxRing === 1 ? 1 : r / maxRing;
+		let rx = baseX + (deepestX - baseX) * t;
+		let ry = baseY + (deepestY - baseY) * t;
+		if (rings.length > 0) {
+			const prev = rings[rings.length - 1]!;
+			rx = Math.max(rx, prev[0] + 2); // strictly wider than the ring inside it
+			ry = Math.max(ry, prev[1] + 1);
+		}
+		if (rx > deepestX + 0.001 || ry > deepestY + 0.001) return null;
+		rings.push([rx, ry]);
+	}
+	return rings;
+}
+
+/** One node waiting to be placed: a face (needs a box) or a dot (one cell). */
+interface StarItem {
+	ring: number; // 1-based
+	face: boolean;
+	// working state
+	th: number;
+	x: number;
+	y: number;
+}
+
+/**
+ * Place every node on its depth ring, EVENLY BY ANGLE, and push colliding
+ * neighbours apart along their ring until the minimum separation holds.
+ *
+ * The hub (TO) is fixed at the centre and acts as an obstacle. Returns false
+ * when the canvas cannot hold the arrangement (the caller then falls back to
+ * the row view): a face box would leave the canvas, or a pair is still too
+ * close after the push-apart passes.
+ */
+function placeOnRings(
+	items: StarItem[],
+	ringRadii: Array<[number, number]>,
+	hub: FaceSpot,
+	cx: number,
+	cy: number,
 	width: number,
-	bandTop: number,
-	bandBottom: number,
-): FaceSpot[] | null {
-	if (n <= 0) return [];
-	const bandH = bandBottom - bandTop + 1;
-	if (bandH < ROBOT_H) return null;
+	height: number,
+): boolean {
+	const ringCount = ringRadii.length;
+	// --- initial even spread by angle: WEST first, clockwise ---------------
+	const perRing = new Array<number>(ringCount).fill(0);
+	for (const it of items) perRing[it.ring - 1] = (perRing[it.ring - 1] ?? 0) + 1;
+	const seenOnRing = new Array<number>(ringCount).fill(0);
+	for (const it of items) {
+		const r = it.ring - 1;
+		const total = Math.max(1, perRing[r] ?? 1);
+		const idx = seenOnRing[r] ?? 0;
+		seenOnRing[r] = idx + 1;
+		it.th = Math.PI + (2 * Math.PI * idx) / total;
+	}
 
-	const cx = (width - 1) / 2;
-	const cy = (bandTop + bandBottom) / 2;
-	// The ellipse spans (almost) the whole canvas: the full width minus the icon
-	// and a 2-column gutter, and the full band minus the icon, one label row and
-	// one row of air.
-	const rx = Math.max(1, (width - ROBOT_W - 2) / 2);
-	const ry = Math.max(0.5, (bandH - ROBOT_H - LABEL_H - 1) / 2);
+	const xLo = 1;
+	const xHi = Math.max(1, width - ROBOT_W - 1);
+	const yLo = 1;
+	const yHi = Math.max(1, height - ROBOT_H - 1);
 
-	// Canvas bounds for the face box, with a 2-column gutter so TO's row and the
-	// left/right edges never clip a face.
-	const xLo = 2;
-	const xHi = Math.max(0, width - ROBOT_W - 2);
-	const yLo = bandTop;
-	const yHi = Math.max(bandTop, bandBottom - ROBOT_H);
+	const project = (it: StarItem): void => {
+		const [rx, ry] = ringRadii[it.ring - 1] ?? [0, 0];
+		const px = cx + rx * Math.cos(it.th);
+		const py = cy + ry * Math.sin(it.th);
+		if (it.face) {
+			// (x, y) of a face is its BOX TOP-LEFT
+			it.x = clampInt(Math.round(px) - Math.floor(ROBOT_W / 2), xLo, xHi);
+			it.y = clampInt(Math.round(py) - Math.floor(ROBOT_H / 2), yLo, yHi);
+		} else {
+			it.x = clampInt(Math.round(px), 0, Math.max(0, width - 1));
+			it.y = clampInt(Math.round(py), 0, Math.max(0, height - 1));
+		}
+	};
+	for (const it of items) project(it);
 
-	// Even spread by angle: 2π·i/n, starting at WEST (π) and going clockwise, so
-	// the first agents fan out left-to-right across the ring.
-	const angles: number[] = [];
-	for (let i = 0; i < n; i++) angles.push(Math.PI + (2 * Math.PI * i) / n);
+	/** How badly two placed nodes collide (0 = fine). */
+	const clash = (a: StarItem, b: StarItem): number => {
+		if (a.face && b.face) {
+			if (facesApart(a, b)) return 0;
+			const dx = GAP_COLS - Math.abs(a.x - b.x);
+			const dy = GAP_ROWS - Math.abs(a.y - b.y);
+			return Math.max(1, Math.max(dx, 0) + Math.max(dy, 0));
+		}
+		if (a.face !== b.face) {
+			const f = a.face ? a : b;
+			const d = a.face ? b : a;
+			// the dot must not sit inside (or right beside) the face box
+			const insideX = d.x >= f.x - 1 && d.x <= f.x + ROBOT_W;
+			const insideY = d.y >= f.y - 1 && d.y <= f.y + ROBOT_H;
+			if (!insideX || !insideY) return 0;
+			return 2;
+		}
+		// dot vs dot: need DOT_GAP columns or 2 rows of air
+		const dx = Math.abs(a.x - b.x);
+		const dy = Math.abs(a.y - b.y);
+		if (dx >= DOT_GAP || dy >= 2) return 0;
+		return 1;
+	};
+	/** A face must not sit on the hub box either. */
+	const clashesWithHub = (it: StarItem): boolean => {
+		if (!it.face) {
+			const insideX = it.x >= hub.x - 1 && it.x <= hub.x + ROBOT_W;
+			const insideY = it.y >= hub.y - 1 && it.y <= hub.y + ROBOT_H;
+			return insideX && insideY;
+		}
+		return !facesApart(it, hub);
+	};
 
-	const project = (th: number): FaceSpot => ({
-		x: clampInt(Math.round(cx + rx * Math.cos(th) - ROBOT_W / 2), xLo, xHi),
-		y: clampInt(Math.round(cy + ry * Math.sin(th) - ROBOT_H / 2), yLo, yHi),
-	});
-
-	// --- minimum separation -------------------------------------------------
-	// The pixel grid is coarse (a 3-row face box on a 20-row canvas), so a
-	// perfectly even angular spread can still land two neighbours on top of each
-	// other. Push the colliding PAIR apart along the ellipse: the lower-indexed
-	// node retreats (angle -), the higher-indexed one advances (angle +). A
-	// couple of dozen passes is plenty; the gap check below is what decides.
-	const step = Math.max(0.06, (2 * Math.PI) / (n * 6));
-	let spots = angles.map(project);
-	let ok = false;
-	for (let pass = 0; pass <= 24; pass++) {
-		let worstScore = 0;
+	// --- push colliding pairs apart along their own ring --------------------
+	for (let pass = 0; pass <= 40; pass++) {
+		let worst = 0;
 		let wi = -1;
 		let wj = -1;
-		for (let i = 0; i < n; i++) {
-			for (let j = i + 1; j < n; j++) {
-				const a = spots[i]!;
-				const b = spots[j]!;
-				if (facesApart(a, b)) continue;
-				const dx = GAP_COLS - Math.abs(a.x - b.x);
-				const dy = Math.abs(a.y - b.y) >= GAP_ROWS ? 0 : GAP_ROWS - Math.abs(a.y - b.y);
-				const score = dx + dy;
-				if (score > worstScore) {
-					worstScore = score;
+		let hubBad = -1;
+		for (let i = 0; i < items.length; i++) {
+			const a = items[i]!;
+			if (clashesWithHub(a)) {
+				const score = 99;
+				if (score > worst) {
+					worst = score;
+					hubBad = i;
+					wi = -1;
+					wj = -1;
+				}
+			}
+			for (let j = i + 1; j < items.length; j++) {
+				const s = clash(a, items[j]!);
+				if (s > worst) {
+					worst = s;
 					wi = i;
 					wj = j;
+					hubBad = -1;
 				}
 			}
 		}
-		if (wi < 0) {
-			ok = true;
-			break;
+		if (wi < 0 && hubBad < 0) return true; // everything is clear
+		if (hubBad >= 0) {
+			// push it out along its own ring a little (away from the hub centre)
+			items[hubBad]!.th += 0.25;
+			project(items[hubBad]!);
+			continue;
 		}
-		// nudge the offending pair apart along the ellipse and re-project
-		angles[wi] = angles[wi]! - step;
-		angles[wj] = angles[wj]! + step;
-		spots = angles.map(project);
+		const a = items[wi]!;
+		const b = items[wj]!;
+		const step = 0.08;
+		a.th -= step;
+		b.th += step;
+		project(a);
+		project(b);
 	}
-	if (!ok) return null;
-	return spots;
+	// out of passes: accept only if nothing actually collides
+	for (let i = 0; i < items.length; i++) {
+		if (clashesWithHub(items[i]!)) return false;
+		for (let j = i + 1; j < items.length; j++) {
+			if (clash(items[i]!, items[j]!) > 0) return false;
+		}
+	}
+	return true;
 }
 
 /**
@@ -1324,17 +1456,17 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		(a) => a && typeof a === "object" && typeof (a as AgentDef).id === "string" && (a as AgentDef).id !== "",
 	) as AgentDef[];
 	if (parsedAgents.length === 0) {
-		// Nothing to draw a ring for: let the caller show its placeholder.
+		// Nothing to draw a star for: let the caller show its placeholder.
 		return { lines: blankLines(width, height), nodes: [], fallback: true };
 	}
 
 	const rawLinks = Array.isArray(options.links) ? options.links : [];
 	const parsedLinks = rawLinks.filter((l) => l && typeof l === "object") as MapLinkLike[];
 
-	// --- who is TO (outside the ring) and who is on it ----------------------
+	// --- who is TO (the hub) and who is on the star ------------------------
 	// TO is resolved BEFORE filtering so that a cancelled/idle TO is still drawn
 	// (and never blanks the map). A hidden agent keeps no ring slot, so the
-	// remaining faces re-space evenly around the ring. The selected agent stays
+	// remaining nodes re-space evenly around their ring. The selected agent stays
 	// visible while it is only idle (never while cancelled).
 	const toAgent: AgentDef | null = resolveToAgent(parsedAgents, rootAgentId);
 	const toId = toAgent ? String(toAgent.id ?? "") : "";
@@ -1345,42 +1477,59 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		safeNumber(x.createdAt, 0) - safeNumber(y.createdAt, 0) ||
 		String(x.id ?? "").localeCompare(String(y.id ?? ""));
 
-	// Faces = visible LAYER-1 agents (they report to TO). Everything at layer >= 2
-	// is an orbiting dot around its supervisor instead.
-	const faceAgents = agents.filter((a) => a !== toAgent && layerOf(a.layer) === 1).sort(order);
-	const orbitAgents = agents.filter((a) => a !== toAgent && layerOf(a.layer) >= 2).sort(order);
+	// Faces = visible LAYER-1 agents (they report straight to the hub TO).
+	// Everything at layer >= 2 is a single-cell DOT on a deeper ring.
+	const faceAgents = agents.filter((a) => a !== toAgent && layerOf(a.layer) <= 1).sort(order);
+	const dotAgents = agents.filter((a) => a !== toAgent && layerOf(a.layer) >= 2).sort(order);
 	if (faceAgents.length === 0) {
-		// Nothing to arrange around: only TO is left, or there are only deep
-		// agents with no visible supervisor to orbit. Fall back to the row view.
+		// Only TO is left (or only deep agents, with no ring-1 agent to hang
+		// from): the star has nothing to radiate to. Fall back to the row view.
 		return { lines: blankLines(width, height), nodes: [], fallback: true };
 	}
-	if (faceAgents.length > roundSlotCap(width, height)) {
-		// Too many faces to stay legible on this canvas.
+	if (faceAgents.length + 1 > roundSlotCap(width, height)) {
+		// Too many faces (TO included) to stay legible on this canvas.
 		return { lines: blankLines(width, height), nodes: [], fallback: true };
 	}
 
-	// --- vertical budget: TO alone on the top rows, the ring below ----------
-	const toH = toAgent ? ROBOT_H : 0;
-	const bandTop = toH >= 1 ? toH + 1 : 0;
-	const bandBottom = height - 1;
-	const spots = placeFaces(faceAgents.length, width, bandTop, bandBottom);
-	if (!spots) return { lines: blankLines(width, height), nodes: [], fallback: true };
+	// --- the hub: TO's 5x3 face at the CENTRE of the canvas ----------------
+	const cx = (width - 1) / 2;
+	const cy = (height - 1) / 2;
+	const hub: FaceSpot = {
+		x: clampInt(Math.round(cx) - Math.floor(ROBOT_W / 2), 1, Math.max(1, width - ROBOT_W - 1)),
+		y: clampInt(Math.round(cy) - Math.floor(ROBOT_H / 2), 1, Math.max(1, height - ROBOT_H - 1)),
+	};
+
+	// --- ring radii: one per depth -----------------------------------------
+	const ringOf = (a: AgentDef): number => Math.min(6, Math.max(2, layerOf(a.layer)));
+	const maxRing = dotAgents.reduce((acc, a) => Math.max(acc, ringOf(a)), 1);
+	const ringRadii = starRings(Math.max(1, maxRing), width, height);
+	if (!ringRadii) return { lines: blankLines(width, height), nodes: [], fallback: true };
+
+	// --- place every node on its ring --------------------------------------
+	const items: StarItem[] = [];
+	for (const _a of faceAgents) items.push({ ring: 1, face: true, th: 0, x: 0, y: 0 });
+	for (const a of dotAgents) items.push({ ring: Math.min(ringRadii.length, ringOf(a)), face: false, th: 0, x: 0, y: 0 });
+	if (!placeOnRings(items, ringRadii, hub, cx, cy, width, height)) {
+		return { lines: blankLines(width, height), nodes: [], fallback: true };
+	}
+	// faces first, then the dots — in the same order the items were built
+	const faceItems = items.slice(0, faceAgents.length);
+	const dotItems = items.slice(faceAgents.length);
 
 	const c = blankCanvas(width, height);
 
-	// --- face nodes: TO (outside, y === 0) + the ring ----------------------
+	// --- nodes: the hub, the ring-1 faces, then the deeper dots ------------
 	const nodes: RoundMapNode[] = [];
-	const cx = (width - 1) / 2;
 	if (toAgent) {
-		const tx = clampInt(Math.round(cx) - Math.floor(ROBOT_W / 2), 1, Math.max(1, width - ROBOT_W - 1));
 		nodes.push({
 			agentId: String(toAgent.id),
 			layer: layerOf(toAgent.layer),
 			status: statusOf(toAgent.status),
 			slot: -1,
 			kind: "face",
-			x: tx,
-			y: 0,
+			ring: 0,
+			x: hub.x,
+			y: hub.y,
 			name: safeName(toAgent.name),
 			selected: String(toAgent.id) === selectedAgentId,
 		});
@@ -1388,21 +1537,21 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 	const faceNodes: RoundMapNode[] = [];
 	for (let i = 0; i < faceAgents.length; i++) {
 		const a = faceAgents[i]!;
-		const spot = spots[i]!;
+		const it = faceItems[i]!;
 		faceNodes.push({
 			agentId: String(a.id),
 			layer: layerOf(a.layer),
 			status: statusOf(a.status),
 			slot: i,
 			kind: "face",
-			x: spot.x,
-			y: spot.y,
+			ring: 1,
+			x: it.x,
+			y: it.y,
 			name: safeName(a.name),
 			selected: String(a.id) === selectedAgentId,
 		});
 	}
-	// Belt and braces: the push-apart pass already guarantees this, but re-check
-	// the separation on the FINAL coordinates before drawing anything.
+	// Belt and braces: the separation must hold on the FINAL box coordinates.
 	const allFaces = [...nodes, ...faceNodes];
 	for (let i = 0; i < allFaces.length; i++) {
 		const a = allFaces[i]!;
@@ -1417,13 +1566,36 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 	}
 	nodes.push(...faceNodes);
 
-	// --- orbit dots: layer >= 2, orbiting their visible supervisor ----------
-	// Supervisor = nearest visible ancestor (walk parentId up, skipping hidden
-	// agents); if none resolves, the dot orbits TO. The angle advances with
-	// `tick`, so the dots visibly orbit.
-	const faceById = new Map<string, RoundMapNode>();
-	for (const n of allFaces) faceById.set(n.agentId, n);
-	const toNode = toAgent ? faceById.get(String(toAgent.id)) ?? null : null;
+	// --- the ring-2+ dots ---------------------------------------------------
+	// Each dot takes the cell its ring gave it; its glyph comes from the ANGLE
+	// it sits at (so a ring reads as a ring even in a still frame) with the
+	// blink on top. The cell is claimed with the "orbit" kind immediately, so no
+	// later pass — spoke, path, label, link dot — may cover it.
+	const dotNodes: RoundMapNode[] = [];
+	const dotGlyphAt: Array<{ x: number; y: number; glyph: string; name: string }> = [];
+	for (let i = 0; i < dotAgents.length; i++) {
+		const a = dotAgents[i]!;
+		const it = dotItems[i]!;
+		const th = Math.atan2(it.y - cy, (it.x - cx) * 2); // undo the 2:1 cell aspect
+		const glyph = orbitBlinkOn(String(a.id), tick) ? orbitGlyph(th) : ORBIT_DIM_GLYPH;
+		if (!put(c, it.x, it.y, glyph, "orbit", [])) continue;
+		dotGlyphAt.push({ x: it.x, y: it.y, glyph, name: safeName(a.name) });
+		dotNodes.push({
+			agentId: String(a.id),
+			layer: layerOf(a.layer),
+			status: statusOf(a.status),
+			slot: -1,
+			kind: "orbit",
+			ring: it.ring,
+			x: it.x,
+			y: it.y,
+			name: safeName(a.name),
+			selected: String(a.id) === selectedAgentId,
+		});
+	}
+	nodes.push(...dotNodes);
+
+	// --- supervisors: nearest visible FACE ancestor, else TO (the hub) ------
 	const parentOf = new Map<string, string>();
 	for (const a of parsedAgents) {
 		const id = String(a.id ?? "");
@@ -1431,6 +1603,9 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		const p = a.parentId === null || a.parentId === undefined ? "" : String(a.parentId);
 		if (p) parentOf.set(id, p);
 	}
+	const faceById = new Map<string, RoundMapNode>();
+	for (const n of allFaces) faceById.set(n.agentId, n);
+	const toNode = toAgent ? faceById.get(String(toAgent.id)) ?? null : null;
 	const supervisorOf = (agentId: string): RoundMapNode | null => {
 		let cur = parentOf.get(agentId) ?? "";
 		let guard = 0;
@@ -1441,161 +1616,191 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		}
 		return toNode;
 	};
-	/** Is this cell still free (no face, label, path, link dot or orbit dot)? */
-	const cellFree = (x: number, y: number): boolean =>
-		y >= 0 && y < height && x >= 0 && x < width && kindAt(c, x, y) === "";
-
-	/**
-	 * Reserve the orbit-dot CELLS before anything is drawn over them.
-	 *
-	 * The dots are placed FIRST (on an empty canvas, so only the face boxes are
-	 * obstacles), and every cell a dot takes is marked with the "orbit" kind
-	 * straight away. The path pass, the label pass and the link-dot pass all
-	 * refuse an "orbit" cell, so a dot can never be overwritten — and because a
-	 * cell is marked the moment it is claimed, two dots can never land on the
-	 * same cell either (which would leave one of them with no glyph at all).
-	 *
-	 * Orbiters are grouped by supervisor and spread EVENLY around that
-	 * supervisor's box, so four sub-agents of one supervisor do not pile up on
-	 * the same side of the little ellipse.
-	 */
-	const orbitNodes: RoundMapNode[] = [];
-	const orbitGlyphAt: Array<{ x: number; y: number; glyph: string }> = [];
-	const bySupervisor = new Map<string, AgentDef[]>();
-	for (const a of orbitAgents) {
-		const sup = supervisorOf(String(a.id));
-		if (!sup) continue; // no supervisor to orbit -> omit the dot
-		const bucket = bySupervisor.get(sup.agentId);
-		if (bucket) bucket.push(a);
-		else bySupervisor.set(sup.agentId, [a]);
+	const hubId = toAgent ? String(toAgent.id) : "";
+	for (const n of [...faceNodes, ...dotNodes]) {
+		n.supervisorId = hubId && n.agentId !== hubId ? hubId : "";
 	}
-	// the tick drives the orbit (never random): one full lap every ORBIT_PERIOD
-	// ticks (~6 s at the TUI's 100 ms redraw). The dot may sit on the same cell
-	// for two ticks in a row, which is fine — the blink keeps it alive.
-	const spin = (mod(tick, ORBIT_PERIOD) / ORBIT_PERIOD) * 2 * Math.PI;
-	for (const [supId, bucket] of bySupervisor) {
-		const sup = faceById.get(supId);
-		if (!sup) continue;
-		const scx = sup.x + (ROBOT_W - 1) / 2; // supervisor box centre column
-		const scy = sup.y + (ROBOT_H - 1) / 2; // supervisor box centre row
-		for (let i = 0; i < bucket.length; i++) {
-			const a = bucket[i]!;
-			// even share of the little ellipse per supervisor, plus a stable
-			// per-agent phase so two supervisors' dots do not lockstep
-			const base = (2 * Math.PI * i) / bucket.length + hashPhase(String(a.id));
-			// Candidates: the nominal radius, then a tighter one, then a wider one,
-			// at the 9 nearest angles — so a dot lands next to its supervisor rather
-			// than being dropped over one blocked cell. NO clamping: a cell off the
-			// canvas is simply not a candidate, so the dot tries the next angle
-			// instead of being squashed onto the edge (which would make it look
-			// like part of the supervisor's box).
-			//
-			// Every free candidate is SCORED rather than taking the first one: a
-			// cell that touches an already-placed orbit dot costs a lot (two dots
-			// side by side read as the word "oo"), a cell next to a face or a label
-			// costs a little, and the angle closest to the ideal position wins ties.
-			const radii: Array<[number, number]> = [
-				[ORBIT_RX, ORBIT_RY],
-				[ORBIT_RX - 2, ORBIT_RY - 1],
-				[ORBIT_RX + 2, ORBIT_RY + 1],
-			];
-			let placed = false;
-			let px = 0;
-			let py = 0;
-			let pth = 0;
-			let bestScore = Number.POSITIVE_INFINITY;
-			for (let r = 0; r < radii.length; r++) {
-				const [rx, ry] = radii[r]!;
-				if (rx < 3 || ry < 1) continue;
-				const th0 = base + spin;
-				for (let k = 0; k < 9; k++) {
-					const th = th0 + (k * Math.PI) / 4;
-					const tx = Math.round(scx + rx * Math.cos(th));
-					const ty = Math.round(scy + ry * Math.sin(th));
-					if (!cellFree(tx, ty)) continue;
-					// The ANGLE dominates: the dot must actually travel around its
-					// ellipse as the tick advances, so the candidate at the ideal
-					// angle (k = 0) beats one that is merely tidier. The adjacency
-					// penalties stay big enough to dodge a neighbour dot (a face-on
-					// neighbour costs 40 = four 45-degree steps) without pinning the
-					// dot to one cell.
-					let score = k * 10 + r * 4;
-					for (const [ox, oy] of [
-						[1, 0],
-						[-1, 0],
-						[0, 1],
-						[0, -1],
-					] as const) {
-						if (kindAt(c, tx + ox, ty + oy) === "orbit") score += 40;
-					}
-					for (const [ox, oy] of [
-						[1, 1],
-						[-1, 1],
-						[1, -1],
-						[-1, -1],
-					] as const) {
-						const kk = kindAt(c, tx + ox, ty + oy);
-						if (kk === "orbit") score += 12;
-						else if (kk === "label" || kk === "face" || kk === "to") score += 3;
-					}
-					if (score < bestScore) {
-						bestScore = score;
-						px = tx;
-						py = ty;
-						pth = th;
-						placed = true;
-					}
-				}
-			}
-			if (!placed) continue; // too tight: omit the dot rather than clobber
-			// Blink on the GLYPH: the bright half keeps the angle-selected glyph
-			// (o / ∘ / •), the dim half drops to ORBIT_DIM_GLYPH. Both are orbit
-			// glyphs, so the cell is still "the dot" at every tick.
-			const glyph = orbitBlinkOn(String(a.id), tick) ? orbitGlyph(pth) : ORBIT_DIM_GLYPH;
-			// claim the cell NOW: every later pass refuses an "orbit" cell
-			if (!put(c, px, py, glyph, "orbit", [])) continue;
-			orbitGlyphAt.push({ x: px, y: py, glyph });
-			orbitNodes.push({
-				agentId: String(a.id),
-				layer: layerOf(a.layer),
-				status: statusOf(a.status),
-				slot: -1,
-				kind: "orbit",
-				supervisorId: sup.agentId,
-				x: px,
-				y: py,
-				name: safeName(a.name),
-				selected: String(a.id) === selectedAgentId,
-			});
-		}
+	for (const n of [...faceNodes, ...dotNodes]) {
+		const sup = supervisorOf(n.agentId);
+		if (sup && sup.agentId !== n.agentId) n.supervisorId = sup.agentId;
 	}
-	nodes.push(...orbitNodes);
-
 	const byId = new Map<string, RoundMapNode>();
 	for (const n of nodes) byId.set(n.agentId, n);
 
-	// --- communication paths ------------------------------------------------
-	/** Where a path attaches: the face's box centre, or the orbit dot itself. */
+	/** Where a spoke / path attaches: the box centre for a face, the cell for a dot. */
 	const centreOf = (n: RoundMapNode): [number, number] =>
 		n.kind === "orbit"
 			? [n.x, n.y]
 			: [n.x + Math.floor(ROBOT_W / 2), n.y + Math.floor(ROBOT_H / 2)];
-	// Cells a path may not run through: every robot face box.
+	/** Cells a line may not run through: every robot face box. */
 	const inFace = (x: number, y: number): boolean => {
 		for (const n of allFaces) {
 			if (x >= n.x && x < n.x + ROBOT_W && y >= n.y && y < n.y + ROBOT_H) return true;
 		}
 		return false;
 	};
-	/** How many cells of `cells` are free (not inside a robot face). */
+
+	// --- SPOKES: hub -> every ring-1 face, supervisor -> every deeper dot ---
+	// The faces are stamped FIRST so the spoke pass can see them (and skip
+	// them); then the spokes are drawn, then the faces are re-stamped on top so a
+	// spoke that grazed a box can never win.
+	drawFace(c, hub.x, hub.y, "to");
+	for (const n of faceNodes) drawFace(c, n.x, n.y, "face");
+	const drawSpoke = (from: RoundMapNode, to: RoundMapNode): void => {
+		const [fx, fy] = centreOf(from);
+		const [tx, ty] = centreOf(to);
+		const cells = lineCells(fx, fy, tx, ty);
+		if (cells.length < 2) return;
+		const glyph = spokeGlyph(tx - fx, ty - fy);
+		for (const [qx, qy] of cells) {
+			if (inFace(qx, qy)) continue; // never over a robot face
+			if (kindAt(c, qx, qy) !== "") continue; // never over a dot or a spoke
+			put(c, qx, qy, glyph, "spoke", []);
+		}
+	};
+	const hubNode = toAgent ? byId.get(hubId) ?? null : null;
+	if (hubNode) {
+		for (const n of faceNodes) drawSpoke(hubNode, n);
+	}
+	for (const n of dotNodes) {
+		const supId = n.supervisorId ?? "";
+		const sup = supId ? byId.get(supId) ?? null : hubNode;
+		if (sup && sup.agentId !== n.agentId) drawSpoke(sup, n);
+	}
+	// re-stamp the faces over any spoke that grazed their box
+	drawFace(c, hub.x, hub.y, "to");
+	for (const n of faceNodes) drawFace(c, n.x, n.y, "face");
+
+	// --- TO's name: below the hub box (or above it when the bottom is tight) --
+	// The label is `▸<glyph><Name>`: the selection marker, the status glyph (so a
+	// cancelled hub shows ⊘) and the name, with the glyph dropped before the name
+	// is ever cut.
+	if (toAgent) {
+		const n = byId.get(hubId)!;
+		const mark = n.selected ? "▸" : "";
+		const glyph = statusGlyph(n.status, tick);
+		const budget = Math.max(LABEL_MIN, Math.min(14, width - 4));
+		let label: string;
+		if (plainWidth(mark + glyph + n.name) <= budget) label = mark + glyph + n.name;
+		else if (plainWidth(mark + n.name) <= budget) label = mark + n.name;
+		else label = mark + truncatePlain(n.name, Math.max(LABEL_MIN - plainWidth(mark), budget - plainWidth(mark)));
+		const text = truncatePlain(label, Math.max(LABEL_MIN, plainWidth(label)));
+		const w = plainWidth(text);
+		const lx = clampInt(n.x + Math.floor(ROBOT_W / 2) - Math.floor(w / 2), 1, Math.max(1, width - 1 - w));
+		const lanes = [n.y + ROBOT_H, n.y - 1];
+		let placedLabel = false;
+		for (const ly of lanes) {
+			if (ly < 0 || ly >= height) continue;
+			if (!freeRun(c, lx, ly, w, STRUCTURE)) continue;
+			if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
+				placedLabel = true;
+				break;
+			}
+		}
+		if (!placedLabel) putText(c, lx, n.y + ROBOT_H, text, "label", w, [...STRUCTURE, "spoke"]);
+	}
+
+	// --- ring-1 face labels: never on a face, never on another label --------
+	const maxLabel = Math.max(LABEL_MIN + 2, Math.min(14, Math.floor(width * 0.22)));
+	for (const n of faceNodes) {
+		const mark = n.selected ? "▸" : "";
+		const glyph = statusGlyph(n.status, tick);
+		const markW = plainWidth(mark);
+		let text: string;
+		if (plainWidth(mark + glyph + n.name) <= maxLabel) {
+			text = mark + glyph + n.name;
+		} else if (plainWidth(mark + n.name) <= maxLabel) {
+			text = mark + n.name; // drop the glyph, keep the whole name
+		} else {
+			text = mark + truncatePlain(n.name, Math.max(LABEL_MIN - markW, maxLabel - markW));
+		}
+		text = truncatePlain(text, Math.max(LABEL_MIN, plainWidth(text)));
+		const w = plainWidth(text);
+		const want = n.x + Math.floor(ROBOT_W / 2) - Math.floor(w / 2);
+		const lx = clampInt(want, 1, Math.max(1, width - 2 - w));
+		const candidates: number[] = [n.y + ROBOT_H, n.y - 1, n.y + ROBOT_H + 1, n.y - 2, n.y + ROBOT_H + 2];
+		let placedLabel = false;
+		for (const ly of candidates) {
+			if (ly < 0 || ly > height - 1) continue;
+			if (!freeNameRun(c, lx, ly, w, STRUCTURE)) continue;
+			if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
+				placedLabel = true;
+				break;
+			}
+		}
+		if (!placedLabel) {
+			for (const ly of candidates) {
+				if (ly < 0 || ly > height - 1) continue;
+				if (!freeRun(c, lx, ly, w, STRUCTURE)) continue;
+				if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
+					placedLabel = true;
+					break;
+				}
+			}
+		}
+		if (!placedLabel) {
+			const sideLanes: Array<[number, number]> = [
+				[n.x + ROBOT_W + 1, Math.max(0, width - (n.x + ROBOT_W + 1))],
+				[Math.max(0, n.x - w - 1), Math.max(0, n.x - 1)],
+			];
+			for (const [sx, room] of sideLanes) {
+				if (placedLabel) break;
+				if (room < Math.min(w, LABEL_MIN)) continue;
+				for (let ly = n.y; ly < n.y + ROBOT_H && !placedLabel; ly++) {
+					if (ly < 0 || ly > height - 1) continue;
+					if (!freeRun(c, sx, ly, w, STRUCTURE)) continue;
+					if (putText(c, sx, ly, text, "label", w, STRUCTURE) === w) placedLabel = true;
+				}
+			}
+		}
+	}
+
+	// --- the dot names, when there is room ----------------------------------
+	// A dot's name may be written over a path or a spoke — never over a face, a
+	// label or another dot. The lanes are tried in order of preference (right,
+	// left, below, above — then the diagonals and the rows two away, because a
+	// dot on the inner edge of its ring can be boxed in by its supervisor's face
+	// on three sides), and the name is shortened step by step if nothing fits.
+	const NAME_CELLS: readonly string[] = ["path", "spoke"];
+	for (const o of dotGlyphAt) {
+		const full = o.name;
+		if (!full || full === "?") continue;
+		let placed = false;
+		// try the full name (capped), then shorter forms down to the 3-column floor
+		for (const cap of [DOT_LABEL_MAX, 6, 5, 4, 3]) {
+			if (placed) break;
+			const text = truncatePlain(full, cap);
+			const w = plainWidth(text);
+			if (w < 3) continue;
+			const lanes: Array<[number, number]> = [
+				[o.x + 2, o.y],
+				[o.x - w - 1, o.y],
+				[o.x, o.y + 1],
+				[o.x, o.y - 1],
+				[o.x + 2, o.y + 1],
+				[o.x + 2, o.y - 1],
+				[o.x - w - 1, o.y + 1],
+				[o.x - w - 1, o.y - 1],
+				[o.x, o.y + 2],
+				[o.x, o.y - 2],
+				[o.x + 1, o.y],
+				[o.x - w, o.y],
+			];
+			for (const [lx, ly] of lanes) {
+				if (ly < 0 || ly > height - 1) continue;
+				if (lx < 0 || lx + w > width) continue;
+				if (!freeNameRun(c, lx, ly, w, NAME_CELLS)) continue;
+				if (putText(c, lx, ly, text, "label", w, NAME_CELLS) === w) {
+					placed = true;
+					break;
+				}
+			}
+		}
+	}
+
+	// --- communication paths (dotted, one animated ● per link) -------------
 	const freeCount = (cells: Array<[number, number]>): number =>
 		cells.reduce((acc, [x, y]) => acc + (inFace(x, y) ? 0 : 1), 0);
-	/**
-	 * Pick the route with the most free cells: the straight line first, then an
-	 * elbow (vertical, horizontal, vertical) bent above the lateral gap and one
-	 * bent below it. An elbow escapes the faces when two neighbours sit shoulder
-	 * to shoulder on the ring.
-	 */
 	const routeBetween = (fx: number, fy: number, tx: number, ty: number): Array<[number, number]> => {
 		const straight = lineCells(fx, fy, tx, ty);
 		let best = straight;
@@ -1607,14 +1812,13 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 				Math.min(fy, ty) - 2,
 				Math.max(fy, ty) + 2,
 				Math.max(fy, ty) + 3,
-			].filter((gy) => gy >= bandTop && gy <= bandBottom);
+			].filter((gy) => gy >= 0 && gy <= height - 1);
 			for (const gy of gaps) {
 				const cells: Array<[number, number]> = [
 					...lineCells(fx, fy, fx, gy),
 					...lineCells(fx, gy, tx, gy),
 					...lineCells(tx, gy, tx, ty),
 				];
-				// de-duplicate the joints
 				const seen = new Set<string>();
 				const uniq: Array<[number, number]> = [];
 				for (const [x, y] of cells) {
@@ -1640,8 +1844,6 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		const na = byId.get(aId);
 		const nb = byId.get(bId);
 		if (!na || !nb || na === nb) continue;
-		// The path starts at the SENDER so the animated dot travels with `tick`
-		// and the direction flips with `lastFrom`.
 		const from = link.lastFrom === "b" ? nb : na;
 		const to = link.lastFrom === "b" ? na : nb;
 		const [fx, fy] = centreOf(from);
@@ -1651,146 +1853,11 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		for (const [qx, qy] of cells) {
 			if (inFace(qx, qy)) continue; // never draw over a robot icon
 			if (kindAt(c, qx, qy) === "orbit") continue; // never a path over a dot
-			put(c, qx, qy, PATH, "path", ["path", "dot"]);
-		}
-	}
-
-	// --- faces: the TO block (outside the ring) and the ring faces ---------
-	if (toAgent) {
-		const n = byId.get(String(toAgent.id))!;
-		drawFace(c, n.x, n.y, "to");
-	}
-	for (const n of faceNodes) drawFace(c, n.x, n.y, "face");
-
-	// --- TO's name, to the right of its face --------------------------------
-	if (toAgent) {
-		const n = byId.get(String(toAgent.id))!;
-		const label = `${n.selected ? "▸" : " "}${n.name}`;
-		const room = Math.max(0, width - (n.x + ROBOT_W) - 1);
-		const lx = n.x + ROBOT_W + 1;
-		if (room >= 4) {
-			const used = putText(c, lx, n.y + 1, truncatePlain(label, Math.max(3, room - 2)), "label", room, ["path"]);
-			const st = statusGlyph(n.status, tick);
-			if (used > 0 && lx + used + 2 <= width) put(c, lx + used + 1, n.y + 1, st, "label", ["path"]);
-		}
-	}
-
-	// --- ring labels: never on a face, never on another label ---------------
-	// Label budget: as wide as the ring allows without the labels turning into a
-	// wall of text. The NAME is what matters — the status glyph is dropped when
-	// the name alone would not fit beside it, and the name is only truncated
-	// after that.
-	const rxLabel = Math.max(1, (width - ROBOT_W - 2) / 2);
-	const maxLabel = Math.max(LABEL_MIN + 2, Math.min(14, Math.floor(rxLabel * 0.75)));
-	for (const n of faceNodes) {
-		const mark = n.selected ? "▸" : "";
-		const glyph = statusGlyph(n.status, tick);
-		const markW = plainWidth(mark);
-		let text: string;
-		if (plainWidth(mark + glyph + n.name) <= maxLabel) {
-			text = mark + glyph + n.name;
-		} else if (plainWidth(mark + n.name) <= maxLabel) {
-			text = mark + n.name; // drop the glyph, keep the whole name
-		} else {
-			text = mark + truncatePlain(n.name, Math.max(LABEL_MIN - markW, maxLabel - markW));
-		}
-		text = truncatePlain(text, Math.max(LABEL_MIN, plainWidth(text)));
-		const w = plainWidth(text);
-		const want = n.x + Math.floor(ROBOT_W / 2) - Math.floor(w / 2);
-		const lo = 2;
-		const hi = Math.max(lo, width - 3 - w);
-		const lx = clampInt(want, lo, hi);
-		// prefer under the face, then above it, then the row after that, then two
-		// rows further out — every candidate is checked against faces and labels.
-		const candidates: number[] = [n.y + ROBOT_H, n.y - 1, n.y + ROBOT_H + 1, n.y - 2, n.y + ROBOT_H + 2];
-		let placed = false;
-		// Pass 1: a candidate that is also separated from other text by a column.
-		for (const ly of candidates) {
-			if (ly < 0 || ly > height - 1) continue;
-			if (!freeNameRun(c, lx, ly, w, STRUCTURE)) continue;
-			if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
-				placed = true;
-				break;
-			}
-		}
-		// Pass 2: same candidates, spacing relaxed (but still never on a face,
-		// a label or an orbit dot).
-		if (!placed) {
-			for (const ly of candidates) {
-				if (ly < 0 || ly > height - 1) continue;
-				if (!freeRun(c, lx, ly, w, STRUCTURE)) continue;
-				if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
-					placed = true;
-					break;
-				}
-			}
-		}
-		if (!placed) {
-			// Beside the face: to its right, then to its left, on the face's rows.
-			const sideLanes: Array<[number, number]> = [
-				[n.x + ROBOT_W + 1, Math.max(0, width - (n.x + ROBOT_W + 1))],
-				[Math.max(0, n.x - w - 1), Math.max(0, n.x - 1)],
-			];
-			for (const [sx, room] of sideLanes) {
-				if (placed) break;
-				if (room < Math.min(w, LABEL_MIN)) continue;
-				for (let ly = n.y; ly < n.y + ROBOT_H && !placed; ly++) {
-					if (ly < 0 || ly > height - 1) continue;
-					if (!freeRun(c, sx, ly, w, STRUCTURE)) continue;
-					if (putText(c, sx, ly, text, "label", w, STRUCTURE) === w) placed = true;
-				}
-			}
-		}
-		// Last resort (a face boxed in on every side): leave the label off rather
-		// than draw it over a face or another label. `nodes[]` still names it.
-	}
-
-	// --- the orbiters' names, when there is room -----------------------------
-	// The dots themselves were RESERVED at the very start of the drawing (their
-	// cells were claimed before the path pass), so they are already on the
-	// canvas and neither a path nor a label can cover them.
-	// The dot is the marker; the name is a luxury. Only >= 3 free columns on the
-	// row under (then above, then right of) the dot earn one, and a name is only
-	// written where every cell it needs is free, so it can never collide with a
-	// face, another label or another dot. `nodes[]` names the agent either way.
-	const orbitNames = new Map<string, string>();
-	for (const o of orbitNodes) {
-		const key = `${o.x},${o.y}`;
-		const full = o.name;
-		if (full && full !== "?") orbitNames.set(key, full);
-	}
-	/**
-	 * A dot's NAME may only be written over a communication path — never over
-	 * another orbit dot, a face or another label. (The dots are already on the
-	 * canvas here, so "orbit" must NOT be in the allowed set: an orbit name that
-	 * clobbered a neighbouring dot would leave that node's (x, y) pointing at a
-	 * letter instead of at the dot.)
-	 */
-	const NAME_CELLS: readonly string[] = ["path"];
-	for (const o of orbitGlyphAt) {
-		const full = orbitNames.get(`${o.x},${o.y}`);
-		if (!full) continue;
-		const text = truncatePlain(full, 8);
-		const w = plainWidth(text);
-		if (w < 3) continue;
-		const lanes: Array<[number, number]> = [
-			[o.x, o.y + 1],
-			[o.x, o.y - 1],
-			[o.x + 2, o.y],
-			[o.x - w - 1, o.y],
-		];
-		for (const [lx, ly] of lanes) {
-			if (ly < 0 || ly > height - 1) continue;
-			if (lx < 0 || lx + w > width) continue;
-			if (!freeNameRun(c, lx, ly, w, NAME_CELLS)) continue;
-			if (putText(c, lx, ly, text, "label", w, NAME_CELLS) === w) break;
+			put(c, qx, qy, PATH, "path", ["path", "dot", "spoke"]);
 		}
 	}
 
 	// --- the moving dots (LAST: nothing may cover them) ---------------------
-	// Each dot sits on its own link's path, offset by the link key so two links
-	// do not pulse in lockstep, and it walks the path as `tick` grows. Because
-	// the path was traced from the SENDER, the direction flips with `lastFrom`.
 	const blockedForDot = ["face", "label", "to", "orbit"];
 	let dotsPlaced = 0;
 	for (const { link, cells } of paths) {
@@ -1800,30 +1867,21 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		const offset = hashStr(String(link.key ?? `${link.aId ?? ""}|${link.bId ?? ""}`)) % movable;
 		const step = mod(tick, movable);
 		const start = (step + offset) % movable;
-		// A dot NEVER destroys a robot face, a label or the TO block — it only
-		// lands on a path cell (preferred), then on empty space. If the whole path
-		// is covered, the link simply shows no dot.
-		let placed = false;
-		for (let k = 0; k < len && !placed; k++) {
+		let placedDot = false;
+		for (let k = 0; k < len && !placedDot; k++) {
 			const [qx, qy] = cells[(start + k) % len]!;
 			if (blockedForDot.includes(kindAt(c, qx, qy))) continue;
-			if (put(c, qx, qy, DOT, "dot", ["path"])) placed = true;
+			if (put(c, qx, qy, DOT, "dot", ["path", "spoke"])) placedDot = true;
 		}
-		if (placed) dotsPlaced++;
+		if (placedDot) dotsPlaced++;
 	}
 
 	// Every link must show its moving dot. When the pane is so tight that a path
-	// is swallowed by the robot faces around it (small ring, many agents), the
-	// canvas cannot express the traffic — hand back to the row view instead of
-	// drawing a link with no dot.
+	// is swallowed by the robot faces around it, the canvas cannot express the
+	// traffic — hand back to the row view instead of drawing a link with no dot.
 	if (dotsPlaced < paths.length) {
 		return { lines: blankLines(width, height), nodes: [], fallback: true };
 	}
 
 	return { lines: canvasLines(c), nodes, fallback: false };
-}
-
-/** Stable phase offset in [0, 2π) for one agent's orbit (no randomness). */
-function hashPhase(key: string): number {
-	return ((hashStr(key) % 360) / 360) * 2 * Math.PI;
 }

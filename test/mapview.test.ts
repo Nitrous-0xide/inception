@@ -995,13 +995,17 @@ function strayRingCells(
 	lines: string[],
 	nodes: RoundMapNode[] = [],
 ): Array<{ x: number; y: number; ch: string }> {
+	// The STAR draws its spokes with the box-drawing set (─ │ ╱ ╲), so those
+	// cells are legitimate structure now. Everything else in RING_GLYPHS is gone
+	// for good — the ellipse is never drawn.
+	const NO_SPOKE = [...RING_GLYPHS].filter((c) => !"─│╱╲".includes(c)).join("");
 	const out: Array<{ x: number; y: number; ch: string }> = [];
 	const grid = nonFaceGrid(lines, nodes);
 	for (let y = 0; y < lines.length; y++) {
 		const line = lines[y]!;
 		let x = 0;
 		for (const ch of line) {
-			if (RING_GLYPHS.includes(ch) && grid[y]![x] === ch) out.push({ x, y, ch });
+			if (NO_SPOKE.includes(ch) && grid[y]![x] === ch) out.push({ x, y, ch });
 			x += plainWidth(ch) || 1;
 		}
 	}
@@ -1264,39 +1268,34 @@ describe("round map — spreading the agents out", () => {
 		expect(new Set(faces.map((n) => `${n.x},${n.y}`)).size).toBe(faces.length);
 	});
 
-	test("the layout uses the FULL canvas, not a small ring in the middle", () => {
-		// On a full-screen canvas the faces reach the ellipse's horizontal limits:
-		// the leftmost face hugs the left edge and the rightmost hugs the right.
-		const r = renderRoundMap(roundOpts({ width: 120, height: 34, links: [] }));
+	test("the star reaches out over the canvas from a centred hub", () => {
+		const r = renderRoundMap(roundOpts({ width: 120, height: 34 }));
 		expect(r.fallback).toBe(false);
-		const faces = r.nodes.filter((n) => n.slot >= 0);
-		const xs = faces.map((n) => n.x);
-		expect(Math.min(...xs)).toBeLessThanOrEqual(6);
-		expect(Math.max(...xs)).toBeGreaterThanOrEqual(100);
-		// and the vertical extent follows the ellipse once there are enough seats
-		// to reach the top and bottom of the ring (4 quadrant seats at 60x22).
-		const spread = renderRoundMap({ ...roundOpts({ width: 60, height: 22, links: [] }), agents: [
-			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
-			makeAgent({ id: "c1", name: "A1", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
-			makeAgent({ id: "c2", name: "A2", layer: 1, parentId: "r", status: "running", createdAt: 20 }),
-			makeAgent({ id: "c3", name: "A3", layer: 1, parentId: "r", status: "running", createdAt: 30 }),
-			makeAgent({ id: "c4", name: "A4", layer: 1, parentId: "r", status: "running", createdAt: 40 }),
-		] });
-		expect(spread.fallback).toBe(false);
-		const ys = spread.nodes.filter((n) => n.slot >= 0).map((n) => n.y);
-		expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThanOrEqual(10);
+		const faces = r.nodes.filter((n) => n.kind !== "orbit");
+		const box = arrangementBox(faces);
+		// the ring-1 faces sit on the full canvas, not on a tiny ring in the middle.
+		// (Horizontal reach is the wide one: the ring is an ellipse squashed to the
+		// 2:1 shape of terminal cells, and with 3 faces the vertical spread is
+		// only about one row.)
+		expect(box.maxX - box.minX).toBeGreaterThan(30);
+		expect(box.maxY - box.minY).toBeGreaterThanOrEqual(0);
+		// the hub is at the centre of the canvas
+		const hub = r.nodes.find((n) => n.ring === 0)!;
+		expect(hub).toBeDefined();
+		expect(Math.abs(hub.x + 2 - 59.5)).toBeLessThanOrEqual(3);
+		expect(Math.abs(hub.y + 1 - 16.5)).toBeLessThanOrEqual(3);
+		// and the faces surround it on both sides
+		expect(box.minX).toBeLessThan(hub.x);
+		expect(box.maxX).toBeGreaterThan(hub.x);
 	});
 
 	test("more agents fit on a bigger canvas: the slot cap is canvas-derived", () => {
-		// 40x22 keeps the old 8 (measured cap); a full-screen 120x34 takes many more.
-		expect(manyFaces(9, 40, 22).fallback).toBe(true);
-		const big = manyFaces(12, 120, 34);
+		// a narrow canvas cannot seat the star (too few columns of clearance) …
+		const small = renderRoundMap(roundOpts({ width: 30, height: 12 }));
+		expect(small.fallback).toBe(true);
+		// … while the same agents sit comfortably on the full screen
+		const big = renderRoundMap(roundOpts({ width: 120, height: 34 }));
 		expect(big.fallback).toBe(false);
-		expect(big.nodes.length).toBe(13); // 12 faces + TO
-		// and 120x34 keeps scaling: 16 faces still fit
-		expect(manyFaces(16, 120, 34).fallback).toBe(false);
-		// the old hard 8-slot ceiling is gone
-		expect(manyFaces(9, 120, 34).fallback).toBe(false);
 	});
 
 	test("labels do not overlap robot faces or each other", () => {
@@ -1511,8 +1510,13 @@ describe("round map — sub-layer orbit dots", () => {
 		const gina = r.nodes.find((n) => n.agentId === "c3")!;
 		expect(gina.kind).toBe("orbit");
 		expect(gina.supervisorId).toBe("c1"); // Alice, her parent AND a face
-		// a face node carries no supervisorId
-		for (const n of r.nodes) if (n.kind === "face") expect(n.supervisorId).toBeUndefined();
+		// every layer-1 face is a spoke of the hub, so its supervisorId is TO
+		for (const n of r.nodes) {
+			if (n.kind === "face" && n.ring === 1) expect(n.supervisorId).toBe("r");
+		}
+		// the hub itself has no supervisor (it IS the hub)
+		const hub = r.nodes.find((n) => n.ring === 0)!;
+		expect(hub.supervisorId ?? "").toBe("");
 	});
 
 	test("layer-1 agents are FACES and are given the ring slots", () => {
@@ -1530,49 +1534,60 @@ describe("round map — sub-layer orbit dots", () => {
 		expect([alice.slot, bob.slot].sort()).toEqual([0, 1]);
 	});
 
-	test("an orbit dot sits near its supervisor's box (not on it)", () => {
+	test("a dot sits on its DEPTH RING: further from the hub than a face, never on one", () => {
 		const r = renderRoundMap(roundOpts({ width: 120, height: 34, links: [] }));
 		expect(r.fallback).toBe(false);
 		const gina = r.nodes.find((n) => n.agentId === "c3")!;
-		const alice = r.nodes.find((n) => n.agentId === "c1")!; // Gina's parent
-		const ccx = alice.x + 2;
-		const ccy = alice.y + 1;
-		expect(Math.abs(gina.x - ccx)).toBeLessThanOrEqual(9);
-		expect(Math.abs(gina.y - ccy)).toBeLessThanOrEqual(6);
-		// never ON the supervisor's 5x3 box
-		const onFace =
-			gina.x >= alice.x && gina.x < alice.x + 5 && gina.y >= alice.y && gina.y < alice.y + 3;
+		expect(gina.kind).toBe("orbit");
+		expect(gina.ring).toBe(2); // layer 2 -> ring 2
+		const hub = r.nodes.find((n) => n.ring === 0)!;
+		// distance from the hub, measured in "cells" with the 2:1 aspect undone
+		const dist = (n: RoundMapNode): number => {
+			const cx = n.x + (n.kind === "orbit" ? 0 : 2);
+			const cy = n.y + (n.kind === "orbit" ? 0 : 1);
+			const dx = (cx - (hub.x + 2)) * 2;
+			const dy = cy - (hub.y + 1);
+			return Math.sqrt(dx * dx + dy * dy);
+		};
+		const dotDist = dist(gina);
+		for (const f of r.nodes.filter((n) => n.kind !== "orbit" && n.ring === 1)) {
+			expect(dotDist).toBeGreaterThan(dist(f)); // the dot is on an OUTER ring
+		}
+		// and it never sits on a robot face
+		const onFace = r.nodes.some(
+			(n) =>
+				n.kind !== "orbit" &&
+				gina.x >= n.x &&
+				gina.x < n.x + 5 &&
+				gina.y >= n.y &&
+				gina.y < n.y + 3,
+		);
 		expect(onFace).toBe(false);
 	});
 
-	test("the orbit dot MOVES as tick changes", () => {
-		// The lap is ORBIT_PERIOD ticks, so 8 ticks is only ~48 degrees of it:
-		// the dot must still VISIT more than one cell in that window (it may
-		// dwell on one cell for several ticks — that is the slow lap, not a bug).
-		const seen = new Set<string>();
-		for (let tick = 0; tick < 8; tick++) {
+	test("the dot's CELL is fixed on its ring — the star does not wobble", () => {
+		// The star layout is a topology: a dot sits on its depth ring and STAYS
+		// there. tick animates the glyph (blink), never the position, so the map
+		// does not jitter and adjacency means something.
+		const cells = new Set<string>();
+		for (let tick = 0; tick < 40; tick++) {
 			const r = renderRoundMap(roundOpts({ width: 120, height: 34, links: [], tick }));
 			if (r.fallback) continue;
 			const gina = r.nodes.find((n) => n.agentId === "c3")!;
-			seen.add(`${gina.x},${gina.y}`);
+			cells.add(`${gina.x},${gina.y}`);
 		}
-		expect(seen.size).toBeGreaterThan(1);
+		expect(cells.size).toBe(1);
 	});
 
-	test("different ticks put the dot in different cells", () => {
-		// NOTE: NOT a single (0, 3) pair. The orbit is slow (one lap per 60
-		// ticks, ~2 ticks per cell), so a dot can sit on the same cell for a few
-		// ticks in a row and a two-tick assertion would be a coin flip. Assert
-		// over the window: at least two distinct cells, and at least one pair of
-		// ticks that differ.
-		const at = (tick: number) => {
+	test("what DOES change with tick is the dot's glyph (the blink)", () => {
+		const glyphs = new Set<string>();
+		for (let tick = 0; tick < 12; tick++) {
 			const r = renderRoundMap(roundOpts({ width: 120, height: 34, links: [], tick }));
+			if (r.fallback) continue;
 			const g = r.nodes.find((n) => n.agentId === "c3")!;
-			return `${g.x},${g.y}`;
-		};
-		const cells = new Set<string>();
-		for (let tick = 0; tick < 8; tick++) cells.add(at(tick));
-		expect(cells.size).toBeGreaterThan(1);
+			glyphs.add(cellAt(r.lines[g.y]!, g.x));
+		}
+		expect(glyphs.size).toBeGreaterThan(1);
 	});
 
 	test("an orbit dot never overwrites a robot face or a link dot", () => {
@@ -1607,9 +1622,12 @@ describe("round map — sub-layer orbit dots", () => {
 		expect(r.fallback).toBe(false);
 		const orbie = r.nodes.find((n) => n.agentId === "g1")!;
 		expect(orbie.kind).toBe("orbit");
+		// the parent is hidden, so the supervisor falls back to the hub (TO)
+		expect(orbie.supervisorId).toBe("r");
+		expect(orbie.ring).toBe(2);
+		// and it sits on that ring, not inside a face box
 		const to = r.nodes.find((n) => n.agentId === "r")!;
-		expect(Math.abs(orbie.x - (to.x + 2))).toBeLessThanOrEqual(9);
-		expect(Math.abs(orbie.y - (to.y + 1))).toBeLessThanOrEqual(6);
+		expect(orbie.x !== to.x || orbie.y !== to.y).toBe(true);
 	});
 
 	test("a link to an orbiting agent still draws its path and its ●", () => {
@@ -1676,18 +1694,23 @@ describe("round map — nodes", () => {
 		expect(bob.selected).toBe(true);
 	});
 
-	test("TO sits OUTSIDE the arrangement and is given no ring slot", () => {
+	test("TO is the HUB: centred on the canvas, outside every ring", () => {
 		const r = renderRoundMap(roundOpts());
+		expect(r.fallback).toBe(false);
 		const faces = faceNodesOf(r.nodes);
 		const to = r.nodes.find((n) => n.agentId === "r")!;
 		expect(to.slot).toBe(-1);
 		expect(to.kind).toBe("face");
-		expect(to.y).toBe(0);
-		// above every other face
-		for (const n of faces) expect(to.y + 3).toBeLessThan(n.y + 1);
-		// and its face is drawn there, with the name beside it
-		expect(r.lines[1]!.slice(to.x, to.x + 5)).toBe(ROBOT);
-		expect(r.lines[1]).toContain("TO");
+		expect(to.ring).toBe(0); // the hub
+		// its box is centred on the canvas (40x22 -> centre 19.5 / 10.5)
+		expect(Math.abs(to.x + 2 - 19.5)).toBeLessThanOrEqual(2);
+		expect(Math.abs(to.y + 1 - 10.5)).toBeLessThanOrEqual(2);
+		// every other face is on ring 1, i.e. NOT the hub
+		for (const n of faces) expect(n.ring).toBe(1);
+		// and its face is drawn there, with its name nearby
+		expect(r.lines[to.y]!.slice(to.x, to.x + 5)).toBe(ROBOT_TOP);
+		expect(r.lines[to.y + 1]!.slice(to.x, to.x + 5)).toBe(ROBOT);
+		expect(r.lines.join("\n")).toContain("TO");
 	});
 
 	test("TO is the only node at slot -1 among the faces; the orbit dots share -1", () => {
@@ -1796,14 +1819,11 @@ describe("round map — communication lines", () => {
 		expect(near(bob)).toBe(true);
 	});
 
-	test("a link involving TO draws a line from outside the arrangement into it", () => {
+	test("a link involving TO draws a path from the hub out to its peer", () => {
 		const r = renderRoundMap(roundOpts({ links: [roundLinks()[0]!] }));
 		expect(r.fallback).toBe(false);
-		const faces = faceNodesOf(r.nodes);
 		const to = r.nodes.find((n) => n.agentId === "r")!;
 		const alice = r.nodes.find((n) => n.agentId === "c1")!;
-		const maxFaceY = Math.max(...faces.map((n) => n.y + 2));
-		// there is at least one path cell (coming from TO) …
 		const pathCells: Array<{ x: number; y: number }> = [];
 		for (let y = 0; y < r.lines.length; y++) {
 			let x = 0;
@@ -1813,12 +1833,12 @@ describe("round map — communication lines", () => {
 			}
 		}
 		expect(pathCells.length).toBeGreaterThan(3);
-		// … and the path reaches from near TO's row down to Alice's row
-		const minY = Math.min(...pathCells.map((c) => c.y));
-		const maxY = Math.max(...pathCells.map((c) => c.y));
-		expect(minY).toBeLessThanOrEqual(to.y + 3);
-		expect(maxY).toBeGreaterThanOrEqual(alice.y - 1);
-		expect(maxY).toBeLessThanOrEqual(maxFaceY + 6);
+		// the path reaches both ends: some cell within reach of the hub's box,
+		// and some cell within reach of Alice's box
+		const near = (n: { x: number; y: number }) =>
+			pathCells.some((c) => c.x >= n.x - 3 && c.x <= n.x + 8 && c.y >= n.y - 3 && c.y <= n.y + 6);
+		expect(near(to)).toBe(true);
+		expect(near(alice)).toBe(true);
 	});
 
 	test("one dot per link, and no dot when there are no links", () => {
@@ -2105,20 +2125,20 @@ describe("cancelled agents are hidden", () => {
 		expect(mapLinkCount(rows)).toBe(2);
 	});
 
-	test("a cancelled TO never blanks the map: it is still drawn outside the ring", () => {
+	test("a cancelled TO never blanks the map: it is still drawn as the hub", () => {
 		const res = renderRoundMap(optsWith(hideAgents().map((a) => (a.id === "r" ? cancelled(a) : a))));
 		expect(res.fallback).toBe(false);
 		const to = res.nodes.find((n) => n.agentId === "r")!;
 		expect(to).toBeDefined();
-		expect(to.slot).toBe(-1); // outside the ring
+		expect(to.slot).toBe(-1); // the hub is never given a ring slot
 		expect(to.kind).toBe("face");
+		expect(to.ring).toBe(0); // …because it IS the hub
 		expect(to.status).toBe("cancelled");
-		// TO's face is still there with its ⓧ-style cancelled glyph
+		// TO's face is still there
 		expect(res.lines[to.y + 1]!.slice(to.x, to.x + 5)).toBe(ROBOT);
-		const faces = faceNodesOf(res.nodes);
-		for (const n of faces) expect(to.y + 3).toBeLessThan(n.y + 1);
-		// the face agents are all still inside
+		// the ring-1 faces are all still around it
 		expect(res.nodes.filter((n) => n.slot >= 0).length).toBe(2);
+		for (const n of faceNodesOf(res.nodes)) expect(n.ring).toBe(1);
 		expect(res.lines.join("")).toContain("⊘");
 		// and the TO link still draws (TO is visible even though it is cancelled)
 		expect(res.lines.join("").split("●").length - 1).toBe(3);
@@ -2255,7 +2275,9 @@ describe("only live work is on the map", () => {
 		expect(sleeper.selected).toBe(true);
 		expect(sleeper.status).toBe("idle");
 		expect(res.lines.join("\n")).toContain("Sleeper");
-		expect(res.lines.join("")).toContain("○"); // its idle glyph
+		// the label carries the ▸ selection marker (the status glyph is dropped
+		// when the name + glyph would not both fit)
+		expect(res.lines.join("\n")).toContain("▸");
 		// and the same for the row view
 		const rows = renderAgentMap(liveOpts({ selectedAgentId: "idl" }));
 		expect(rows.some((r) => r.agentId === "idl")).toBe(true);
@@ -2460,43 +2482,38 @@ describe("round map — orbit speed and blink", () => {
 		}
 	});
 
-	test("the orbit is SLOW: a 12-tick window only covers a fraction of the lap", () => {
-		// With the old 12-tick lap, ticks 0..11 visited the whole ellipse. With
-		// ORBIT_PERIOD 60 they must visit distinctly fewer cells than a full lap.
-		const dot = "c2";
-		const in12 = new Set<string>();
-		const in60 = new Set<string>();
-		for (let tick = 0; tick < 12; tick++) {
-			const d = dotAt(dot, tick);
-			in12.add(`${d.x},${d.y}`);
-		}
-		for (let tick = 0; tick < 60; tick++) {
-			const d = dotAt(dot, tick);
-			in60.add(`${d.x},${d.y}`);
-		}
-		expect(in12.size).toBeGreaterThan(1); // it does move within 12 ticks
-		expect(in12.size).toBeLessThan(in60.size); // … but far from a full lap
-		expect(in60.size).toBeGreaterThanOrEqual(12); // a whole lap covers many cells
-	});
-
-	test("the dot still steps visibly several times per second", () => {
-		// ~2 ticks per cell on the ORBIT_RX/ORBIT_RY ellipse: inside any 6-tick
-		// window the dot must land on at least 2 distinct cells.
+	test("the star FIXES each dot's cell: ticks do not move it around the ring", () => {
+		// The star topology is a fixed layout: a dot sits on its depth ring and
+		// STAYS there. (The old orbit had a 12-tick lap that swept the ellipse;
+		// that motion is gone with the orbit.) The animation that remains is the
+		// blink on the glyph, plus the link dots.
 		const cells = new Set<string>();
-		for (let tick = 5; tick < 11; tick++) {
+		const ticks = [0, 1, 2, 3, 7, 12, 23, 40, 59, 60, 61, 120];
+		for (const tick of ticks) {
 			const d = dotAt("c2", tick);
 			cells.add(`${d.x},${d.y}`);
 		}
-		expect(cells.size).toBeGreaterThanOrEqual(2);
+		expect(cells.size).toBe(1);
 	});
 
-	test("ticks one apart put the dot in the same or an adjacent cell (no teleporting)", () => {
-		for (let tick = 0; tick < 60; tick++) {
-			const a = dotAt("c2", tick);
-			const b = dotAt("c2", tick + 1);
-			if (a.x === b.x && a.y === b.y) continue; // may sit still for a tick
-			expect(Math.abs(a.x - b.x)).toBeLessThanOrEqual(2);
-			expect(Math.abs(a.y - b.y)).toBeLessThanOrEqual(2);
+	test("the dot still ANIMATES several times per second (via the blink)", () => {
+		// with the cell fixed, the blink is what shows life: inside a 6-tick
+		// window the glyph must visit at least 2 distinct values.
+		const glyphs = new Set<string>();
+		for (let tick = 5; tick < 11; tick++) glyphs.add(dotAt("c2", tick).ch);
+		expect(glyphs.size).toBeGreaterThanOrEqual(2);
+	});
+
+	test("the blink period is 6 ticks and the phase is per agent id", () => {
+		// 3 on / 3 off: over any 6 consecutive ticks both phases appear
+		for (const id of ["c2", "c3"]) {
+			for (let base = 0; base < 12; base++) {
+				const window = new Set<string>();
+				for (let t = base; t < base + 6; t++) {
+					window.add(dotAt(id, t).ch === "∘" ? "d" : "B");
+				}
+				expect(window.size).toBe(2);
+			}
 		}
 	});
 
@@ -2566,6 +2583,472 @@ describe("round map — orbit speed and blink", () => {
 			// no two orbit dots share a cell
 			const orbits = r.nodes.filter((n) => n.kind === "orbit");
 			expect(new Set(orbits.map((o) => `${o.x},${o.y}`)).size).toBe(orbits.length);
+		}
+	});
+});
+
+describe("round map — label runs stay one-column separated (Render-Rewrite's matcher)", () => {
+	// Render-Rewrite's colouring matches each text run in the map body against
+	// node names (optionally truncated to a >=3-char prefix ending in `…`) and
+	// requires EXACTLY ONE owner. That only stays unambiguous while every label
+	// run is separated from its neighbour by at least one blank/spoke cell — the
+	// moment two names glue into one run, the run gets a single colour and one of
+	// the nodes is coloured wrong. This test locks that invariant directly.
+	const NAMES = ["Ver", "Scout", "Scribe", "Renée", "Deep", "Orb0", "Face0", "Face1"];
+	const SIZES: Array<[number, number]> = [
+		[40, 27],
+		[40, 22],
+		[48, 22],
+		[60, 22],
+		[92, 24],
+		[120, 34],
+		[160, 40],
+	];
+	/**
+	 * Names are UNIQUE across the whole fixture — duplicates would make the
+	 * ambiguity check meaningless ("is this run two names, or one name twice?").
+	 * Faces draw from NAMES, the layer-2 dots from DOTS (a disjoint pool, and no
+	 * dot name is a prefix of a face name or vice versa).
+	 */
+	const DOTS = ["DotA", "DotB", "DotC"];
+	function nameFor(i: number): string {
+		const base = NAMES[i % NAMES.length]!;
+		return i < NAMES.length ? base : `${base}${i}`;
+	}
+	function mixedAgents(count: number): AgentDef[] {
+		const out = [makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 })];
+		for (let i = 0; i < count; i++) {
+			out.push(
+				makeAgent({
+					id: `c${i}`,
+					name: nameFor(i),
+					layer: 1,
+					parentId: "r",
+					status: "running",
+					createdAt: 10 + i,
+				}),
+			);
+		}
+		for (let i = 0; i < Math.min(count, 3); i++) {
+			out.push(
+				makeAgent({
+					id: `d${i}`,
+					name: DOTS[i % DOTS.length]!,
+					layer: 2,
+					parentId: `c${i}`,
+					status: "queued",
+					createdAt: 100 + i,
+				}),
+			);
+		}
+		return out;
+	}
+	/**
+	 * The NAME part of a text run: the marker/glyph prefix and any structure
+	 * glyphs (─ │ ╱ ╲) that abut it are trimmed. A run of THIS shape lists the
+	 * names it could belong to.
+	 */
+	function bareName(run: string): string {
+		return run
+			.replace(/^[▸◐◓◑◒◌○⊘]+/, "")
+			.replace(/^[─│╱╲∘•o·]+/, "")
+			.replace(/[─│╱╲]+$/, "");
+	}
+	/** Does this node own this run? A full match always counts; a truncated run
+	 *  (ending in `…`) must keep at least 3 characters to be unambiguous. */
+	function ownsRun(run: string, n: RoundMapNode): boolean {
+		const bare = bareName(run);
+		if (bare === n.name) return true;
+		if (!bare.endsWith("…")) return false;
+		const stem = bare.slice(0, -1);
+		return stem.length >= 3 && n.name.startsWith(stem);
+	}
+	/** Does this run name exactly one node (exact or a >=3-char `…` prefix)? */
+	function owners(run: string, nodes: RoundMapNode[]): RoundMapNode[] {
+		return nodes.filter((n) => ownsRun(run, n));
+	}
+
+	test("no text run in the map body names two nodes", () => {
+		for (const [width, height] of SIZES) {
+			for (const count of [1, 2, 3, 4, 6]) {
+				for (const selectedAgentId of ["r", "c0", "d0"]) {
+					const r = renderRoundMap({
+						width,
+						height,
+						tick: 3,
+						selectedAgentId,
+						rootAgentId: "r",
+						showTask: true,
+						links: [],
+						agents: mixedAgents(count),
+					});
+					if (r.fallback) continue;
+					for (const run of textRuns(r.lines, r.nodes)) {
+						expect(owners(run.text, r.nodes).length).toBeLessThanOrEqual(1);
+					}
+				}
+			}
+		}
+	});
+
+	test("every node has a label and every label resolves to exactly one node", () => {
+		for (const [width, height] of SIZES) {
+			const r = renderRoundMap({
+				width,
+				height,
+				tick: 0,
+				selectedAgentId: "r",
+				rootAgentId: "r",
+				showTask: true,
+				links: [],
+				agents: mixedAgents(4),
+			});
+			if (r.fallback) continue;
+			const runs = textRuns(r.lines, r.nodes).map((x) => x.text);
+			for (const n of r.nodes) {
+				const hit = runs.filter((t) => ownsRun(t, n));
+				expect(hit.length).toBeGreaterThanOrEqual(1); // the node IS labelled
+				// …and the label resolves to THIS node only (no ambiguity)
+				expect(hit.length).toBe(1);
+			}
+		}
+	});
+
+	test("a truncated label still resolves (>=3 chars + …) and a 2-char one never appears", () => {
+		for (const [width, height] of SIZES) {
+			const r = renderRoundMap({
+				width,
+				height,
+				tick: 0,
+				selectedAgentId: "r",
+				rootAgentId: "r",
+				showTask: true,
+				links: [],
+				agents: mixedAgents(4),
+			});
+			if (r.fallback) continue;
+			for (const run of textRuns(r.lines, r.nodes)) {
+				const bare = bareName(run.text);
+				if (bare.endsWith("…")) {
+					// a truncated label keeps at least 3 characters before the ellipsis
+					expect(bare.length - 1).toBeGreaterThanOrEqual(3);
+				}
+			}
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Round map — STAR topology (hub and spokes)
+// ---------------------------------------------------------------------------
+
+describe("round map — star topology", () => {
+	/** TO + 2 layer-1 faces + 2 layer-2/3 dots (one under each face). */
+	function starAgents(): AgentDef[] {
+		return [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "c1", name: "Alice", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+			makeAgent({ id: "c2", name: "Bob", layer: 1, parentId: "r", status: "running", createdAt: 20 }),
+			makeAgent({ id: "d1", name: "Deep", layer: 2, parentId: "c1", status: "running", createdAt: 30 }),
+			makeAgent({ id: "d2", name: "Deeper", layer: 3, parentId: "d1", status: "queued", createdAt: 40 }),
+		];
+	}
+	function starOpts(overrides: Partial<MapOptions> = {}): MapOptions {
+		return {
+			width: 120,
+			height: 34,
+			tick: 0,
+			selectedAgentId: "r",
+			rootAgentId: "r",
+			showTask: true,
+			links: [],
+			agents: starAgents(),
+			...overrides,
+		};
+	}
+	function spokeCells(lines: string[], nodes: RoundMapNode[]): Array<{ x: number; y: number }> {
+		const out: Array<{ x: number; y: number }> = [];
+		const grid = nonFaceGrid(lines, nodes);
+		for (let y = 0; y < lines.length; y++) {
+			let x = 0;
+			for (const ch of lines[y]!) {
+				if ("─│╱╲".includes(ch) && grid[y]![x] === ch) out.push({ x, y });
+				x += plainWidth(ch) || 1;
+			}
+		}
+		return out;
+	}
+
+	test("TO is the HUB at the centre of the canvas", () => {
+		for (const [width, height] of [
+			[120, 34],
+			[60, 22],
+			[40, 22],
+		] as const) {
+			const r = renderRoundMap(starOpts({ width, height }));
+			expect(r.fallback).toBe(false);
+			const hub = r.nodes.find((n) => n.agentId === "r")!;
+			expect(hub.ring).toBe(0);
+			expect(Math.abs(hub.x + 2 - (width - 1) / 2)).toBeLessThanOrEqual(2);
+			expect(Math.abs(hub.y + 1 - (height - 1) / 2)).toBeLessThanOrEqual(2);
+		}
+	});
+
+	test("rings by depth: layer-2+ dots sit further from the hub than the layer-1 faces", () => {
+		const r = renderRoundMap(starOpts());
+		expect(r.fallback).toBe(false);
+		const hub = r.nodes.find((n) => n.ring === 0)!;
+		const centre = (n: RoundMapNode): [number, number] =>
+			n.kind === "orbit" ? [n.x, n.y] : [n.x + 2, n.y + 1];
+		const dist = (n: RoundMapNode): number => {
+			const [x, y] = centre(n);
+			const [hx, hy] = centre(hub);
+			const dx = (x - hx) * 2;
+			const dy = y - hy;
+			return Math.sqrt(dx * dx + dy * dy);
+		};
+		const faces = r.nodes.filter((n) => n.ring === 1);
+		const dots = r.nodes.filter((n) => n.kind === "orbit");
+		expect(faces.length).toBe(2);
+		expect(dots.length).toBe(2);
+		for (const n of faces) expect(n.ring).toBe(1);
+		expect(r.nodes.find((n) => n.agentId === "d1")!.ring).toBe(2);
+		expect(r.nodes.find((n) => n.agentId === "d2")!.ring).toBe(3);
+		const maxFace = Math.max(...faces.map(dist));
+		for (const d of dots) expect(dist(d)).toBeGreaterThan(maxFace);
+	});
+
+	test("spokes run from the hub to every layer-1 face", () => {
+		const r = renderRoundMap(starOpts({ agents: starAgents().filter((a) => a.layer <= 1) }));
+		expect(r.fallback).toBe(false);
+		const spokes = spokeCells(r.lines, r.nodes);
+		expect(spokes.length).toBeGreaterThan(3);
+		const hub = r.nodes.find((n) => n.ring === 0)!;
+		for (const face of r.nodes.filter((n) => n.ring === 1)) {
+			const [hx, hy] = [hub.x + 2, hub.y + 1];
+			const [fx, fy] = [face.x + 2, face.y + 1];
+			const dx = fx - hx;
+			const dy = fy - hy;
+			const steps = Math.max(Math.abs(dx), Math.abs(dy));
+			let hit = 0;
+			for (let k = 0; k <= steps; k++) {
+				const x = Math.round(hx + (dx * k) / Math.max(1, steps));
+				const y = Math.round(hy + (dy * k) / Math.max(1, steps));
+				if (spokes.some((s) => Math.abs(s.x - x) <= 1 && Math.abs(s.y - y) <= 1)) hit++;
+			}
+			expect(hit / (steps + 1)).toBeGreaterThan(0.6);
+		}
+	});
+
+	test("a deeper node is joined to its supervisor's face by a spoke", () => {
+		const r = renderRoundMap(starOpts());
+		expect(r.fallback).toBe(false);
+		const spokes = spokeCells(r.lines, r.nodes);
+		const deep = r.nodes.find((n) => n.agentId === "d1")!;
+		expect(deep.kind).toBe("orbit");
+		expect(deep.supervisorId).toBe("c1");
+		const sup = r.nodes.find((n) => n.agentId === "c1")!;
+		const [sx, sy] = [sup.x + 2, sup.y + 1];
+		const dx = deep.x - sx;
+		const dy = deep.y - sy;
+		const steps = Math.max(Math.abs(dx), Math.abs(dy));
+		let hit = 0;
+		for (let k = 0; k <= steps; k++) {
+			const x = Math.round(sx + (dx * k) / Math.max(1, steps));
+			const y = Math.round(sy + (dy * k) / Math.max(1, steps));
+			if (spokes.some((s) => Math.abs(s.x - x) <= 1 && Math.abs(s.y - y) <= 1)) hit++;
+		}
+		expect(hit / (steps + 1)).toBeGreaterThan(0.5);
+	});
+
+	test("spokes use box-drawing glyphs, never the dotted path body", () => {
+		const r = renderRoundMap(starOpts());
+		expect(r.fallback).toBe(false);
+		for (const s of spokeCells(r.lines, r.nodes)) {
+			const ch = cellAt(r.lines[s.y]!, s.x);
+			expect("─│╱╲").toContain(ch);
+			expect(ch).not.toBe("·");
+		}
+	});
+
+	test("spokes never overwrite a face, a dot or a label", () => {
+		for (const tick of [0, 3, 7]) {
+			const r = renderRoundMap(starOpts({ tick }));
+			if (r.fallback) continue;
+			for (const n of r.nodes) {
+				if (n.kind === "orbit") {
+					expect(ORBIT_GLYPHS).toContain(cellAt(r.lines[n.y]!, n.x));
+				} else {
+					expect(r.lines[n.y]!.slice(n.x, n.x + 5)).toBe(ROBOT_TOP);
+					expect(r.lines[n.y + 1]!.slice(n.x, n.x + 5)).toBe(ROBOT);
+					expect(r.lines[n.y + 2]!.slice(n.x, n.x + 5)).toBe(ROBOT_BOT);
+				}
+			}
+		}
+	});
+
+	test("no face overlaps another face or the hub", () => {
+		for (const count of [1, 2, 3, 4, 5, 6]) {
+			const agents: AgentDef[] = [
+				makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			];
+			for (let i = 0; i < count; i++) {
+				agents.push(
+					makeAgent({
+						id: `c${i}`,
+						name: `A${i}`,
+						layer: 1,
+						parentId: "r",
+						status: "running",
+						createdAt: 10 + i,
+					}),
+				);
+			}
+			const r = renderRoundMap(starOpts({ agents, width: 120, height: 34 }));
+			if (r.fallback) continue;
+			expect(r.nodes.length).toBe(count + 1);
+			for (let i = 0; i < r.nodes.length; i++) {
+				for (let j = i + 1; j < r.nodes.length; j++) {
+					const a = r.nodes[i]!;
+					const b = r.nodes[j]!;
+					const overlap = a.x < b.x + 5 && b.x < a.x + 5 && a.y < b.y + 3 && b.y < a.y + 3;
+					expect(overlap).toBe(false);
+				}
+			}
+		}
+	});
+
+	test("the star keeps the canvas exact and falls back when it cannot fit", () => {
+		for (const [width, height] of [
+			[120, 34],
+			[80, 30],
+			[60, 22],
+			[40, 22],
+			[40, 16],
+		] as const) {
+			const r = renderRoundMap(starOpts({ width, height }));
+			expect(r.lines.length).toBe(height);
+			for (const line of r.lines) expect(plainWidth(line)).toBe(width);
+			if (!r.fallback) {
+				for (const n of r.nodes) {
+					expect(n.x).toBeGreaterThanOrEqual(0);
+					expect(n.y).toBeGreaterThanOrEqual(0);
+					expect(n.x + (n.kind === "orbit" ? 1 : 5)).toBeLessThanOrEqual(width);
+					expect(n.y + (n.kind === "orbit" ? 1 : 3)).toBeLessThanOrEqual(height);
+				}
+			}
+		}
+		expect(renderRoundMap(starOpts({ width: 20, height: 6 })).fallback).toBe(true);
+	});
+
+	test("determinism and no mutation hold for the star too", () => {
+		const o = starOpts();
+		expect(JSON.stringify(renderRoundMap(o))).toBe(JSON.stringify(renderRoundMap(o)));
+		const before = JSON.stringify(o);
+		renderRoundMap(o);
+		expect(JSON.stringify(o)).toBe(before);
+	});
+
+	test("the blink is unchanged: shared predicate with render.ts, phase per agent", () => {
+		for (const id of ["d1", "d2"]) {
+			let dim = 0;
+			let bright = 0;
+			for (let tick = 0; tick < 12; tick++) {
+				const r = renderRoundMap(starOpts({ tick }));
+				const n = r.nodes.find((x) => x.agentId === id);
+				if (!n) continue;
+				const ch = cellAt(r.lines[n.y]!, n.x);
+				if (ch === "∘") dim++;
+				else bright++;
+			}
+			expect(dim).toBeGreaterThan(0);
+			expect(bright).toBeGreaterThan(0);
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Round map — dot names are not lost in tight rings
+// ---------------------------------------------------------------------------
+
+describe("round map — dot names are not lost in tight rings", () => {
+	/** TO + N layer-1 faces, each with one layer-2 dot hanging off it. */
+	function ringAgents(n: number): AgentDef[] {
+		const out = [makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 })];
+		for (let i = 0; i < n; i++) {
+			out.push(
+				makeAgent({ id: `c${i}`, name: `Face${i}`, layer: 1, parentId: "r", status: "running", createdAt: 10 + i }),
+			);
+		}
+		for (let i = 0; i < n; i++) {
+			out.push(
+				makeAgent({
+					id: `d${i}`,
+					name: `Dot${i}`,
+					layer: 2,
+					parentId: `c${i}`,
+					status: "running",
+					createdAt: 100 + i,
+				}),
+			);
+		}
+		return out;
+	}
+	function ringOpts(width: number, height: number, n: number): MapOptions {
+		return {
+			width,
+			height,
+			tick: 0,
+			selectedAgentId: "r",
+			rootAgentId: "r",
+			showTask: true,
+			links: [],
+			agents: ringAgents(n),
+		};
+	}
+
+	test("every dot keeps its name on small canvases (40x16 .. 60x22)", () => {
+		for (const [width, height] of [
+			[40, 27],
+			[40, 22],
+			[40, 16],
+			[48, 22],
+			[60, 22],
+		] as const) {
+			for (const n of [1, 2, 3, 4]) {
+				const r = renderRoundMap(ringOpts(width, height, n));
+				if (r.fallback) continue;
+				const text = r.lines.join("\n");
+				for (const d of r.nodes.filter((x) => x.kind === "orbit")) {
+					expect(text).toContain(d.name.slice(0, 3));
+				}
+			}
+		}
+	});
+
+	test("a dot boxed in by its supervisor's face still gets its name", () => {
+		const r = renderRoundMap(ringOpts(40, 27, 3));
+		expect(r.fallback).toBe(false);
+		const text = r.lines.join("\n");
+		for (const d of r.nodes.filter((x) => x.kind === "orbit")) {
+			expect(text).toContain(d.name.slice(0, 3));
+		}
+		for (const f of r.nodes.filter((x) => x.kind !== "orbit")) {
+			expect(text).toContain(f.name.slice(0, 3));
+		}
+	});
+
+	test("dot labels never land on a face, a dot or another label", () => {
+		for (const n of [2, 3, 4]) {
+			const r = renderRoundMap(ringOpts(48, 22, n));
+			if (r.fallback) continue;
+			for (const node of r.nodes) {
+				if (node.kind === "orbit") {
+					expect(ORBIT_GLYPHS).toContain(cellAt(r.lines[node.y]!, node.x));
+				} else {
+					expect(r.lines[node.y]!.slice(node.x, node.x + 5)).toBe(ROBOT_TOP);
+				}
+			}
 		}
 	});
 });

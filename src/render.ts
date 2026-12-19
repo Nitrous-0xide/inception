@@ -6,7 +6,7 @@
  * `width` (ANSI-aware) and ends with an SGR reset.
  *
  * Layout (wide terminals):
- *   header  : =^.^= INCEPTION · session <id> · <title> · slots r/m · queued q · agents n
+ *   header  : ≽^•⩊•^≼ INCEPTION · session <id> · <title> · slots r/m · queued q · agents n
  *   body    : [ conversation pane (66%) ] │ [ AGENT MAP / ROUND TABLE ]
  *   rule    : ─────
  *   input   : > <input>█ (wraps to up to 4 lines; the tail is always visible)
@@ -56,12 +56,7 @@ import {
 	truncatePlain,
 	wrapText,
 } from "./format";
-import {
-	CAT_FACE_ONE_LINE,
-	CAT_FACE_SMALL,
-	CAT_LOGO,
-	LOGO_PINK,
-} from "./logo";
+import { CAT_FACE_ONE_LINE, CAT_FACE_ONE_LINE_WIDTH, LOGO_PINK } from "./logo";
 import { statusGlyph, statusLabel } from "./tree";
 import { markdownLines } from "./markdown";
 import {
@@ -855,34 +850,27 @@ function pendingLines(
 // ---------------------------------------------------------------------------
 
 /**
- * The pink logo block for an empty conversation pane: every line is centred in
- * `w` columns and coloured through the LOGO_PINK cycle (one palette step per
- * row, offset by the tick, so the splash shimmers as the TUI ticks).
+ * The pink splash for an empty conversation pane: the cat face
+ * (`CAT_FACE_ONE_LINE`, 7 columns), centred in `w` columns and coloured
+ * through the LOGO_PINK cycle so it pulses as the TUI ticks. `offset` shifts
+ * the palette phase, which lets the face run out of step with the header mark.
  *
- * Returns null — meaning "there is no room for art, use the plain placeholder"
- * — when a line would not fit inside `w` (a 2-column gutter is kept on each
- * side so the art never touches the pane edges), or when `viewH` cannot hold
- * the art plus `extraRows` rows of hint text and one blank separator.
+ * There is no multi-line art: the face IS the logo, in the header, in the
+ * splash and in the no-agent-selected pane.
+ *
+ * Returns null — meaning "there is no room for the face, use the bare hint" —
+ * when the pane is narrower than the face plus a 1-column gutter on each side
+ * (`CAT_FACE_ONE_LINE_WIDTH + 2`), or when `viewH` cannot hold the face plus
+ * `extraRows` rows of hint text and one blank separator.
  */
-function logoBlock(
-	art: readonly string[],
-	w: number,
-	viewH: number,
-	tick: number,
-	extraRows: number,
-): string[] | null {
-	if (w < 1 || art.length === 0) return null;
-	let widest = 0;
-	for (const line of art) widest = Math.max(widest, plainWidth(line));
-	if (widest < 1 || w < widest + 4) return null;
-	if (viewH < art.length + extraRows + 1) return null;
-	return art.map((line, i) => {
-		const pad = Math.max(0, Math.floor((w - plainWidth(line)) / 2));
-		return renderSegs([
-			{ text: " ".repeat(pad), codes: [] },
-			{ text: line, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK, i))] },
-		]);
-	});
+function faceSplash(w: number, viewH: number, tick: number, extraRows: number, offset = 0): string | null {
+	if (w < CAT_FACE_ONE_LINE_WIDTH + 2) return null;
+	if (viewH < 1 + extraRows + 1) return null;
+	const pad = Math.max(0, Math.floor((w - CAT_FACE_ONE_LINE_WIDTH) / 2));
+	return renderSegs([
+		{ text: " ".repeat(pad), codes: [] },
+		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK, offset))] },
+	]);
 }
 
 function renderConversationPane(state: ClientState, w: number, h: number): string[] {
@@ -985,24 +973,21 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		),
 	];
 	if (!agent) {
-		// No agent selected: the small cat face above the hint when it fits.
+		// No agent selected: the pink cat face above the hint when it fits.
 		const text = placeholder("No agent selected.", "Press Tab to pick an agent on the map.");
 		const extra = 1 + text.length; // blank separator + the hint rows
-		const cat = logoBlock(CAT_FACE_SMALL, w, viewH, tick, extra);
-		if (cat) placeBlock([...cat, "", ...text]);
+		const face = faceSplash(w, viewH, tick, extra, 2);
+		if (face) placeBlock([face, "", ...text]);
 		else view.push(...text);
 	} else if (allLines.length === 0) {
-		// Empty transcript: the pink splash above the hint. The big logo first,
-		// the 3-line face when the pane is smaller, and finally the bare text.
+		// Empty transcript: the same pink face as the header mark, above the hint.
 		const text = placeholder(
 			"No transcript yet.",
 			`Type below and press Enter to message ${clean(agent.name)}.`,
 		);
 		const extra = 1 + text.length;
-		const splash =
-			logoBlock(CAT_LOGO, w, viewH, tick, extra) ??
-			logoBlock(CAT_FACE_SMALL, w, viewH, tick, extra);
-		if (splash) placeBlock([...splash, "", ...text]);
+		const face = faceSplash(w, viewH, tick, extra);
+		if (face) placeBlock([face, "", ...text]);
 		else view.push(...text);
 	} else {
 		const end = allLines.length - off;
@@ -1036,9 +1021,11 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
  */
 
 /**
- * Structure glyphs the canvas may draw that are never text. The map no longer
- * draws a ring, so only legacy arc/box glyphs remain in this set; anything the
- * canvas actually puts here is dimmed rather than coloured as a label.
+ * Structure glyphs the canvas may draw that are never text: the STAR SPOKES are
+ * drawn with `─ │ ╲ ╱`, and the robot faces themselves contain `─ │ ╭ ╮ ╰ ╯`.
+ * Faces are resolved through `nodes[]` first (a `kind: "face"` zone owns its
+ * 5x3 box), so only unclaimed cells fall through to this dim-structure colour
+ * (fg 238, no bold). `·` and `●` are handled separately (path body / link dot).
  */
 const ROUND_RING_GLYPHS = new Set([..."─│╱╲╭╮╰╯┼┬┴├┤┌┐└┘═"]);
 /** Dotted communication path body. */
@@ -1058,8 +1045,19 @@ const ROUND_ORBIT_GLYPHS = new Set([..."o∘•"]);
 /** Robot face block: `╭───╮` / `│o_o│` / `╰───╯`. */
 const ROUND_ICON_W = 5;
 const ROUND_ICON_H = 3;
-/** How far a text run may sit from a node's label anchor and still be its label. */
-const ROUND_LABEL_REACH = 14;
+/**
+ * How far a text run may sit from a face's label anchor and still be claimed by
+ * it. In the star layout every face label sits directly under its box, centred
+ * on it (measured deviation <= 0.5 columns over 120 faces at 10 pane sizes), so
+ * this is a small margin only: anything further is resolved by the NAME matcher
+ * instead (which is also what picks up orbit agents' labels, since those have no
+ * anchor at all). A wide reach used to let a neighbouring face steal the hub's
+ * label and colour it with the wrong layer hue.
+ */
+const ROUND_LABEL_REACH = 6;
+
+/** Rows between a face box's top and its label: the 3-row box, label below it. */
+const ROUND_LABEL_DY = 3;
 
 interface RoundZone {
 	layer: number;
@@ -1175,10 +1173,13 @@ function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 			});
 			continue;
 		}
-		// TO is drawn OUTSIDE the arrangement (slot -1): its label sits to the right
-		// of the face on the face's middle row. Face agents with a slot have their
-		// label one row below the face, centred under it.
-		const onRing = Number.isFinite(node.slot) && node.slot >= 0;
+		// The star layout puts EVERY face label in the same place: `ROUND_LABEL_DY`
+		// rows below the box's top and centred under it. The hub (ring 0, slot -1)
+		// is no exception — it used to carry its label to the right on the box's
+		// middle row, which is why the anchor must NOT branch on `slot` any more:
+		// with the star geometry that branch mis-anchored TO's label, so a
+		// neighbouring face's anchor claimed the run and coloured it with the wrong
+		// layer hue (and dropped the selection background).
 		zones.push({
 			layer,
 			selected: node.selected === true,
@@ -1188,8 +1189,8 @@ function roundZones(nodes: RoundMapNode[]): RoundZone[] {
 			kind,
 			iconRow,
 			col,
-			labelRow: onRing ? iconRow + ROUND_ICON_H : iconRow + 1,
-			labelCol: onRing ? col + Math.floor(ROUND_ICON_W / 2) : col + ROUND_ICON_W,
+			labelRow: iconRow + ROUND_LABEL_DY,
+			labelCol: col + Math.floor(ROUND_ICON_W / 2),
 		});
 	}
 	// Blink phases: EXACTLY `hash(agentId) % ORBIT_BLINK_PERIOD`, with no

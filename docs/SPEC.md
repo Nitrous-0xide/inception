@@ -50,6 +50,9 @@ high-concurrency, fully autonomous, layered agents.
 - `src/config.ts` — paths (`getPaths()`), config load/save, provider resolution
   (`resolveProvider`, `resolveChatEndpoint`).
 - `src/format.ts` — ANSI + unicode width/wrap/pad/truncate helpers.
+- `src/logo.ts` — `CAT_FACE_ONE_LINE` (`≽^•⩊•^≼`, 7 columns), `CAT_LOGO`,
+  `CAT_FACE_SMALL`, `CAT_FACE_ONE_LINE_WIDTH`, `LOGO_PINK`: pure data for the brand mark
+  (header, empty-transcript splash, no-agent pane). No multi-line art.
 - `src/tree.ts` — `buildTree`, `renderTreeRows`, `treeText`, `getAncestors`,
   `getDescendants`, `isDescendant`, `findLayer1Ancestor`, `statusGlyph`.
 - `src/markdown.ts` — `markdownLines`, `markdownToPlain`, `MdSeg`: Markdown → styled
@@ -75,7 +78,7 @@ Use Bun APIs where helpful. No external runtime dependencies.
 - `src/library.ts` + `src/prompts.ts` (owner: library agent)
 - `src/protocol.ts` (owner: protocol agent)
 - `src/render.ts` (owner: render agent)
-- `src/markdown.ts` + `src/mapview.ts` (owner: render agent)
+- `src/markdown.ts` + `src/mapview.ts` + `src/logo.ts` (owner: render agent)
 - `src/tui.ts` (owner: tui agent)
 - `src/daemon.ts` + `src/print.ts` (owner: daemon agent)
 - `src/runtime.ts` + `src/tools.ts` + `src/cli.ts` (owner: main agent)
@@ -222,8 +225,10 @@ Pure, deterministic ANSI frame renderer. Must return exactly `height` lines; eve
 must have display width exactly `width` (use `padAnsi`, `truncateAnsi`, `wrapText` from
 format.ts). Layout:
 
-- Header (1 line, inverse/colored bar): ` INCEPTION · session <id> · <title> · slots
-  <running>/<max> · queued <q> · agents <total> ` (colors).
+- Header (1 line, inverse/colored bar): the pink cat face `≽^•⩊•^≼`
+  (`CAT_FACE_ONE_LINE`, 7 columns, `cycleColor(tick, LOGO_PINK)`, replacing the old `◆`),
+  then ` INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents
+  <total> ` (colors).
 - Body: left conversation pane + divider `│` + right map pane (width split ~66% / 34%
   for wide terminals; on narrow terminals width < 30 stacks the map pane above the
   conversation instead; must never throw at 60x15 or 40x10).
@@ -255,7 +260,9 @@ format.ts). Layout:
   one line each (their `⚙`/`↳` prefixes stay). A `user` entry carrying `images` (file
   paths) closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line — same
   speaker bar, same continuation indent, truncated to the pane width. Honor
-  `state.scrollOffset` lines up from bottom; show scroll indicator when > 0.
+  `state.scrollOffset` lines up from bottom; show scroll indicator when > 0. An empty transcript (and the no-agent pane) shows the same pink cat face
+  (`faceSplash()`, centred, `LOGO_PINK`, `null` when it does not fit) above the hint text;
+  there is no multi-line art.
 - Right top = **AGENT MAP** (`◆ AGENT MAP`, the single section that replaces the old AGENT
   TREE + LIVE LINKS pair). Primary is the round canvas from `renderRoundMap()` (described
   in the next bullet); the row view below is the fallback used when the canvas cannot be
@@ -280,20 +287,40 @@ format.ts). Layout:
   (`N agents · N links` of the visible agents and surviving links), while the top
   session header still counts every agent in the session (`slots.totalAgents` — idle
   and cancelled included).
-- The map canvas itself comes from `renderRoundMap()` (`src/mapview.ts`) — plain-text
-  `lines` plus `nodes: RoundMapNode[]` (additive `kind: "face" | "orbit"` and
-  `supervisorId?`; `slot` is the 0-based ring index for a face and `-1` for TO and for
-  orbit dots). Visible layer-1 agents are 5×3 robot faces with `<glyph><Name>` labels,
-  TO sits alone on row 0 outside the ring, and every visible layer-2+ agent is a
-  single-cell orbit dot (`o` / `∘` / `•`) circling its supervisor (nearest visible face
-  ancestor) — the angle advances with `tick`, one full lap per 12 ticks. Faces are spread
-  evenly around an INVISIBLE ellipse (no outline is drawn) and must keep a minimum
-  separation (faces at least 7 columns or 5 rows apart); the slot cap is area-based,
-  `clamp(floor(w * (h - 4) / 220), 8, 20)`. Layered link paths are `·` with exactly one
-  animated `●` per link. `renderRoundMap` returns `fallback: true` (blank canvas) when
-  the width is < 30, the height < 10, there are no agents, only TO is visible, there are
-  more faces than the slot cap, the faces cannot be placed with the gap, or a link dot
-  cannot be placed — the caller then draws the row view from `renderAgentMap()`.
+- The map canvas itself comes from `renderRoundMap()` (`src/mapview.ts`) — a STAR /
+  hub-and-spoke tree: TO is the HUB, a 5×3 robot face at the CENTRE, and every other
+  visible agent sits on a RING whose radius grows with depth (`ringOf(a) =
+  Math.min(6, Math.max(2, layerOf(a.layer)))` for layer ≥ 2; layer 1 is the inner ring of
+  faces), spread evenly by angle with the first slot at WEST going clockwise. Spokes
+  (`─` / `│` / `╲` / `╱`, kind "spoke", one glyph chosen from the spoke's overall
+  direction) run from the hub to each ring-1 face and from each node's `supervisorId`
+  (its nearest visible FACE ancestor, or the hub when there is none) to it; they are drawn
+  after the faces are stamped and the faces are re-stamped on top, so a spoke can never
+  win a cell. Layer ≥ 2 agents are single-cell dots (`o` / `∘` / `•`, `kind: "orbit"`
+  — the name is historical) whose cell is FIXED on the ring; only the glyph blinks
+  (`BLINK_PERIOD` 6, `BLINK_ON_TICKS` 3, `orbitBlinkOn(agentId, tick) = mod(tick +
+  hashStr(agentId), 6) < 3`, bright = the angle-selected glyph, dim = `∘`), phase-locked
+  with render.ts (`ORBIT_BLINK_PERIOD` 6 / `ORBIT_BLINK_ON` 3, `ORBIT_BLINK_OFF_COLOR` 238).
+  `nodes: RoundMapNode[]` carries `kind: "face" | "orbit"`, `ring` (0 = the hub, 1 = inner
+  ring, …) and `supervisorId?` (the hub itself carries an empty one); `slot` is the
+  0-based index on its ring for a face and `-1` for the hub (TO) and the dots — so `slot
+  === -1` no longer means TO, use `kind` / `ring`. Faces must keep a minimum separation
+  (≥ 7 columns or ≥ 5 rows, `GAP_COLS` / `GAP_ROWS`), a dot must not touch a face box and
+  two dots need `DOT_GAP` (2) of air; colliding neighbours are nudged apart along their
+  ring before giving up. `roundSlotCap(w, h)` = `clamp(floor(w * (h - 4) / 220), 8, 20)`
+  counts faces INCLUDING the hub and is only a sanity ceiling — the separation check is
+  the real gate; capacity is smaller than a full ring would be because the hub takes the
+  middle (40×22 → hub + 3 ring-1 faces, 67×22 → 6, 120×34 → 8). Link paths stay dotted `·`
+  with exactly one animated `●` per link, visually distinct from the solid spokes. The
+  hub's label (`▸<glyph><Name>`) sits below its box (above when the bottom is tight); a
+  ring-1 face's label is under the face; dot names are tried right, left, below, above, then
+  the diagonals and the rows two away, and are truncated step by step (caps 8 → 6 → 5 → 4 → 3,
+  floor 3 columns). `renderRoundMap` returns `fallback: true` (blank canvas, `nodes: []`) when
+  the height is ≤ 0, the width is < 30 or the height < 10 (`ROUND_MIN_W` / `ROUND_MIN_H`),
+  there are no agents, no layer-1 face is visible (only TO left, or only layer ≥ 2 agents),
+  faces + hub exceed `roundSlotCap`, the rings do not fit (`starRings` null),
+  placement/collision fails after the nudges, the final separation re-check fails, or a
+  link's `●` cannot be placed — the caller then draws the row view from `renderAgentMap()`.
 - Right bottom = **ROUND TABLE** (`◆ ROUND TABLE`, below the agent map, bottom-anchored):
   recent `state.wire` entries `HH:MM A[L1] → B[L2]: preview`, newest at bottom, fit
   remaining rows.
@@ -315,12 +342,13 @@ format.ts). Layout:
 - Use sensible 256-color styling; reset at line ends. No `Date.now()` dependence for
   determinism except static formatting of timestamps already in entries.
 - Animation is colour-only except for the streaming cursor, and a pure function of
-  `state.tick` (`cycleColor` / `breatheColor` / `animPhase`): pulsing `◆` brand and
-  section marks (`BRAND_PULSE`), breathing `● connected` / `○ offline`, a slots counter
-  that shimmers once `running >= max`, breathing queued and error status colours, the
-  map's `●` pulse (`DOT_PULSE`) with a ping travelling along the dotted path, a
-  breathing `⇄`, a shimmering newest round-table row, and the streaming cursor `▍`
-  drawn dark for one frame in `CURSOR_BLINK_PERIOD` (6).
+  `state.tick` (`cycleColor` / `breatheColor` / `animPhase`): the cat face pulsing through
+  `LOGO_PINK`, the `◆` section marks pulsing (`BRAND_PULSE`), breathing `● connected` /
+  `○ offline`, a slots counter that shimmers once `running >= max`, breathing queued and
+  error status colours, the map's orbit dots blinking (`ORBIT_BLINK_PERIOD` 6 /
+  `ORBIT_BLINK_ON` 3), a link's `●` pulse (`DOT_PULSE`) with a ping travelling along the
+  dotted path, a breathing `⇄`, a shimmering newest round-table row, and the streaming
+  cursor `▍` drawn dark for one frame in `CURSOR_BLINK_PERIOD` (6).
 
 ### src/tui.ts
 
@@ -343,22 +371,26 @@ image; takes no arguments); other text →
 `client.call("session.prompt", { sessionId, text, images? })` (send `images` only when
 `state.attachments` is non-empty, so a plain prompt's params stay `{ sessionId, text }`);
 clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (clear input), Tab /
-Shift-Tab and Up/Down (when input empty) cycle selected agent (tree order via
-`renderTreeRows`), PgUp/PgDn scroll transcript, Ctrl+A toggles `state.mapFullscreen`
-(full-screen map; see the render.ts contract above), Ctrl+T toggles `state.collapsed`
-(folds reasoning and
-tool_call / tool_result rows to single lines), Ctrl+C exits (detaches; daemon keeps
-running), Ctrl+L
-redraw. `applyEvent` mutates state (`agent.update`, `agent.log`, `agent.delta`,
-`agent.delta_end`, `message`, `slots`, `maxagents`, `session.update`, `notice`),
-ignores other sessions' session-scoped events, updates links (`LinkState`, pair key =
-sorted ids joined by `|`, TTL 12s pruned by the tick loop), pending streams, and
-returns true when a redraw is needed. Catch RPC errors and show in `state.banner`.
+Shift-Tab cycle the selected agent (tree order via `renderTreeRows`), Up/Down scroll the
+transcript `WHEEL_STEP_LINES` (3) lines per press, PgUp/PgDn scroll a page, Ctrl+A toggles
+`state.mapFullscreen` (full-screen map; see the render.ts contract above), Ctrl+T toggles
+`state.collapsed` (folds reasoning and tool_call / tool_result rows to single lines),
+Ctrl+V pastes the clipboard (`ctrlVPaste` / `pasteClipboard`: an image attaches, text is
+typed into the prompt, an empty clipboard shows `paste: no image on the clipboard`, and the
+transient `READING_CLIPBOARD_BANNER` — `reading the clipboard…` — covers the probe),
+Ctrl+C exits (detaches; daemon keeps running), Ctrl+L redraw. `applyEvent` mutates state
+(`agent.update`, `agent.log`, `agent.delta`, `agent.delta_end`, `message`, `slots`,
+`maxagents`, `session.update`, `notice`), ignores other sessions' session-scoped events,
+updates links (`LinkState`, pair key = sorted ids joined by `|`, TTL 12s pruned by the tick
+loop), pending streams, and returns true when a redraw is needed. Catch RPC errors and show
+in `state.banner`.
 
 `HELP_TEXT` (shown by `/help`) lists `/image`, `/cleanup` and `/paste` in its command run
 (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help
-/quit /paste`) and carries `Ctrl+A: full-screen map` and `Ctrl+U: clear input + images`
-on its key line.
+/quit /paste`) and its key line reads
+`Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map ·
+Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image ·
+Ctrl+C: detach`.
 
 `/cleanup` → `client.call("wire.clear", { sessionId })`, expecting `{ ok, cleared }`;
 on success it resets the local round-table view (`state.wire = []`, `state.links = {}`)

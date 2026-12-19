@@ -18,7 +18,11 @@ import {
 	pendingAttachments,
 	pruneLinks,
 	sanitizePaste,
+	READING_CLIPBOARD_BANNER,
 	clipboardTempPath,
+	clipboardTextCommands,
+	ctrlVPaste,
+	pasteClipboard,
 	queueImageAttachment,
 	scrollTranscript,
 	submitInput,
@@ -26,6 +30,7 @@ import {
 	toggleCollapsed,
 	toggleMapFullscreen,
 	tryAttachPastedImage,
+	type ClipboardImageResult,
 	type CommandClient,
 	type DispatchContext,
 } from "../src/tui";
@@ -530,13 +535,16 @@ describe("key parsing", () => {
 		expect(parseKeys("\x14")).toEqual([{ type: "ctrl", key: "t" }]);
 		// Ctrl+A toggles the full-screen agent map.
 		expect(parseKeys("\x01")).toEqual([{ type: "ctrl", key: "a" }]);
+		// Ctrl+V pastes the clipboard as an image (or as text).
+		expect(parseKeys("\x16")).toEqual([{ type: "ctrl", key: "v" }]);
 		// The ctrl keys survive a mixed chunk in order.
-		expect(parseKeys("\x03\x15\x0c\x14\x01")).toEqual([
+		expect(parseKeys("\x03\x15\x0c\x14\x01\x16")).toEqual([
 			{ type: "ctrl", key: "c" },
 			{ type: "ctrl", key: "u" },
 			{ type: "ctrl", key: "l" },
 			{ type: "ctrl", key: "t" },
 			{ type: "ctrl", key: "a" },
+			{ type: "ctrl", key: "v" },
 		]);
 		// other control characters (e.g. Ctrl+B) are still ignored
 		expect(parseKeys("\x02")).toEqual([]);
@@ -1262,6 +1270,7 @@ describe("/paste", () => {
 		expect(state.banner?.text).toContain("/help /quit /paste");
 		expect(state.banner?.text).toContain("Ctrl+A: full-screen map");
 		expect(state.banner?.text).toContain("Ctrl+U: clear input + images");
+		expect(state.banner?.text).toContain("Ctrl+V: paste image");
 	});
 
 	// /paste shells out to the platform clipboard helper (powershell.exe +
@@ -1631,6 +1640,288 @@ describe("submitInput with attachments", () => {
 		expect(state.banner?.level).toBe("error");
 		expect(state.banner?.text).toBe("prompt failed: boom");
 		expect(state.attachments).toEqual([img.png]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Ctrl+V — paste the clipboard (image first, then text)
+// ---------------------------------------------------------------------------
+
+describe("ctrlV paste", () => {
+	test("exports the transient banner literal and the platform TEXT probe commands", () => {
+		expect(READING_CLIPBOARD_BANNER).toBe("reading the clipboard…");
+		const cmds = clipboardTextCommands();
+		expect(cmds.length).toBeGreaterThan(0);
+		for (const argv of cmds) {
+			expect(Array.isArray(argv)).toBe(true);
+			expect(argv.length).toBeGreaterThan(0);
+			expect(argv[0]).not.toContain(" ");
+		}
+		if (process.platform === "win32") {
+			expect(cmds[0]![0]).toContain("powershell");
+			expect(cmds[0]!.join(" ")).toContain("Get-Clipboard -Raw");
+		}
+	});
+
+	test("an image on the clipboard attaches it with /image's banner", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		const ok = await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: true as const, path: img.png }),
+			readText: async () => null,
+		});
+		expect(ok).toBe(true);
+		expect(state.attachments).toEqual([img.png]);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toBe("attached one.png (1/4) — it will be sent with your next message");
+		expect(state.banner?.ts).toBe(5000);
+		expect(state.input).toBe("");
+	});
+
+	test("the transient 'reading the clipboard…' banner shows while the probe runs", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		let duringProbe: unknown = null;
+		const ok = await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => {
+				duringProbe = state.banner;
+				return { ok: false as const, error: "no image" };
+			},
+			readText: async () => null,
+		});
+		expect(ok).toBe(true);
+		expect(duringProbe).toEqual({ level: "info", text: "reading the clipboard…", ts: 5000 });
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("paste: no image on the clipboard");
+	});
+
+	test("text on the clipboard pastes into the composer with no banner", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		state.banner = { level: "info", text: "stale banner", ts: 1 };
+		const ok = await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: false as const, error: "no image" }),
+			readText: async () => "hello clipboard",
+		});
+		expect(ok).toBe(true);
+		expect(state.input).toBe("hello clipboard");
+		expect(state.banner).toBeNull();
+		expect(state.attachments ?? []).toEqual([]);
+	});
+
+	test("the text fallback is sanitized (newlines and tabs flattened)", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: false as const, error: "no image" }),
+			readText: async () => "line1\nline2\tx",
+		});
+		expect(state.input).toBe("line1 line2 x");
+	});
+
+	test("nothing on the clipboard reports the paste error", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		const ok = await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: false as const, error: "clipboard has text, not an image" }),
+			readText: async () => null,
+		});
+		expect(ok).toBe(true);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toBe("paste: no image on the clipboard");
+		expect(state.input).toBe("");
+		expect(state.attachments ?? []).toEqual([]);
+	});
+
+	test("a throwing image probe falls through to the text probe", async () => {
+		const img = makeImageDir();
+		const a = makeImageCtx(img.dir).state;
+		await ctrlVPaste(a, {
+			now: () => 5000,
+			readImage: async () => {
+				throw new Error("powershell exploded");
+			},
+			readText: async () => "recovered text",
+		});
+		expect(a.input).toBe("recovered text");
+		expect(a.banner).toBeNull();
+
+		const b = makeImageCtx(img.dir).state;
+		await ctrlVPaste(b, {
+			now: () => 5000,
+			readImage: async () => {
+				throw new Error("powershell exploded");
+			},
+			readText: async () => null,
+		});
+		expect(b.banner?.level).toBe("error");
+		expect(b.banner?.text).toBe("paste: no image on the clipboard");
+	});
+
+	test("the done callback fires exactly once on every path", async () => {
+		const img = makeImageDir();
+		const cases: Array<[() => Promise<ClipboardImageResult>, () => Promise<string | null>]> = [
+			[async () => ({ ok: true, path: img.png }), async () => null],
+			[async () => ({ ok: false, error: "no image" }), async () => "text"],
+			[async () => ({ ok: false, error: "no image" }), async () => null],
+		];
+		for (const [readImage, readText] of cases) {
+			let done = 0;
+			const { state } = makeImageCtx(img.dir);
+			await ctrlVPaste(state, { now: () => 5000, readImage, readText, done: () => done++ });
+			expect(done).toBe(1);
+		}
+	});
+
+	test("isExiting makes ctrlVPaste report 'not changed'", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		let done = 0;
+		const ret = await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: false as const, error: "no image" }),
+			readText: async () => "late text",
+			isExiting: () => true,
+			done: () => done++,
+		});
+		expect(ret).toBe(false);
+		expect(done).toBe(1);
+	});
+
+	test("two concurrent Ctrl+V presses with the same image dedupe", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		await Promise.all([
+			ctrlVPaste(state, {
+				now: () => 5000,
+				readImage: async () => ({ ok: true as const, path: img.png }),
+				readText: async () => null,
+			}),
+			ctrlVPaste(state, {
+				now: () => 5000,
+				readImage: async () => ({ ok: true as const, path: img.png }),
+				readText: async () => null,
+			}),
+		]);
+		expect(state.attachments).toEqual([img.png]);
+		expect(state.banner?.text).toBe("already attached one.png (1/4)");
+	});
+
+	test("pasteClipboard is the same body without the transient banner", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		state.banner = { level: "info", text: "stale", ts: 1 };
+		const ok = await pasteClipboard(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: false as const, error: "no image" }),
+			readText: async () => "abc",
+		});
+		expect(ok).toBe(true);
+		expect(state.input).toBe("abc");
+		expect(state.banner).toBeNull();
+	});
+
+	test("the image wins when the clipboard holds both an image and text", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: true as const, path: img.png }),
+			readText: async () => img.png,
+		});
+		expect(state.attachments).toEqual([img.png]);
+		expect(state.input).toBe("");
+	});
+
+	test("the composer keeps existing text when the clipboard has text", async () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		state.input = "draft: ";
+		await ctrlVPaste(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: false as const, error: "no image" }),
+			readText: async () => "more",
+		});
+		expect(state.input).toBe("draft: more");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Arrow keys scroll the transcript (they never switch agents)
+// ---------------------------------------------------------------------------
+
+describe("arrow keys scroll instead of switching agents", () => {
+	test("scrollTranscript never touches the selection", () => {
+		const state = createClientState(makeSnapshot());
+		expect(state.scrollOffset).toBe(0);
+		expect(state.selectedAgentId).toBe("a-to");
+
+		// Up = back in time, in WHEEL_STEP_LINES (3) increments
+		expect(scrollTranscript(state, 3)).toBe(true);
+		expect(state.scrollOffset).toBe(3);
+		expect(state.selectedAgentId).toBe("a-to");
+		expect(scrollTranscript(state, 3)).toBe(true);
+		expect(state.scrollOffset).toBe(6);
+		expect(state.selectedAgentId).toBe("a-to");
+
+		// Down walks back toward the bottom and then stops
+		expect(scrollTranscript(state, -3)).toBe(true);
+		expect(state.scrollOffset).toBe(3);
+		expect(scrollTranscript(state, -3)).toBe(true);
+		expect(state.scrollOffset).toBe(0);
+		expect(scrollTranscript(state, -3)).toBe(false);
+		expect(state.scrollOffset).toBe(0);
+		expect(state.selectedAgentId).toBe("a-to");
+	});
+
+	test("cycleAgent is still the only way to switch agents (Tab / Shift-Tab)", () => {
+		const state = createClientState(makeSnapshot());
+		// the fixture has three agents: a-to -> a-alice -> a-bob -> a-to
+		expect(cycleAgent(state, 1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-alice");
+		expect(cycleAgent(state, 1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-bob");
+		expect(cycleAgent(state, 1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-to");
+		expect(cycleAgent(state, -1)).toBe(true);
+		expect(state.selectedAgentId).toBe("a-bob");
+		// switching resets the scroll, as before
+		state.scrollOffset = 9;
+		cycleAgent(state, 1);
+		expect(state.scrollOffset).toBe(0);
+	});
+
+	test("scrolling and switching are independent state", () => {
+		const state = createClientState(makeSnapshot());
+		scrollTranscript(state, 3);
+		expect(state.scrollOffset).toBe(3);
+		expect(state.selectedAgentId).toBe("a-to");
+		cycleAgent(state, 1);
+		expect(state.selectedAgentId).toBe("a-alice");
+		expect(state.scrollOffset).toBe(0);
+	});
+
+	test("with the palette open the arrows belong to the palette, not the transcript", () => {
+		const state = createClientState(makeSnapshot());
+		state.input = "/p";
+		syncCommandPalette(state);
+		expect(state.palette).not.toBeNull();
+		expect((state.palette?.items ?? []).length).toBeGreaterThan(0);
+		expect(state.scrollOffset).toBe(0);
+		expect(state.selectedAgentId).toBe("a-to");
+	});
+
+	test("HELP_TEXT documents the new arrow binding", async () => {
+		const { ctx, state } = makeCtx();
+		await dispatchSlashCommand(ctx, "/help");
+		expect(state.banner?.text).toContain("Up / Down / PgUp / PgDn: scroll");
+		expect(state.banner?.text).toContain("Tab / Shift-Tab: agent");
+		expect(state.banner?.text).toContain("Ctrl+V: paste image");
 	});
 });
 
