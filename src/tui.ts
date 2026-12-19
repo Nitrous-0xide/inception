@@ -22,7 +22,17 @@ import {
 	movePaletteSelection,
 	SLASH_COMMANDS,
 } from "./commands";
+import { configGraphicsMode, readGraphicsConfig } from "./config";
 import { ANSI, oneLine, padAnsi, stripAnsi } from "./format";
+import {
+	DEFAULT_CELL,
+	GRAPHICS_ENV,
+	detectGraphics,
+	graphicsEnabled,
+	type GraphicsMode,
+	type GraphicsProtocol,
+} from "./graphics";
+import { renderMapOverlay } from "./mapgfx";
 import { renderFrame } from "./render";
 import type { RpcClient } from "./protocol";
 import { renderTreeRows } from "./tree";
@@ -1686,6 +1696,306 @@ function fallbackFrame(err: unknown, width: number, height: number): string {
 	return lines.join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Terminal graphics (sixel / kitty / iTerm2): capability + overlay
+// ---------------------------------------------------------------------------
+
+/**
+ * Hard timeout for the capability probe. The terminal is asked once, at
+ * startup, BEFORE the alt screen; the reply is read for at most this long and
+ * then the probe closes itself. It can never hang the TUI.
+ */
+export const GRAPHICS_PROBE_TIMEOUT_MS = 120;
+
+/**
+ * The two capability queries in one write: DA1 (`CSI c` → attribute 4 = sixel)
+ * and cell size (`CSI 16t` → `CSI 6;H;W t`). One write, because the reply is
+ * read once and both parsers fish their own sequence out of the same buffer.
+ */
+export const GRAPHICS_PROBE_QUERIES = "\x1b[c\x1b[16t";
+
+/** The resolved graphics capability the redraw loop paints with. */
+export interface GraphicsOverlayCap {
+	protocol: GraphicsProtocol;
+	cell: { widthPx: number; heightPx: number };
+}
+
+/** No graphics: the text frame is byte-identical to the plain text TUI. */
+export const NO_GRAPHICS_CAP: GraphicsOverlayCap = { protocol: "none", cell: { ...DEFAULT_CELL } };
+
+/**
+ * Signature of the map's pixel-overlay renderer (see ./mapgfx), kept structural
+ * here so the TUI does not depend on the pixel renderer's internals.
+ */
+export type MapOverlayRenderer = (
+	state: ClientState,
+	width: number,
+	height: number,
+	opts: { protocol: GraphicsProtocol; cell?: { widthPx: number; heightPx: number }; tick?: number },
+) => string;
+
+let overlayCap: GraphicsOverlayCap = NO_GRAPHICS_CAP;
+let mapOverlayRenderer: MapOverlayRenderer | null = null;
+
+/** The capability currently in force (diagnostics + tests). */
+export function currentGraphicsCap(): GraphicsOverlayCap {
+	return overlayCap;
+}
+
+/**
+ * Install the capability the redraw loop paints with.
+ *
+ * The capability probe is the production caller; tests use it to exercise the
+ * overlay path without a real TTY (the probe itself refuses to run on a
+ * non-TTY — see probeGraphicsCapability). Anything that is not a known
+ * protocol normalises to "none"; a non-positive / non-finite cell size falls
+ * back to DEFAULT_CELL.
+ */
+export function setGraphicsCap(cap: Partial<GraphicsOverlayCap> | null | undefined): GraphicsOverlayCap {
+	const protocol: GraphicsProtocol =
+		cap?.protocol === "sixel" || cap?.protocol === "kitty" || cap?.protocol === "iterm2" ? cap.protocol : "none";
+	const w = Math.floor(Number(cap?.cell?.widthPx));
+	const h = Math.floor(Number(cap?.cell?.heightPx));
+	overlayCap =
+		protocol === "none"
+			? { protocol: "none", cell: { ...DEFAULT_CELL } }
+			: {
+					protocol,
+					cell: {
+						widthPx: Number.isFinite(w) && w > 0 ? w : DEFAULT_CELL.widthPx,
+						heightPx: Number.isFinite(h) && h > 0 ? h : DEFAULT_CELL.heightPx,
+					},
+				};
+	return overlayCap;
+}
+
+/** Install (or clear, with null) the pixel-overlay renderer redraw() calls. */
+export function setMapOverlayRenderer(fn: MapOverlayRenderer | null | undefined): void {
+	mapOverlayRenderer = typeof fn === "function" ? fn : null;
+}
+
+/**
+ * Effective graphics mode. PRECEDENCE: env > config > auto.
+ *
+ * `INCEPTION_GRAPHICS` (env) decides when it is set to anything meaningful;
+ * otherwise the `graphics` config key does; otherwise "auto" — believe the
+ * probe. So a config `graphics: false` does NOT beat `INCEPTION_GRAPHICS=1`,
+ * and `INCEPTION_GRAPHICS=0` turns graphics off even when the config file says
+ * `graphics: "force"`.
+ */
+export function resolveGraphicsMode(
+	env: Record<string, string | undefined>,
+	configGraphics?: unknown,
+): GraphicsMode {
+	const fromEnv = graphicsEnabled(env);
+	if (fromEnv !== "auto") return fromEnv;
+	return configGraphicsMode(configGraphics);
+}
+
+/** The slice of a stdin stream the capability probe touches. */
+export interface GraphicsProbeInput {
+	readonly isTTY?: boolean;
+	readonly isRaw?: boolean;
+	on(event: "data", handler: (chunk: Buffer | string) => void): unknown;
+	off(event: "data", handler: (chunk: Buffer | string) => void): unknown;
+	setRawMode?(mode: boolean): unknown;
+	resume?(): unknown;
+	pause?(): unknown;
+}
+
+/** The slice of a stdout stream the capability probe touches. */
+export interface GraphicsProbeOutput {
+	readonly isTTY?: boolean;
+	write(chunk: string): unknown;
+}
+
+export interface GraphicsProbeIO {
+	stdin?: GraphicsProbeInput | null;
+	stdout?: GraphicsProbeOutput | null;
+	env?: Record<string, string | undefined>;
+	timeoutMs?: number;
+	/**
+	 * Test seam: replaces the TTY round-trip. Resolves with the raw reply bytes
+	 * the terminal would have sent ("" when it stays silent).
+	 */
+	query?: (payload: string, timeoutMs: number) => Promise<string>;
+	/** Test seam: the `graphics` config value (skips reading config.json). */
+	configGraphics?: unknown;
+}
+
+/**
+ * Ask the terminal what it can draw, and resolve the protocol + cell size.
+ *
+ *  1. `INCEPTION_GRAPHICS=off` (env) or `graphics: "off"` (config) → "none",
+ *     and the probe is SKIPPED: not a single query byte is written.
+ *  2. NOT A TTY (stdin or stdout) → "none", probe skipped. Graphics are never
+ *     enabled on a non-TTY, so a piped/redirected run cannot get DCS/APC
+ *     garbage in its output.
+ *  3. `INCEPTION_GRAPHICS=1` / `graphics: "force"` → the probe is skipped and
+ *     detectGraphics()'s force path picks the protocol (sixel).
+ *  4. Otherwise "auto": write DA1 + `CSI 16t` in ONE write, read the reply for
+ *     at most `timeoutMs` (default 120 ms), then close. A terminal that never
+ *     answers costs exactly that timeout and nothing else; an unparseable
+ *     reply simply yields "none".
+ *
+ * MUST be awaited BEFORE the alt screen is entered: the query bytes go to the
+ * primary screen and the reply bytes are read here directly off stdin, so they
+ * can never leak into a frame (the TUI's key loop is not attached yet) nor
+ * confuse the key decoder.
+ */
+export async function probeGraphicsCapability(io: GraphicsProbeIO = {}): Promise<GraphicsOverlayCap> {
+	const env = io.env ?? (process.env as Record<string, string | undefined>);
+	const stdin = io.stdin === undefined ? (process.stdin as unknown as GraphicsProbeInput) : io.stdin;
+	const stdout = io.stdout === undefined ? (process.stdout as unknown as GraphicsProbeOutput) : io.stdout;
+	const timeoutMs =
+		typeof io.timeoutMs === "number" && io.timeoutMs >= 0 ? io.timeoutMs : GRAPHICS_PROBE_TIMEOUT_MS;
+
+	const configGraphics = io.configGraphics === undefined ? readGraphicsConfig() : io.configGraphics;
+	const mode = resolveGraphicsMode(env, configGraphics);
+	if (mode === "off") return setGraphicsCap({ protocol: "none", cell: { ...DEFAULT_CELL } });
+
+	// A real TTY is required for any graphics at all — unless the caller
+	// injected its own query transport, which is by definition the TTY.
+	if (!io.query && (!stdin?.isTTY || !stdout?.isTTY)) {
+		return setGraphicsCap({ protocol: "none", cell: { ...DEFAULT_CELL } });
+	}
+
+	// Forced on: no probe. When the CONFIG forced it (env still "auto") hand
+	// the detector a synthetic env override so it takes its documented force
+	// path; forcing never downgrades a protocol that was actually detectable.
+	const detectorEnv =
+		mode === "force" && graphicsEnabled(env) === "auto" ? { ...env, [GRAPHICS_ENV]: "1" } : env;
+
+	if (mode === "force") {
+		const cap = detectGraphics(detectorEnv, "", "", "");
+		return setGraphicsCap({ protocol: cap.protocol, cell: cap.cell ?? { ...DEFAULT_CELL } });
+	}
+
+	let reply = "";
+	try {
+		if (io.query) {
+			reply = await io.query(GRAPHICS_PROBE_QUERIES, timeoutMs);
+		} else if (stdin && stdout) {
+			reply = await queryTerminalForCapability(stdin, stdout, GRAPHICS_PROBE_QUERIES, timeoutMs);
+		}
+	} catch {
+		reply = "";
+	}
+	// ONE buffer holds both answers; parseDa1 and parseCellSize each fish their
+	// own sequence out of it (both skip our own echoed query).
+	const cap = detectGraphics(detectorEnv, reply, reply, "");
+	return setGraphicsCap({ protocol: cap.protocol, cell: cap.cell ?? { ...DEFAULT_CELL } });
+}
+
+/**
+ * Write the query and read the reply for at most `timeoutMs`.
+ *
+ * Guaranteed to: restore the raw-mode flag it changed, remove its `data`
+ * listener, pause the stream, and resolve exactly once — even when the
+ * terminal never answers or the stream throws. Raw mode is only enabled for
+ * the duration so the reply is not echoed; runTui turns it on again for the
+ * alt-screen session afterwards.
+ */
+function queryTerminalForCapability(
+	stdin: GraphicsProbeInput,
+	stdout: GraphicsProbeOutput,
+	payload: string,
+	timeoutMs: number,
+): Promise<string> {
+	return new Promise<string>((resolve) => {
+		let buf = "";
+		let settled = false;
+		let rawChanged = false;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			if (timer) {
+				clearTimeout(timer);
+				timer = null;
+			}
+			try {
+				stdin.off("data", onData);
+			} catch {
+				// ignore
+			}
+			if (rawChanged) {
+				try {
+					stdin.setRawMode?.(false);
+				} catch {
+					// ignore
+				}
+			}
+			try {
+				stdin.pause?.();
+			} catch {
+				// ignore
+			}
+			resolve(buf);
+		};
+
+		const onData = (chunk: Buffer | string) => {
+			buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+			// Both answers are in: stop waiting instead of idling out the timeout.
+			if (/\x1b\[(\??)[0-9;]+c/.test(buf) && /\x1b\[\d+;\d+;\d+t/.test(buf)) finish();
+		};
+
+		try {
+			if (typeof stdin.setRawMode === "function" && !stdin.isRaw) {
+				stdin.setRawMode(true);
+				rawChanged = true;
+			}
+			stdin.on("data", onData);
+			stdout.write(payload);
+			try {
+				stdin.resume?.();
+			} catch {
+				// ignore
+			}
+		} catch {
+			finish();
+			return;
+		}
+		// The hard stop: a silent terminal costs exactly `timeoutMs`, once.
+		timer = setTimeout(finish, timeoutMs);
+	});
+}
+
+/**
+ * The graphics overlay for ONE frame: `CUP + encoded image`, or "" when
+ * nothing must be drawn.
+ *
+ * Pure with respect to the TUI — it never touches stdout, never throws, and
+ * its result is NEVER put into the text rows: the caller appends it to the
+ * single frame write, AFTER the body (writing text erases image pixels, so the
+ * image must come last and be re-emitted every tick).
+ */
+export function graphicsOverlayFor(
+	state: ClientState,
+	width: number,
+	height: number,
+	cap: GraphicsOverlayCap | null | undefined = overlayCap,
+	opts: { tick?: number; render?: MapOverlayRenderer | null } = {},
+): string {
+	const c = cap ?? NO_GRAPHICS_CAP;
+	if (c.protocol === "none") return "";
+	const render = opts.render === undefined ? mapOverlayRenderer : opts.render;
+	if (typeof render !== "function") return "";
+	try {
+		const out = render(state, width, height, {
+			protocol: c.protocol,
+			cell: { ...c.cell },
+			tick: opts.tick,
+		});
+		return typeof out === "string" ? out : "";
+	} catch {
+		// Same spirit as fallbackFrame(): a broken overlay must never cost the
+		// user the text frame.
+		return "";
+	}
+}
+
 export async function runTui(opts: TuiOptions): Promise<void> {
 	const { sessionId, client, initial } = opts;
 	const state = createClientState(initial);
@@ -1737,7 +2047,18 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		if (lines.length > height) lines.length = height;
 		while (lines.length < height) lines.push(" ".repeat(width));
 		const body = lines.join("\r\n");
-		const out = (clearFirst ? ANSI.clear : "") + ANSI.home + ANSI.syncOn + body + ANSI.syncOff;
+		// Terminal graphics overlay (sixel / kitty / iTerm2). It goes LAST and
+		// inside the sync block: writing text over an image erases its pixels, so
+		// the picture must be re-emitted after the body on every frame. It is
+		// never part of the text rows, "" when graphics are off, and it never
+		// throws (see graphicsOverlayFor) — a broken overlay cannot cost the user
+		// the text frame.
+		const overlay = graphicsOverlayFor(state, width, height, overlayCap, {
+			tick: state.tick,
+			render: mapOverlayRenderer,
+		});
+		const out =
+			(clearFirst ? ANSI.clear : "") + ANSI.home + ANSI.syncOn + body + overlay + ANSI.syncOff;
 		try {
 			stdout.write(out);
 		} catch {
@@ -2089,6 +2410,15 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 	}
 
 	try {
+		// Capability probe, BEFORE the alt screen: the query bytes belong to the
+		// primary screen and the reply is read here off stdin while the key loop
+		// is not attached yet, so neither can ever leak into a frame. Bounded by
+		// GRAPHICS_PROBE_TIMEOUT_MS — a silent terminal costs 120 ms and nothing
+		// more; a non-TTY (or graphics off) skips the probe entirely and writes
+		// no query bytes. The pixel renderer is installed as the overlay source.
+		await probeGraphicsCapability();
+		setMapOverlayRenderer(renderMapOverlay);
+
 		if (stdinAny.isTTY && typeof stdinAny.setRawMode === "function") {
 			stdinAny.setRawMode(true);
 		}

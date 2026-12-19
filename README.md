@@ -38,7 +38,9 @@ Source layout:
 | `src/runtime.ts` | agent graph, scheduler, messaging rules, agent loop, tool dispatch, persistence hooks |
 | `src/tools.ts`, `src/library.ts`, `src/prompts.ts` | built-in/custom tools, skills, prompt MD files, system prompt composition |
 | `src/llm.ts` | OpenAI-compatible streaming client (SSE, tool calls, retries/backoff), multimodal user content (`buildUserContent`: text + base64 `image_url` parts) |
-| `src/tui.ts`, `src/render.ts`, `src/markdown.ts`, `src/mapview.ts`, `src/logo.ts`, `src/tree.ts`, `src/format.ts` | interactive TUI, deterministic ANSI frame renderer, Markdown → styled lines, agent-map rows, the pink ASCII cat logo, tree helpers |
+| `src/tui.ts`, `src/render.ts`, `src/markdown.ts`, `src/mapview.ts`, `src/logo.ts`, `src/tree.ts`, `src/format.ts` | interactive TUI, deterministic ANSI frame renderer, Markdown → styled lines, agent-map rows, the ASCII cat logo, tree helpers |
+| `src/graphics.ts` | pure terminal-graphics library: capability detection (DA1 / `CSI 16t` / kitty reply), sixel, kitty and iTerm2 encoders, the anti-aliased rasteriser and the 256-colour quantiser |
+| `src/mapgfx.ts` | pixel renderer for the agent map: paints the same picture the character map draws onto a `Canvas` and returns `CUP + image`, or `""` when the text map is used instead |
 | `src/store.ts`, `src/config.ts`, `src/fsutil.ts`, `src/print.ts`, `src/types.ts` | persistence, paths/config, atomic cross-platform file writes, one-shot print mode, shared types |
 
 ---
@@ -290,8 +292,8 @@ description: Steps to verify and tag a release
 
 Layout (wide terminals):
 
-- **Header:** the pink cat face `≽^•⩊•^≼` (7 columns, pulsing through the pink palette — the same face is the empty-transcript splash and the no-agent pane; section headers keep `◆`) followed by `INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents <total>`
-- **Left — conversation pane (~66% of the width):** transcript of the selected agent (default TO), with assistant output rendered as styled Markdown (headings, bold, italic, inline code, fenced code blocks, bullet and ordered lists, blockquotes, horizontal rules, links), live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up. Each entry opens with a speaker label (`YOU`, or the agent's / peer's name with `←`/`→`) and every line of a user/assistant/message block carries a colored gutter bar (`▌ `) — magenta for you, cyan for agent output, green for incoming, blue for outgoing; tool rows have no bar, and one blank line separates entries from different speakers. `Ctrl+T` collapses thinking and tool-call/tool-result detail to single compact lines; press again to expand. The title row also carries a **context gauge** for the selected agent — `ctx 42% [███░░░░░]`, coloured dim green below 60%, yellow 60–80%, red from 80% and bold red from 95% (the bar is an 8-cell `█`/`░` meter, tick-stable, and drops to the bare percentage and then disappears as the pane narrows; it is never drawn below a 40-column conversation pane). A user message that carried attached images closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line. With no transcript yet the pane shows the same pink cat face, centred above the hint text (the no-agent pane does the same when it fits).
+- **Header:** the cat face `≽^•⩊•^≼` (7 columns, pulsing through the cool slate accent ramp — the same face is the empty-transcript splash and the no-agent pane; section headers keep `◆`) followed by `INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents <total>`
+- **Left — conversation pane (~66% of the width):** transcript of the selected agent (default TO), with assistant output rendered as styled Markdown (headings, bold, italic, inline code, fenced code blocks, bullet and ordered lists, blockquotes, horizontal rules, links), live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up. Each entry opens with a speaker label (`YOU`, or the agent's / peer's name with `←`/`→`) and every line of a user/assistant/message block carries a colored gutter bar (`▌ `) — one cool slate accent family over a neutral grey ramp (slate for you, slate for agent output, one tone per direction for incoming/outgoing — no hues); tool rows have no bar, and one blank line separates entries from different speakers. `Ctrl+T` collapses thinking and tool-call/tool-result detail to single compact lines; press again to expand. The title row also carries a **context gauge** for the selected agent — `ctx 42% [███░░░░░]`, coloured dim muted green below 60%, muted amber-grey 60–80%, muted red from 80% and bold muted red from 95% (the bar is an 8-cell `█`/`░` meter, tick-stable, and drops to the bare percentage and then disappears as the pane narrows; it is never drawn below a 40-column conversation pane). A user message that carried attached images closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line. With no transcript yet the pane shows the same cat face, centred above the hint text (the no-agent pane does the same when it fits).
 - **Right — agent map:** a star / hub-and-spoke tree. TO is the **hub** — a 5×3 robot face (`╭───╮` / `│o_o│` / `╰───╯`) at the centre — and every other visible agent sits on a ring whose radius grows with its depth (layer 1 = the inner ring of robot faces, layer 2 = the next ring, layer 3 = the next …), spread evenly by angle. Spokes (`─ │ ╱ ╲`, box-drawing, dim) run from the hub to each layer-1 face and from each supervisor to its deeper agents, so the map reads as a tree radiating from TO; they are drawn after the faces are stamped and then the faces are re-stamped on top, so a spoke never wins a cell. Layer-2+ agents are single-cell dots (`o` / `∘` / `•`) that sit still on their ring and **blink** — 3 ticks bright, 3 dim, each with its own phase. Each active link is a dotted `·` path with one animated `●`. Capacity is smaller than a full ring would be because the hub takes the middle (a 40×22 canvas fits the hub + 3 ring-1 faces, 67×22 fits 6, 120×34 fits 8). When the pane is too small or too crowded (width < 30, height < 10, no agents, only TO visible, more faces than the area-based slot cap `clamp(floor(w*(h-4)/220), 8, 20)`, faces that cannot keep 7 columns / 5 rows apart, or a link dot that cannot be placed) the map falls back to the hierarchical row view, where the link is drawn inline on its sender's row as a connector (`══●══⇄══`) with the peer's name and a message preview; there the selected row is highlighted and rows window to keep it visible. The map shows **live work only**: TO is always shown; every other agent appears only while its status is `running`, `queued` or `error`, plus the currently selected agent even while `idle`; `cancelled` agents (including dismissed ones) are always hidden — cancelled wins over selected — and links to hidden agents are dropped. The `◆ AGENT MAP` header counts only the visible agents and surviving links (`2 agents · 1 link`), while the top session header still counts every agent in the session (`slots.totalAgents`). `Ctrl+A` expands the map to the full body — the conversation pane, the divider and the round-table feed are hidden while it is on, and the map header reads `◆ AGENT MAP — full screen (Ctrl+A to exit)`.
 - **Right — round table (below the agent map):** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
 - **Bottom:** input line `> …█` that wraps across up to 4 lines (tail-windowed) instead of scrolling horizontally, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away). When images are queued with `/image`, a `📎 N attached: a.png, b.jpg  (Ctrl+U clears)` row is drawn directly above the input rule.
@@ -357,7 +359,7 @@ Bracketed paste attaches too: a paste whose entire payload is exactly one existi
 
 ### Context usage & compaction
 
-Every agent carries a context gauge read off its snapshot (`contextTokens` / `contextLimit`, falling back to `contextPercent`); the conversation pane's title row shows it as ` ctx 42%` plus an 8-cell bar `[███░░░░░]`. Colours: dim green below 60%, yellow from 60%, red from 80%, bold red from 95%. When the pane runs out of width the bar is dropped first, then the whole gauge; below 40 columns of conversation pane it is never drawn.
+Every agent carries a context gauge read off its snapshot (`contextTokens` / `contextLimit`, falling back to `contextPercent`); the conversation pane's title row shows it as ` ctx 42%` plus an 8-cell bar `[███░░░░░]`. Colours, all muted: dim green below 60%, amber-grey from 60%, red from 80%, bold red from 95%. When the pane runs out of width the bar is dropped first, then the whole gauge; below 40 columns of conversation pane it is never drawn.
 
 `/compact [name]` summarises one agent's model-facing history to free context: no argument targets the session's root agent (TO), `[name]` any agent name or id. It never falls through to a prompt — the answer is a banner:
 
@@ -386,6 +388,65 @@ Compaction keeps the most recent messages verbatim (`INCEPTION_CONTEXT_COMPACT_K
 | `Ctrl+C` | detach/exit (agents keep running) |
 
 Bracketed paste is supported, and a paste that is exactly one existing image path is attached instead of typed (see [Image attachments](#image-attachments-in-chat)). The TUI redraws at ~10 fps and every animation is a pure function of `state.tick` — the cat face and the `◆` section marks pulse, `● connected` / `○ offline` breathe, a saturated slots counter shimmers, queued/error statuses breathe, the map's deepest dots blink (3 ticks on / 3 off, per-agent phase) while a link's `●` pulses and a ping travels along the dotted path, the `⇄` marker breathes, the newest round-table row shimmers and the streaming cursor `▍` blinks off for one frame in six. Resize is handled cleanly.
+
+### Terminal graphics (pixel agent map)
+
+On a terminal that can display images, the right-hand **agent map** is painted at pixel
+resolution instead of in characters: the same picture (TO's robot face at the centre, the
+ring of faces, the spokes, the blinking orbit dots, the dotted link paths with their
+travelling packet) is rasterised and drawn over the map pane as a **sixel**, **kitty
+graphics** or **iTerm2 inline image**. The text frame is still written underneath — text
+written over an image erases its pixels, so the overlay is emitted last, inside the same
+synchronised-output write, and re-encoded on every frame from `state.tick`.
+
+Nothing needs configuring when your terminal advertises the capability: at startup, before
+the alternate screen is entered, the TUI sends one capability probe (DA1 plus a cell-size
+query) and waits at most **120 ms** for the reply. A silent terminal costs that 120 ms once
+and nothing else; a piped or redirected run (stdin or stdout not a TTY) skips the probe
+entirely and writes no query bytes, so its output carries no escape garbage.
+
+| Setting | Effect |
+| --- | --- |
+| `graphics` in `config.json` = `"auto"` | (default when the key is absent) believe the startup probe |
+| `graphics` = `"force"` | draw even if the terminal did not advertise sixel |
+| `graphics` = `"off"` | never draw — the text map only |
+| `INCEPTION_GRAPHICS=0` / `off` / `no` / `none` / `false` | same as `"off"`, from the environment |
+| `INCEPTION_GRAPHICS=1` / `on` / `yes` / `true` / `force` | same as `"force"`, from the environment |
+
+`"off"`/`"on"`/`"yes"`/`"no"`/`"true"`/`"false"`/`"0"`/`"1"` are accepted as strings too,
+and the JSON booleans `true`/`false` mean `"force"`/`"off"`; anything unrecognised is
+`"auto"`. **Precedence is env > config > auto**: `INCEPTION_GRAPHICS` wins over the config
+key, and the config key wins over the probe — so `graphics: false` does not beat
+`INCEPTION_GRAPHICS=1`, and `INCEPTION_GRAPHICS=0` turns graphics off even when the file
+says `graphics: "force"`.
+
+Which protocol is used comes from what the terminal advertises:
+
+- **kitty** — `KITTY_WINDOW_ID`, `TERM=xterm-kitty`, or `TERM_PROGRAM` `kitty` / `ghostty`;
+- **sixel** — DA1 attribute 4, or a Windows Terminal environment hint (`WT_SESSION`, or
+  `TERM_PROGRAM` `windows terminal` / `windows_terminal` / `windowsterminal`), or a
+  `TERM` hint *only* when the DA1 probe got no reply at all;
+- **iTerm2** — `TERM_PROGRAM=iTerm.app` or `LC_TERMINAL=iTerm2`;
+- **nothing** otherwise. `alacritty`, `Apple_Terminal`, `vscode` and `mintty` are
+  explicitly vetoed (they export `TERM=xterm-256color` but cannot draw sixel).
+
+When there is nothing to draw — graphics off, the probe found no protocol, or the map
+itself has fallen back to the row view (a map pane narrower than 30 columns or shorter
+than 10 rows, no visible agents, more faces than the ring can seat) — the overlay is the
+empty string and the frame is **byte-identical** to the plain text TUI. The same holds
+when the pane would be too expensive to rasterise: the overlay declines past **15 000**
+pane cells or a **3 000 000**-pixel canvas, and the cell size from the probe is clamped
+to 4–64 px (10 × 20 px is used when the cell-size query never answered). Colours are
+snapped to a fixed 16-entry palette (cool greys, one accent, one hue per layer) so a
+frame stays cheap to encode.
+
+**Cost and confidence.** The overlay is re-encoded on every frame, and at typical
+sizes that is currently about **20–30 ms per frame** — noticeable against the TUI's ~10 fps
+redraw but not a freeze. It is batched into the same synchronised write as the text frame,
+so a slow encode never tears the frame. The three encoders are covered by unit tests
+(byte-level, no terminal needed) but the feature has **not been verified on real terminals
+across the matrix** — treat it as new, and set `graphics: "off"` (or
+`INCEPTION_GRAPHICS=0`) if your terminal shows stray escape output.
 
 ---
 
@@ -418,6 +479,11 @@ bun test               # unit tests in test/ (no network; mock chat/mock servers
 bun run typecheck      # tsc --noEmit
 bun src/daemon.ts      # run the daemon in the foreground for debugging
 ```
+
+The terminal-graphics feature has three test files of its own: `test/graphics.test.ts`
+(77 tests — encoders, detection, rasteriser, quantiser), `test/mapgfx.test.ts` (35 —
+geometry, gates, determinism) and `test/graphics-wire.test.ts` (21 — precedence, probe,
+per-frame overlay); 133 in total.
 
 Tests use temporary `INCEPTION_HOME` directories so they never touch your real sessions or config. `bun run start` is an alias for `bun src/cli.ts`; `bun run daemon` runs `src/daemon.ts`.
 

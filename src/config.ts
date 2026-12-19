@@ -11,6 +11,55 @@ import type { InceptionConfig, ProviderConfig } from "./types";
 export const DEFAULT_MAX_AGENTS = 20;
 export const DEFAULT_MAX_STEPS = 80;
 
+/**
+ * `graphics` config key: terminal pixel graphics (sixel / kitty / iTerm2) for
+ * the TUI agent map.
+ *
+ *   "off"   never emit graphics — plain text only
+ *   "force" emit graphics regardless of what the terminal advertises
+ *   "auto"  (the default when the key is absent) believe the capability probe
+ *
+ * Written either as one of those three words or, for convenience, as a JSON
+ * boolean (`true` = "force", `false` = "off"). Anything else is treated as
+ * absent, i.e. "auto".
+ *
+ * PRECEDENCE: env > config > auto. The `INCEPTION_GRAPHICS` environment
+ * variable (see `graphicsEnabled` in ./graphics) wins over this key; the key
+ * wins over the "auto" probe. So `graphics: false` does NOT beat an explicit
+ * `INCEPTION_GRAPHICS=1` in the environment, and `INCEPTION_GRAPHICS=0` turns
+ * graphics off even when the config file says `graphics: "force"`.
+ */
+export type GraphicsSetting = "off" | "force" | "auto";
+
+/** Normalise the `graphics` config value; anything unrecognised → "auto". */
+export function configGraphicsMode(value: unknown): GraphicsSetting {
+	if (value === true) return "force";
+	if (value === false) return "off";
+	const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+	if (raw === "off" || raw === "no" || raw === "none" || raw === "false" || raw === "0") return "off";
+	if (raw === "force" || raw === "on" || raw === "yes" || raw === "true" || raw === "1") return "force";
+	return "auto";
+}
+
+/**
+ * Read the raw `graphics` value out of config.json, or undefined when it is
+ * absent or the config cannot be read.
+ *
+ * The key is intentionally NOT declared on `InceptionConfig` in ./types: it is
+ * an optional, self-describing string/boolean consumed only here and by the
+ * TUI's graphics probe, and `loadConfig()`'s `{ ...raw }` spread already
+ * round-trips unknown keys through saveConfig untouched. Same approach as the
+ * existing `contextLimit` key: one narrow cast, at the point of use, instead of
+ * widening the shared config type.
+ */
+export function readGraphicsConfig(): unknown {
+	try {
+		return (loadConfig() as unknown as { graphics?: unknown }).graphics;
+	} catch {
+		return undefined;
+	}
+}
+
 export interface InceptionPaths {
 	home: string;
 	configFile: string;

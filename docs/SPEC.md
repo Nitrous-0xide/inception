@@ -225,7 +225,7 @@ Pure, deterministic ANSI frame renderer. Must return exactly `height` lines; eve
 must have display width exactly `width` (use `padAnsi`, `truncateAnsi`, `wrapText` from
 format.ts). Layout:
 
-- Header (1 line, inverse/colored bar): the pink cat face `≽^•⩊•^≼`
+- Header (1 line, inverse/colored bar): the cat face `≽^•⩊•^≼`
   (`CAT_FACE_ONE_LINE`, 7 columns, `cycleColor(tick, LOGO_PINK)`, replacing the old `◆`),
   then ` INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents
   <total> ` (colors).
@@ -246,8 +246,9 @@ format.ts). Layout:
   message_out) with colors/icons. Every user / assistant / message_in / message_out
   entry opens with a speaker label (`YOU` in caps; otherwise the agent, sender or recipient
   name as-is — the `←` / `→` arrows are kept) and carries a two-column speaker
-  bar `▌ ` on ALL of its lines, including wrapped continuations (magenta 213 for you,
-  cyan 51 for agent output, green 114 incoming, blue 75 outgoing); tool_call /
+  bar `▌ ` on ALL of its lines, including wrapped continuations (one cool slate accent
+  family over a neutral grey ramp: slate 111 for you, slate 110 for agent output, slate 109
+  incoming, slate 103 outgoing — the hues are gone); tool_call /
   tool_result / info / error rows stay bar-less (icons `⚙`, `↳`/`✗`, `·`, `✕`). One blank
   line separates consecutive entries of different speakers (buckets user / agent /
   tool / meta); entries of the same speaker stay tight. `assistant` bodies — and the
@@ -260,14 +261,16 @@ format.ts). Layout:
   one line each (their `⚙`/`↳` prefixes stay). A `user` entry carrying `images` (file
   paths) closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line — same
   speaker bar, same continuation indent, truncated to the pane width. Honor
-  `state.scrollOffset` lines up from bottom; show scroll indicator when > 0. An empty transcript (and the no-agent pane) shows the same pink cat face
-  (`faceSplash()`, centred, `LOGO_PINK`, `null` when it does not fit) above the hint text;
+  `state.scrollOffset` lines up from bottom; show scroll indicator when > 0. An empty transcript (and the no-agent pane) shows the same cat face
+  (`faceSplash()`, centred, the `LOGO_PINK` slate ramp — the constant keeps
+  its historical name — `null` when it does not fit) above the hint text;
   there is no multi-line art.
 - The conversation title row also carries the CONTEXT GAUGE for the selected agent
   (`contextGauge(agent, room)`): ` ctx <N>%` plus an 8-cell bar `[███░░░░░]`
   (`CONTEXT_BAR_CELLS` 8, `█`/`░`, rounded from the same number as the label). Colour by fill
-  (`contextGaugeCodes`): < 60% dim green (114), 60–80% yellow (220), ≥ 80% red (203), ≥ 95%
-  bold red. The figures come from the optional snapshot fields `contextTokens` /
+  (`contextGaugeCodes`): < 60% dim muted green (108), 60–80% muted
+  amber-grey (180), ≥ 80% muted red (167), ≥ 95% bold muted red. The figures come from the
+  optional snapshot fields `contextTokens` /
   `contextLimit` (ground truth, `tokens / limit`) with `contextPercent` as the fallback
   (`contextUseOf`); a snapshot carrying none of them draws no gauge. The gauge is
   tick-stable — it never reads `state.tick`, so it is byte-identical every frame. It is
@@ -280,8 +283,8 @@ format.ts). Layout:
   laid out — rows from
   `renderAgentMap()` (`src/mapview.ts`), built on `renderTreeRows` with `showTask: true`,
   `tick: state.tick` and `talkingPeers` derived from `state.links` (both directions);
-  color by layer (L0 magenta bold 213, L1 cyan 51,
-  L2 green 114, L3 yellow 220, L4 purple 141, L5+ blue 75); selected agent row
+  color by layer, one cool slate ramp brightest at the root (L0 neutral
+  near-white bold 255, L1 111, L2 110, L3 109, L4 103, L5+ 60); selected agent row
   highlighted (`▸ ` marker + bg 236/bold); rows with an active link highlighted (bg 235).
   Each active link (in `state.links` order) is drawn inline on its sender's row as a
   connector `══●══⇄══` with a dot animated toward the receiver (use `state.tick` and
@@ -303,15 +306,19 @@ format.ts). Layout:
   visible agent sits on a RING whose radius grows with depth (`ringOf(a) =
   Math.min(6, Math.max(2, layerOf(a.layer)))` for layer ≥ 2; layer 1 is the inner ring of
   faces), spread evenly by angle with the first slot at WEST going clockwise. Spokes
-  (`─` / `│` / `╲` / `╱`, kind "spoke", one glyph chosen from the spoke's overall
-  direction) run from the hub to each ring-1 face and from each node's `supervisorId`
+  (`─` / `│` / `╲` / `╱`, kind "spoke", one glyph PER CELL, chosen from the dominant step
+  of the line through that cell — a diagonal step beats a straight one, a horizontal step
+  beats a vertical one, so a diagonal is a run of `╱` and `╲` in the right cells while
+  axis-aligned runs stay a continuous `─` or `│`, and no box-drawing junction glyph is
+  ever emitted — the vocabulary stays exactly {─ │ ╱ ╲}) run from the hub to each ring-1
+  face and from each node's `supervisorId`
   (its nearest visible FACE ancestor, or the hub when there is none) to it; they are drawn
   after the faces are stamped and the faces are re-stamped on top, so a spoke can never
   win a cell. Layer ≥ 2 agents are single-cell dots (`o` / `∘` / `•`, `kind: "orbit"`
   — the name is historical) whose cell is FIXED on the ring; only the glyph blinks
   (`BLINK_PERIOD` 6, `BLINK_ON_TICKS` 3, `orbitBlinkOn(agentId, tick) = mod(tick +
   hashStr(agentId), 6) < 3`, bright = the angle-selected glyph, dim = `∘`), phase-locked
-  with render.ts (`ORBIT_BLINK_PERIOD` 6 / `ORBIT_BLINK_ON` 3, `ORBIT_BLINK_OFF_COLOR` 238).
+  with render.ts (`ORBIT_BLINK_PERIOD` 6 / `ORBIT_BLINK_ON` 3, `ORBIT_BLINK_OFF_COLOR` 240).
   `nodes: RoundMapNode[]` carries `kind: "face" | "orbit"`, `ring` (0 = the hub, 1 = inner
   ring, …) and `supervisorId?` (the hub itself carries an empty one); `slot` is the
   0-based index on its ring for a face and `-1` for the hub (TO) and the dots — so `slot
@@ -605,6 +612,248 @@ Forwards slash `/cancel`? no. Handle timeout.
 
 Main agent owns the runtime core, tools, CLI arg parsing/daemon auto-start, tests and
 integration.
+
+### Terminal graphics (sixel / kitty / iTerm2)
+
+`src/graphics.ts` is a PURE library: no `node:fs`, no `process.stdout`, no `Date.now`,
+no `Math.random`, and no `process.env` read at module scope — the environment is always
+passed in as an explicit parameter, so every decision is deterministic and testable. The
+impure half (the DA1 / `CSI 16t` probe that has to talk to a live TTY) lives elsewhere.
+The file is in three numbered sections: capability detection, image encoders, rasterizer.
+
+```ts
+export const GRAPHICS_ENV = "INCEPTION_GRAPHICS";
+export const DEFAULT_CELL = { widthPx: 10, heightPx: 20 } as const;
+export const MAX_COLORS = 256;
+export const MAX_DIMENSION = 4096;            // per side; larger → 0x0
+export const MAX_PIXELS = 4 * 1024 * 1024;    // width*height cap; above → 0x0
+export type GraphicsProtocol = "sixel" | "kitty" | "iterm2" | "none";
+export type GraphicsMode = "off" | "force" | "auto";
+export interface GraphicsCapability { protocol: GraphicsProtocol; cell: { widthPx: number; heightPx: number } | null; reason: string; }
+export interface RasterImage { width: number; height: number; palette: Array<[number, number, number]>; pixels: Uint8Array | number[]; }
+export interface Canvas { width: number; height: number; pixels: Uint32Array; }
+export function graphicsEnabled(env: Record<string, string | undefined>): GraphicsMode;
+export function parseDa1(reply: string | undefined | null): { sixel: boolean; attributes: number[] };
+export function parseCellSize(reply: string | undefined | null): { widthPx: number; heightPx: number } | null;
+export function parseKittyReply(reply: string | undefined | null): { ok: boolean };
+export function detectGraphics(env: Record<string, string | undefined>, da1: string, cell: string, kitty: string): GraphicsCapability;
+export function encodeSixel(img: RasterImage): string;
+export function encodeKitty(img: RasterImage, opts?: { chunkSize?: number }): string;
+export function encodeIterm2(img: RasterImage): string;
+export function encodeImage(img: RasterImage, protocol: GraphicsProtocol): string;
+export function createCanvas(width: number, height: number): Canvas;
+export function rgba(r: number, g: number, b: number, a = 1): number;
+export function setPixel(canvas: Canvas, x: number, y: number, color: number): void;
+export function plotBlend(canvas: Canvas, x: number, y: number, color: number, coverage = 1): void;
+export function drawLine(canvas: Canvas, x0: number, y0: number, x1: number, y1: number, color: number): void;
+export function fillRect(canvas: Canvas, x: number, y: number, w: number, h: number, color: number): void;
+export function drawRect(canvas: Canvas, x: number, y: number, w: number, h: number, color: number): void;
+export function drawDisc(canvas: Canvas, cx: number, cy: number, r: number, color: number): void;
+export function drawCircle(canvas: Canvas, cx: number, cy: number, r: number, color: number): void;
+export function quantizeColor(color: number): number;
+export function toRaster(canvas: Canvas): RasterImage;
+```
+
+**Detection** is a pure function of four already-collected inputs: `detectGraphics(env,
+da1, cell, kitty)`. It returns a `protocol`, the parsed `cell` (null when `CSI 16t` did
+not answer — callers fall back to `DEFAULT_CELL`), and a short human-readable `reason`
+explaining the choice. Every env value compared in it goes through one normalisation,
+trim + lowercase. Precedence, first match wins:
+
+1. **`INCEPTION_GRAPHICS`** — `0`/`off`/`no`/`none`/`false` → `off`: the decision is
+   `none` no matter what the terminal said, including a positive DA1.
+   `1`/`on`/`yes`/`true`/`force` → `force`; anything else → `auto` (believe the
+   terminal). `graphicsEnabled(env)` is the only reader of that variable.
+2. **kitty** — `KITTY_WINDOW_ID` set, `TERM=xterm-kitty`, `TERM_PROGRAM` in
+   `KITTY_PROGRAMS` (`ghostty`, `kitty`), or a kitty query reply that parsed `ok`.
+3. **sixel, from the terminal's own answer** — DA1 attribute 4.
+4. **sixel, from a Windows Terminal env hint** — `WT_SESSION` set, or `TERM_PROGRAM` in
+   the three spellings Windows Terminal uses (`windows terminal`, `windows_terminal`,
+   `windowsterminal`). This branch is deliberately placed before the "DA1 did not say
+   4" verdict, because a conhost-attached shell answers DA1 without attribute 4 even
+   when the surrounding Windows Terminal supports sixel.
+5. **iterm2** — `TERM_PROGRAM=iTerm.app`, or `LC_TERMINAL=iTerm2`. Evaluated *before*
+   the TERM fallback below: iTerm2 exports `TERM=xterm-256color`, so a TERM-based
+   fallback would otherwise swallow it whenever the DA1 probe came back empty.
+6. **sixel, from the TERM hint** — only when there was **no** DA1 reply at all, `TERM`
+   is in `SIXEL_TERMS` (`xterm-256color`, `xterm`, `mlterm`, `foot`, `contour`,
+   `wezterm`, `konsole`, `st`), and the environment does not deny sixel.
+7. **nothing detected** → `none`, except that mode `force` yields `sixel` (the `reason`
+   says it was assumed).
+8. **sixel deny-list** — `NO_SIXEL_PROGRAMS` (`alacritty`, `apple_terminal`, `vscode`,
+   `mintty`) vetoes the TERM hint in step 6 and gives `none`. Those terminals all
+   export `TERM=xterm-256color` but have no sixel, so without the veto the TERM
+   fallback would hand sixel to every one of them.
+
+**Parsers.** `parseDa1` scans every CSI … `c` sequence in the capture (an 8-bit `CSI`
+spelling is accepted too), skips empty-parameter matches — those are our own echoed
+query — and then asks `attributes.includes(4)`; it never greps the string for `4`, so
+attributes `24`, `42` and `52` cannot false-positive into sixel. `parseCellSize` reads
+the order the terminal actually sends, `CSI <row>;<cell-height>;<cell-width> t`
+(`ESC[6;20;10t` → `{ widthPx: 10, heightPx: 20 }`), and returns null for garbage, a
+missing reply and a zero dimension. `parseKittyReply` scans every APC sequence
+`ESC _ G <control>;<message> ESC \`, skips the echoed query (`a=q`), and reports `ok`
+only when a message starts with `OK`.
+
+**Sizes.** Every canvas and encoder runs its dimensions through one clamp: a side must
+be a finite positive integer no larger than `MAX_DIMENSION` (4096) and `width*height`
+must not exceed `MAX_PIXELS` (4 194 304); anything else degrades to a 0×0 image instead
+of throwing a typed-array `RangeError` or putting a literal `Infinity` on the wire.
+
+**The rasterizer.** A `Canvas` holds one `0xAARRGGBB` word per pixel, row-major, alpha 0
+meaning unset. Every drawing primitive is a pure function of its arguments and mutates
+only the canvas it is handed; coordinates are rounded half-away-from-zero, and
+out-of-bounds writes are ignored. `setPixel` replaces, `plotBlend` blends source-over
+without gamma correction, `drawLine` is Xiaolin Wu — the segment is clipped to the
+canvas first (Liang–Barsky), a zero-length line is one fully opaque pixel, and each
+endpoint is given full coverage when it lands exactly on a pixel centre — and
+`drawDisc`/`drawCircle` anti-alias their rim with a one-pixel coverage ramp. A colour
+whose alpha byte is 0 is a no-op in every primitive, so a transparent colour can never
+erase what is already on the canvas.
+
+`toRaster(canvas)` composites every pixel over solid black, then emits an indexed
+`RasterImage` whose palette is taken in first-seen row-major order, so the result is
+deterministic. When the canvas holds more than 256 distinct colours every colour is
+first collapsed with `quantizeColor()` — a fixed 6×6×6 colour cube (channel levels 0,
+51, 102, 153, 204, 255) plus a 40-step grey ramp (8…242 in steps of 6, the step nearest
+the mean channel; the index is clamped to 0…39, which is load-bearing — dropping the
+clamp produces three extra greys and 259 colours) — 216 + 40 = 256 entries, no
+randomness, no dependence on iteration order. **Quantisation is lossy by design**: this
+is a posterising quantiser, and "≤256 colours" is not "lossless". Measured over the
+whole 2^24 RGB space: worst-case Euclidean RGB error **43.30** (`#19197f` → `#000066`),
+worst single-channel error **37** (`#194b4d` → `#3e3e3e`), mean ≈24; the function
+produces exactly 256 distinct outputs.
+
+**Encoders.** `encodeSixel` writes a DCS stream: `ESC P 0;1;0 q` (P2 = 1, so unset bits
+keep the terminal's background rather than being painted), the raster attributes
+`"1;1;<w>;<h>`, one `#i;2;r;g;b` per palette entry in 0…100 percent
+(`Math.round(v * 100 / 255)`), the band data, and `ESC \`. Data chars are `0x3F..0x7E`
+with the LSB as the top pixel of a 6-pixel band, `$` returns to x=0 inside a band, `-`
+moves to the next band, and **the last band is never followed by a `-`** (a trailing one
+would leave the terminal's sixel cursor 6 px below the image); the last used column of
+each run is trimmed, zeros between painted columns are kept, runs of ≥4 identical chars
+are run-length compressed as `!Pn<char>`, and an image with no pixels still yields a
+valid minimal sequence. `encodeKitty` writes `ESC _ G a=T,f=24,s=<w>,v=<h>,m=<0|1>;<b64>
+ESC \` with a 24-bit RGB payload, split into chunks of at most 4096 base64 bytes: the
+first chunk carries the keys (`a=T,f=24,s=…,v=…,m=…`), later chunks carry only `m=…`,
+`m=1` on every chunk but the last, and `i=` is never sent so the terminal never answers.
+`encodeIterm2` writes `ESC ] 1337 ; File=inline=1;width=<w>px;height=<h>px;
+preserveAspectRatio=0:<base64 PNG> BEL`, where the payload is a real 8-bit indexed PNG
+(colour type 3, one `PLTE`, one `IDAT`, stored-deflate zlib with an Adler-32 trailer,
+one filter byte per scanline, CRC-32 per chunk — no `node:zlib` dependency); it returns
+`''` for a zero dimension, since PNG forbids a 0 width or height. `encodeImage(img,
+protocol)` dispatches to those three and returns `''` for `none`.
+
+**The image is the map pane at cell resolution**: `cellPx × paneCells` — a 40-column ×
+16-row map pane at the default 10 × 20 cell is a 400 × 320 pixel image, and
+`DEFAULT_CELL` is used when `CSI 16t` did not answer.
+
+**Emission point.** Writing text over a sixel image ERASES the image pixels — the glyph
+cells overwrite the band of the text grid the image occupies — so the encoded payload is
+emitted as its own string, **after** the text body of the same frame and **inside** the
+existing synchronized-output block, re-emitted on **every tick** in the one
+`stdout.write` per frame (`redraw()` builds `clearFirst ? ANSI.clear : ""` + `ANSI.home`
++ `ANSI.syncOn` + `body` + `overlay` + `ANSI.syncOff`). It is never concatenated into a
+rendered `lines[i]` string and never wrapped by a render helper: the overlay is a separate
+string beside the frame, not a new field of it.
+
+**Fallback guarantee.** On a terminal that did not advertise capability the frame is
+byte-identical to today's text frame: the overlay is the empty string, no escape
+sequence is produced, and no probe byte ever reaches the output.
+
+**Teardown.** Nothing new is needed and nothing new was added: the image is written into
+the alternate-screen text buffer, so the existing cleanup path — alternate screen off,
+reset, cursor shown — is what takes it off the screen. The mechanism details are in the
+notes under "Status" below.
+
+One residual risk worth stating: the kitty placement is emitted as `a=T,f=24,s=<w>,v=<h>,m=<0|1>`
+with **no `i=` image id**, so on a terminal that tracks such placements independently of the
+text grid the image is not tied to the alternate-screen buffer by an id, and no image
+delete (`a=d`) is emitted anywhere. Leaving the alternate screen therefore certainly
+removes a sixel (its pixels are text-grid cells); for kitty and iTerm2 it is unverified.
+
+**Status — what is landed and what is not.** Everything in this contract is now in the
+tree and wired.
+
+- `src/graphics.ts` (1148 lines) — the pure library: detection, the three encoders, the
+  rasterizer, the quantiser.
+- `src/mapgfx.ts` (832 lines) — the pixel renderer for the agent map.
+- `src/config.ts` — `GraphicsSetting = "off" | "force" | "auto"`, `configGraphicsMode(value)`
+  and `readGraphicsConfig()` back the `graphics` key in `config.json`. The key is read
+  out-of-band (one narrow cast at the point of use) and is deliberately **not** a field of
+  the typed `InceptionConfig`; every malformed value degrades to `undefined` → `"auto"`.
+- **Precedence is env > config > auto**: `INCEPTION_GRAPHICS`, unless it resolves to
+  `"auto"`, decides; otherwise the config key; otherwise the startup probe.
+- **`configGraphicsMode` has a caller.** `readGraphicsConfig()` reads the raw value and
+  `resolveGraphicsMode()` in `src/tui.ts` runs it through `configGraphicsMode`, so the key
+  is live, not a landed-but-unwired surface.
+- **`src/tui.ts` is wired.** `probeGraphicsCapability()` runs at startup **before raw mode
+  and before the alternate screen is entered**, bounded by `GRAPHICS_PROBE_TIMEOUT_MS`
+  (120 ms) and finishing early once the DA1 and `CSI 16t` answers arrive. A non-TTY skips
+  it and writes no query bytes. The overlay is folded into the **single** frame write —
+  `(clearFirst ? ANSI.clear : "")` + `ANSI.home` + `ANSI.syncOn` + `body` + `overlay` +
+  `ANSI.syncOff` — re-encoded from `state.tick` on every frame; a render error is swallowed
+  and the overlay falls back to `""`, so the text frame always survives.
+- **Teardown needs nothing new.** The image lives in the alternate-screen text buffer and
+  the existing cleanup path removes it. **No DECSDM reset is emitted because nothing sets
+  mode 80** — no `ESC [ ? 80 h` appears anywhere in `src/` — and the overlay payload
+  contains no cursor or mode sequence of its own: one CUP, then the encoder's stream
+  (sixel `DCS … ST`, kitty `ESC _ G …` APC, iTerm2 `OSC 1337 … BEL`) and nothing else. It
+  is **never anchored on the last screen row**: the map content starts at frame row 3 and
+  its last row is at most `H - 3`, leaving the rule, the input line and the footer beneath.
+- **Known limits, honestly.** There is **no resize re-probe**: a resize changes columns and
+  rows, not the physical pixel size of a cell, so the cell stays whatever the `CSI 16t`
+  reply (or `DEFAULT_CELL`, 10 × 20, when it never answered) said. The overlay costs
+  roughly **20–30 ms per frame** at typical sizes because `encodeSixel` dominates — cheaper
+  than the text frame is not claimed. And it has **not been verified on real terminals**
+  across the sixel / kitty / iTerm2 matrix; the encoders are covered byte-level by unit
+  tests, not by end-to-end terminal runs.
+- **Tests.** Three files cover the feature: `test/graphics.test.ts` (77 tests),
+  `test/mapgfx.test.ts` (35) and `test/graphics-wire.test.ts` (21) — 133 in total, green,
+  with `bun run typecheck` clean. Two loose ends worth naming: `readGraphicsConfig` and
+  `currentGraphicsCap` have no test reference (the tests inject `configGraphics` and read
+  the cap back through `graphicsOverlayFor`), and no test isolates the
+  `width * height > MAX_PIXELS` branch inside the `dim`/`dims` guard.
+
+### src/mapgfx.ts
+
+The pixel renderer for the radial agent map. It is pure — no clock, no RNG, no I/O, no
+`process` — so the same state, size, cell and tick always produce the same string, and it
+**never throws**: every failure path returns `""` (or `null` from `renderMapRaster`).
+
+```ts
+export type UiState = ClientState;
+export interface MapOverlayOpts { protocol: GraphicsProtocol; cell?: { widthPx: number; heightPx: number }; tick?: number; }
+export interface MapPaneGeometry { row: number; col: number; width: number; height: number; } // 1-based row/col, size in cells
+export interface MapRasterResult { raster: RasterImage; geometry: MapPaneGeometry; nodes: RoundMapNode[]; cell: { widthPx: number; heightPx: number }; tick: number; }
+export function mapPaneGeometry(state: ClientState, width: number, height: number): MapPaneGeometry | null;
+export function renderMapOverlay(state: ClientState, width: number, height: number, opts: MapOverlayOpts): string;
+export function renderMapRaster(state: ClientState, width: number, height: number, opts?: { cell?: { widthPx: number; heightPx: number }; tick?: number }): MapRasterResult | null;
+export default renderMapOverlay;
+```
+
+- **Return contract.** `renderMapOverlay` returns exactly `ESC [ <row> ; <col> H` followed
+  by `encodeImage(raster, protocol)` — one CUP to the pane's top-left content cell, then
+  the encoder's complete stream. Nothing else: no trailing home, no reset, no newline. The
+  caller owns the cursor anchor.
+- **`renderMapRaster`** is the same computation *without* the encode: it applies the
+  identical gates and returns `null` wherever `renderMapOverlay` would return `""`.
+- **Gates** — each of these makes the overlay the empty string: a protocol that is not
+  `"sixel"`, `"kitty"` or `"iterm2"` (so `"none"` draws nothing); a geometry of `null`;
+  a pane narrower than `ROUND_MIN_W` (30) columns or shorter than `ROUND_MIN_H` (10) rows;
+  a pane larger than `MAX_PANE_CELLS` (15 000); no visible agents; more layer-0/1 agents
+  than the ring can seat (`roundSlotCap`); the character map itself falling back
+  (`fallback: true`); no nodes; a canvas larger than `MAX_CANVAS_PIXELS` (3 000 000); or a
+  raster whose dimensions disagree with the request. `MAX_CANVAS_PIXELS` is a **separate**
+  gate from `MAX_PANE_CELLS` — cells bound the request, pixels bound the allocation.
+- **Pixels.** The same picture the character map draws — TO's robot face, the ring of
+  faces, spokes, orbit dots, the dotted link paths and their travelling packet — painted
+  onto a `Canvas` with the shared rasterizer and then quantised to a fixed **16-entry**
+  palette before encoding (the palette is private; the encoder's cost is linear in its
+  size). The cell size is clamped to 4–64 px per side (`DEFAULT_CELL` 10 × 20), and
+  animation is phase-locked to `state.tick`.
+- **`__mapGfxInternals`** is a test-only escape hatch ("do not use them as API — they are
+  an implementation detail of this module"); it is not part of the contract above.
 
 ## Verification
 

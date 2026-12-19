@@ -509,7 +509,7 @@ describe("header, input and footer", () => {
 		expect(header).toContain("queued 2");
 		expect(header).toContain("agents 8");
 		expect(header).toContain("● connected");
-		// The brand mark is the pink ASCII cat face, not the old ◆ diamond.
+		// The brand mark is the ASCII cat face in the slate accent, not the old ◆ diamond.
 		expect(header.startsWith(` ${CAT_FACE_ONE_LINE} INCEPTION`)).toBe(true);
 		expect(header).not.toContain("◆");
 		// …and the face is drawn in one of the LOGO_PINK colours.
@@ -605,7 +605,7 @@ describe("header, input and footer", () => {
 		);
 		assertDims(info, 120, 40);
 		expect(plainText(info)).toContain("Connected to daemon — ready");
-		expect(info).toContain("\x1b[48;5;24m");
+		expect(info).toContain("\x1b[48;5;237m"); // muted info band (was 24)
 
 		const err = renderFrame(
 			mkState({ banner: { level: "error", text: "RPC failed: socket closed", ts: T0 } }),
@@ -614,7 +614,7 @@ describe("header, input and footer", () => {
 		);
 		assertDims(err, 80, 24);
 		expect(plainText(err)).toContain("RPC failed: socket closed");
-		expect(err).toContain("\x1b[48;5;88m");
+		expect(err).toContain("\x1b[48;5;95m"); // muted error band (was 88)
 
 		// banner still fits tiny sizes
 		const tiny = renderFrame(
@@ -632,7 +632,7 @@ describe("header, input and footer", () => {
 		expect(p).toContain("offline");
 		expect(p).toContain("DISCONNECTED");
 		expect(p).toContain("daemon unreachable");
-		expect(f).toContain("\x1b[48;5;52m");
+		expect(f).toContain("\x1b[48;5;95m"); // muted disconnected band (was 52)
 	});
 });
 
@@ -707,8 +707,9 @@ describe("conversation pane", () => {
 		expect(rawOf("↳ spawn_agent")).not.toContain(bar);
 		expect(rawOf("· Scout is now running.")).not.toContain(bar);
 		expect(rawOf("✕ tool web_search failed")).not.toContain(bar);
-		// the bar is colored by speaker: user 213, assistant 51, in 114, out 75
-		for (const c of [213, 51, 114, 75]) {
+		// the bar is colored by speaker: user 111, assistant 110, in 109, out 103
+		// (the one cool-slate accent ramp, brightest for the user)
+		for (const c of [111, 110, 109, 103]) {
 			expect(frame).toContain(`\x1b[38;5;${c}m`);
 		}
 	});
@@ -870,8 +871,8 @@ describe("image attachments", () => {
 		const f = renderFrame(two, 100, 20);
 		const raw = f.split("\n").find((l) => stripAnsi(l).includes("📎"))!;
 		expect(raw).toBeDefined();
-		// paperclip bold magenta, count bold white, names dim-ish gray, hint gray
-		expect(raw).toContain("\x1b[38;5;213m");
+		// paperclip bold user accent, count bold white, names dim-ish gray, hint gray
+		expect(raw).toContain("\x1b[38;5;111m");
 		expect(raw).toContain("\x1b[38;5;255m");
 		expect(raw).toContain("\x1b[38;5;245m");
 		expect(raw).toContain("\x1b[38;5;240m");
@@ -984,7 +985,7 @@ describe("user log entries with images", () => {
 		// the bar is the user speaker colour, the label is dim
 		const raw = f.split("\n").find((l) => stripAnsi(l).includes("🖼"))!;
 		expect(raw).toContain("\x1b[1m");
-		expect(raw).toContain("\x1b[38;5;213m");
+		expect(raw).toContain("\x1b[38;5;111m");
 		expect(raw).toContain("\x1b[2m");
 		expect(raw).toContain("\x1b[38;5;245m");
 	});
@@ -1174,14 +1175,15 @@ describe("context gauge", () => {
 		expect(contextUseOf({})).toBeNull();
 		expect(contextUseOf(null)).toBeNull();
 
-		// colour thresholds: <60 dim green, 60-79 yellow, >=80 red, >=95 bold red
-		expect(contextGaugeCodes(42)).toEqual(["\x1b[2m", "\x1b[38;5;114m"]);
-		expect(contextGaugeCodes(59)).toEqual(["\x1b[2m", "\x1b[38;5;114m"]);
-		expect(contextGaugeCodes(60)).toEqual(["\x1b[38;5;220m"]);
-		expect(contextGaugeCodes(79)).toEqual(["\x1b[38;5;220m"]);
-		expect(contextGaugeCodes(80)).toEqual(["\x1b[38;5;203m"]);
-		expect(contextGaugeCodes(94)).toEqual(["\x1b[38;5;203m"]);
-		expect(contextGaugeCodes(95)).toEqual(["\x1b[1m", "\x1b[38;5;203m"]);
+		// colour thresholds: <60 dim muted green (108), 60-79 muted amber-grey (180),
+		// >=80 muted red (167), >=95 bold muted red (167)
+		expect(contextGaugeCodes(42)).toEqual(["\x1b[2m", "\x1b[38;5;108m"]);
+		expect(contextGaugeCodes(59)).toEqual(["\x1b[2m", "\x1b[38;5;108m"]);
+		expect(contextGaugeCodes(60)).toEqual(["\x1b[38;5;180m"]);
+		expect(contextGaugeCodes(79)).toEqual(["\x1b[38;5;180m"]);
+		expect(contextGaugeCodes(80)).toEqual(["\x1b[38;5;167m"]);
+		expect(contextGaugeCodes(94)).toEqual(["\x1b[38;5;167m"]);
+		expect(contextGaugeCodes(95)).toEqual(["\x1b[1m", "\x1b[38;5;167m"]);
 
 		// the gauge string: label + 8-cell bar, then degrade to the bare label, then null
 		const full = stripAnsi(contextGauge({ contextTokens: 4200, contextLimit: 10000 }, 80)!);
@@ -1224,23 +1226,23 @@ describe("context gauge", () => {
 	});
 
 	test("the gauge colour follows the same rounded percentage as the text", () => {
-		// <60% -> dim green (114)
+		// <60% -> dim muted green (108)
 		const low = renderFrame(withCtx(4200), 120, 30);
 		expect(titleRaw(low)).toContain("\x1b[2m");
-		expect(titleRaw(low)).toContain("\x1b[38;5;114m");
-		// 60-79% -> yellow (220), and no dim on the gauge
+		expect(titleRaw(low)).toContain("\x1b[38;5;108m");
+		// 60-79% -> muted amber-grey (180), and no dim on the gauge
 		const mid = renderFrame(withCtx(6000), 120, 30);
 		expect(plainLines(mid)[1]!).toContain("ctx 60%");
-		expect(titleRaw(mid)).toContain("\x1b[38;5;220m");
-		// 80-94% -> red (203)
+		expect(titleRaw(mid)).toContain("\x1b[38;5;180m");
+		// 80-94% -> muted red (167)
 		const high = renderFrame(withCtx(8000), 120, 30);
 		expect(plainLines(high)[1]!).toContain("ctx 80%");
-		expect(titleRaw(high)).toContain("\x1b[38;5;203m");
-		// >=95% -> bold red
+		expect(titleRaw(high)).toContain("\x1b[38;5;167m");
+		// >=95% -> bold muted red
 		const hot = renderFrame(withCtx(9500), 120, 30);
 		expect(plainLines(hot)[1]!).toContain("ctx 95%");
 		expect(titleRaw(hot)).toContain("\x1b[1m");
-		expect(titleRaw(hot)).toContain("\x1b[38;5;203m");
+		expect(titleRaw(hot)).toContain("\x1b[38;5;167m");
 	});
 
 	test("no context data means no gauge at all (existing fixtures unchanged)", () => {
@@ -1458,10 +1460,13 @@ describe("agent map", () => {
 		// the canvas is not the row view
 		expect(map).not.toContain("├─");
 		expect(map).not.toContain("⇄");
-		// and it draws no RING: the old circle's diagonal cells never appear, and the
-		// only box-drawing glyph outside the robot faces is the horizontal star edge
+		// and it draws no RING: none of the old circle's ARC or JUNCTION glyphs
+		// appear outside the robot faces. The star's spokes are drawn per cell
+		// with the stroke that matches the line's local direction, so the four
+		// spoke strokes (─ │ ╱ ╲) ARE legitimate structure outside a face — the
+		// same set mapview.test.ts's strayRingCells() allows.
 		const withoutFaces = map.replace(/╭───╮|│o_o│|╰───╯/g, "");
-		for (const glyph of ["╱", "╲", "╭", "╮", "╰", "╯", "│"]) {
+		for (const glyph of ["╭", "╮", "╰", "╯", "┼", "┬", "┴", "├", "┤", "┌", "┐", "└", "┘"]) {
 			expect(withoutFaces).not.toContain(glyph);
 		}
 	});
@@ -1487,8 +1492,9 @@ describe("agent map", () => {
 	});
 
 	test("layer labels sit in the row map with the right layer colors", () => {
-		// 213 (L0), 51 (L1), 114 (L2), 220 (L3), 75 (L5+); L4 (141) has no visible agent
-		for (const c of [213, 51, 114, 220, 75]) {
+		// one slate ramp, brightest at the root: 255 (L0), 111 (L1), 110 (L2), 109 (L3),
+		// 60 (L5+); L4 (103) has no visible agent
+		for (const c of [255, 111, 110, 109, 60]) {
 			expect(rowFrame).toContain(`\x1b[38;5;${c}m`);
 		}
 	});
@@ -1843,10 +1849,11 @@ describe("round map canvas", () => {
 		// hidden agents are not on the map at all
 		expect(map).not.toContain("Relay");
 		expect(map).not.toContain("Renée");
-		// no RING outline: the old circle's diagonal cells are gone. The star layout
-		// draws horizontal `─` edges between the agents, which is expected.
+		// no RING outline: none of the old circle's ARC or JUNCTION glyphs survive.
+		// The star draws each spoke cell with the stroke that matches the line's
+		// local direction (─ │ ╱ ╲), which is expected.
 		const withoutFaces = map.replace(/╭───╮|│o_o│|╰───╯/g, "");
-		for (const glyph of ["╱", "╲", "╭", "╮", "╰", "╯", "│"]) {
+		for (const glyph of ["╭", "╮", "╰", "╯", "┼", "┬", "┴", "├", "┤", "┌", "┐", "└", "┘"]) {
 			expect(withoutFaces).not.toContain(glyph);
 		}
 		expect(map).toContain("─");
@@ -2457,15 +2464,15 @@ describe("logo constants", () => {
 		}
 	});
 
-	test("LOGO_PINK is a pink-cycle palette in the 256-colour cube", () => {
+	test("LOGO_PINK is a slate-ramp palette in the 256-colour cube", () => {
 		expect(LOGO_PINK.length).toBeGreaterThanOrEqual(2);
 		for (const c of LOGO_PINK) {
 			expect(Number.isInteger(c)).toBe(true);
 			expect(c).toBeGreaterThanOrEqual(16);
 			expect(c).toBeLessThanOrEqual(231);
 		}
-		// the resting colour (tick 0) is the layer-0 magenta
-		expect(LOGO_PINK[0]).toBe(213);
+		// the resting colour (tick 0) is the primary slate accent (110)
+		expect(LOGO_PINK[0]).toBe(110);
 	});
 });
 
@@ -2491,7 +2498,7 @@ describe("empty-transcript cat face", () => {
 		return paneRows(frame, width).filter((r) => r.includes(CAT_FACE_ONE_LINE));
 	}
 
-	test("the empty pane shows the pink cat face above the hint when it fits", () => {
+	test("the empty pane shows the cat face in the slate accent above the hint when it fits", () => {
 		const f = renderFrame(emptyState(), 120, 40);
 		assertDims(f, 120, 40);
 		// exactly one face in the conversation pane (the header mark is outside it)
@@ -2510,7 +2517,7 @@ describe("empty-transcript cat face", () => {
 		expect(hintRow).toBeGreaterThan(faceRow);
 	});
 
-	test("the splash face is pink: its raw line carries a LOGO_PINK foreground code", () => {
+	test("the splash face wears the slate accent: its raw line carries a LOGO_PINK foreground code", () => {
 		const f = renderFrame(emptyState(), 120, 40);
 		const paneW = Math.floor(120 * LEFT_FRACTION);
 		const raw = f
@@ -2585,7 +2592,7 @@ describe("empty-transcript cat face", () => {
 		const left = leftText(f, 80);
 		expect(left).toContain("No agent selected.");
 		expect(left).toContain("Press Tab to pick an agent on the map.");
-		// it is pink too
+		// it wears the accent too
 		const paneW = Math.floor(80 * LEFT_FRACTION);
 		const raw = f
 			.split("\n")
@@ -2650,7 +2657,7 @@ describe("empty-transcript cat face", () => {
 			.slice(1)
 			.find((l) => stripAnsi(l).slice(0, paneW).includes(CAT_FACE_ONE_LINE))!;
 		expect(splash0).toContain(`\x1b[38;5;${LOGO_PINK[0]}m${CAT_FACE_ONE_LINE}`);
-		// over 8 ticks the header mark walks all four pink colours
+		// over 8 ticks the header mark walks all four slate tones
 		const seen = new Set<number>();
 		for (const f of frames) {
 			const headerRaw = f.split("\n")[0]!;

@@ -1,5 +1,5 @@
 /**
- * The INCEPTION brand mark: a pink cat face, `≽^•⩊•^≼`.
+ * The INCEPTION brand mark: a cat face, `≽^•⩊•^≼`.
  *
  * Pure data — no I/O, no imports — so it can be rendered anywhere: the TUI
  * header brand mark, the empty-transcript splash, the no-agent-selected pane,
@@ -20,10 +20,12 @@
  * `plainWidth(CAT_FACE_ONE_LINE) === 7` exactly and the face occupies 7
  * terminal columns wherever it is drawn.
  *
- * The pink palette `LOGO_PINK` is a 256-colour cycle that reads as pink on a
- * dark terminal; `src/render.ts` walks it with `cycleColor(tick, LOGO_PINK)`
- * so the face pulses. Colours are picked by the caller — this module holds no
- * ANSI codes so it stays trivially importable and testable.
+ * The palette `LOGO_PINK` is a low-saturation cool-grey accent ramp that stays
+ * calm on a dark terminal; `src/render.ts` walks it with
+ * `cycleColor(tick, LOGO_PINK)` so the face breathes gently between two
+ * neighbouring tones instead of cycling hues. Colours are picked by the
+ * caller — this module holds no ANSI codes so it stays trivially importable
+ * and testable.
  */
 
 /**
@@ -60,10 +62,11 @@ export const CAT_FACE_SMALL_WIDTH = 7;
 export const CAT_FACE_SMALL_LINE_WIDTHS = [7];
 
 /**
- * The 256-colour pink cycle: magenta → pink → bright pink → hot pink.
+ * The accent ramp: four neighbouring tones of ONE cool slate family
+ * (135,175,255) → (135,175,215) → (135,175,175) → (135,135,175).
  *
- * All four read unmistakably as PINK on a dark terminal and step far enough
- * apart that the tick-driven cycle is visible without being garish. Index 0
- * (213, the layer-0 magenta) is the resting colour, so tick 0 is sane.
+ * They step just far enough apart that the tick-driven cycle is visible
+ * without ever flashing a different hue. Index 0 (110, the layer-2 slate) is
+ * the resting colour, so tick 0 is sane. Exported under its historical name.
  */
-export const LOGO_PINK = [213, 211, 219, 205];
+export const LOGO_PINK = [110, 111, 109, 103];

@@ -868,7 +868,9 @@ export function mapLinkCount(rows: MapRow[]): number {
 //     each deeper agent's supervisor (its nearest visible ancestor) to it. The
 //     hub fans out to its layer-1 agents and each of those fans out to its own
 //     children — a star / tree radiating from TO. Spokes are drawn with the
-//     box-drawing glyphs (─ │ ╱ ╲, kind "spoke": dim STRUCTURE) so they are
+//     box-drawing glyphs (─ │ ╱ ╲, kind "spoke": dim STRUCTURE), chosen CELL BY
+//     CELL from the line's local direction (so a diagonal is a run of ╱ ╲ and a
+//     straight stretch a run of ─ │), so they are
 //     visually distinct from communication traffic, which stays the dotted `·`
 //     with the animated `●` (kind "path" / "dot").
 //   - a spoke NEVER overwrites a face, a label, an orbit dot or a link path.
@@ -906,7 +908,10 @@ const ROBOT_H = 3; // rows
 const PATH = "·";
 /**
  * Spoke glyphs: the structure of the star (hub -> layer-1 -> layer-2 …). They
- * are the classic box-drawing strokes, picked from the spoke's direction.
+ * are the classic box-drawing strokes, picked PER CELL from the local direction
+ * of the line (see spokeArmDirection / spokeGlyphs) so a spoke is a straight
+ * stroke at ANY angle: ─ and │ on the axis-aligned stretches, ╱ and ╲ on the
+ * diagonals. No junction glyph is ever used — the vocabulary is these four.
  */
 const SPOKE_H = "─";
 const SPOKE_V = "│";
@@ -1184,17 +1189,84 @@ function facesApart(a: FaceSpot, b: FaceSpot): boolean {
 	return dx >= GAP_COLS || dy >= GAP_ROWS;
 }
 
-/** Glyph for a spoke whose overall direction is (dx, dy) columns/rows. */
-function spokeGlyph(dx: number, dy: number): string {
-	const adx = Math.abs(dx);
-	const ady = Math.abs(dy);
-	if (adx === 0 && ady === 0) return SPOKE_V;
-	// terminal cells are ~2:1, so compare columns against 2x the rows
-	const vx = adx;
-	const vy = ady * 2;
-	if (vx > vy * 1.4) return SPOKE_H;
-	if (vy > vx * 1.4) return SPOKE_V;
-	return dx * dy > 0 ? SPOKE_DOWN : SPOKE_UP;
+/**
+ * The local ARM DIRECTION of one spoke cell as (dx, dy): which way its stroke
+ * has to point (canvas y grows downward; 0 = no arm on that axis).
+ *
+ * The glyph of a spoke cell comes from the LOCAL direction of the line, not
+ * from the direction of the whole spoke, so a diagonal is a smooth run of ╱
+ * and ╲ in the right cells and a straight stretch is a run of ─ or │. A cell
+ * has at most two neighbours on the line, so at most two steps arrive at it:
+ *   - the cell keeps the arm glyph when both steps agree (a straight stretch);
+ *   - on a bend of the Bresenham staircase the two steps disagree and only one
+ *     of them can be drawn, so the DOMINANT step wins:
+ *       · a diagonal step beats a straight one: on the ~2:1 cell grid a
+ *         1-column 1-row step is already ~45°, so ╱ ╲ is the arm that actually
+ *         points at the neighbour while ─ or │ would point off the line;
+ *       · a horizontal step beats a vertical one, because ─ is drawn ~2:1 wide
+ *         and so reads as a shallower slope than a column of │ — the flatter
+ *         arm is the closer match for the local slope.
+ * No box-drawing junction glyph is ever emitted: the spoke vocabulary stays
+ * exactly {─ │ ╱ ╲}, so a spoke can never be mistaken for a face edge and the
+ * renderer/tests keep one structure set. A zero step (a 1-cell line, which has
+ * no neighbours at all) never reaches here from drawSpoke, but is mapped to │
+ * so the function is total.
+ */
+function spokeArmDirection(dx: number, dy: number): [number, number] {
+	if (dx !== 0 && dy !== 0) return [dx > 0 ? 1 : -1, dy > 0 ? 1 : -1];
+	if (dx !== 0) return [dx > 0 ? 1 : -1, 0];
+	return [0, dy === 0 ? 0 : dy > 0 ? 1 : -1];
+}
+
+/** The glyph for one arm direction: ─ horizontal, │ vertical, ╲ / ╱ diagonal. */
+function spokeArmGlyph(dx: number, dy: number): string {
+	if (dy === 0) return dx === 0 ? SPOKE_V : SPOKE_H;
+	if (dx === 0) return SPOKE_V;
+	return dx > 0 === dy > 0 ? SPOKE_DOWN : SPOKE_UP;
+}
+
+/**
+ * The glyph of every cell of a spoke, in the same order as `cells` (which must
+ * come from `lineCells`, endpoints included). One entry per cell.
+ *
+ * A cell's arm direction is the signed step into it plus the step out of it:
+ * the ENDPOINT therefore takes the direction of its only step (an arm that
+ * points along the line, never one that implies a continuation into the face
+ * box it stops at), a straight stretch adds up to the straight direction, and a
+ * bend is reduced to its dominant step by spokeArmDirection().
+ */
+function spokeGlyphs(cells: Array<[number, number]>): string[] {
+	const out: string[] = [];
+	const n = cells.length;
+	for (let i = 0; i < n; i++) {
+		const cur = cells[i]!;
+		const prev = i > 0 ? cells[i - 1]! : null;
+		const next = i + 1 < n ? cells[i + 1]! : null;
+		const dx = (next ? next[0] - cur[0] : 0) + (prev ? cur[0] - prev[0] : 0);
+		const dy = (next ? next[1] - cur[1] : 0) + (prev ? cur[1] - prev[1] : 0);
+		const [ax, ay] = spokeArmDirection(dx, dy);
+		out.push(spokeArmGlyph(ax, ay));
+	}
+	return out;
+}
+
+/**
+ * A spoke drawn as cells + per-cell glyphs, endpoints included: the `lineCells`
+ * geometry (unchanged Bresenham, 8-connected, no gaps) with the direction-aware
+ * glyphs of `spokeGlyphs`. Pure: no state, no clock, no disk. Exported so the
+ * angles of a spoke can be swept directly (structure check without rendering).
+ */
+export function lineGlyphs(
+	x0: number,
+	y0: number,
+	x1: number,
+	y1: number,
+): Array<{ x: number; y: number; glyph: string }> {
+	const cells = lineCells(x0, y0, x1, y1);
+	const glyphs = spokeGlyphs(cells);
+	const out: Array<{ x: number; y: number; glyph: string }> = [];
+	for (let i = 0; i < cells.length; i++) out.push({ x: cells[i]![0], y: cells[i]![1], glyph: glyphs[i]! });
+	return out;
 }
 
 /**
@@ -1662,10 +1734,13 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 	const drawSpoke = (from: RoundMapNode, to: RoundMapNode): void => {
 		const [fx, fy] = centreOf(from);
 		const [tx, ty] = centreOf(to);
-		const cells = lineCells(fx, fy, tx, ty);
-		if (cells.length < 2) return;
-		const glyph = spokeGlyph(tx - fx, ty - fy);
-		for (const [qx, qy] of cells) {
+		// One glyph PER CELL, from the line's local direction, so the spoke reads as
+		// a straight stroke at any angle (a diagonal is a run of ╱ and ╲, a
+		// straight stretch a run of ─ or │). The CELLS are the same Bresenham
+		// line as before — only the glyph written in each cell changed.
+		const path = lineGlyphs(fx, fy, tx, ty);
+		if (path.length < 2) return;
+		for (const { x: qx, y: qy, glyph } of path) {
 			if (inFace(qx, qy)) continue; // never over a robot face
 			if (kindAt(c, qx, qy) !== "") continue; // never over a dot or a spoke
 			put(c, qx, qy, glyph, "spoke", []);

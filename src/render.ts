@@ -102,12 +102,16 @@ const STREAM_CURSOR = "▍";
 /** Input cursor block. */
 const INPUT_CURSOR = "█";
 
-/** 256-color palette per agent layer: L0 magenta, L1 cyan, L2 green, L3 yellow, L4 purple, L5+ blue. */
-const LAYER_COLORS: readonly number[] = [213, 51, 114, 220, 141, 75];
+/**
+ * 256-color palette per agent layer: ONE cool slate ramp, brightest at the root,
+ * so layers read as depth instead of as a rainbow. L0 (TO) is the neutral
+ * near-white; L1..L5+ step down the same low-saturation blue-grey family.
+ */
+const LAYER_COLORS: readonly number[] = [255, 111, 110, 109, 103, 60];
 
 function layerColor(layer: number): number {
 	if (!Number.isFinite(layer) || layer < 0) return 245;
-	return LAYER_COLORS[Math.floor(layer)] ?? 75;
+	return LAYER_COLORS[Math.floor(layer)] ?? 60;
 }
 
 // ---------------------------------------------------------------------------
@@ -122,10 +126,10 @@ function layerColor(layer: number): number {
 // the literal-text assertions in the tests hold at every tick.
 // ---------------------------------------------------------------------------
 
-/** The `◆` brand mark: magenta → pink → bright pink → pink. */
-const BRAND_PULSE: readonly number[] = [213, 215, 219, 215];
+/** The `◆` brand mark: a gentle two-step swell inside the accent slate (one hue). */
+const BRAND_PULSE: readonly number[] = [110, 111, 111, 110];
 /** The `●` dot travelling along a link (round canvas and row view). */
-const DOT_PULSE: readonly number[] = [213, 215, 219, 215];
+const DOT_PULSE: readonly number[] = [110, 111, 111, 110];
 /** Ticks the streaming cursor stays drawn before it blinks dark for one frame. */
 const CURSOR_BLINK_PERIOD = 6;
 
@@ -143,8 +147,8 @@ const ORBIT_BLINK_ON = 3;
 // with src/mapview.ts's `orbitBlinkOn` / `BLINK_PERIOD` / `BLINK_ON_TICKS`,
 // which flips the orbit GLYPH bright/dim on the same schedule. Change them only
 // together with Map-View, or a dot will show the dim glyph in a bright colour.
-/** Colour of an orbit dot in its dim (off) phase: clearly darker than any layer hue. */
-const ORBIT_BLINK_OFF_COLOR = 238;
+/** Colour of an orbit dot in its dim (off) phase: a grey just below the layer ramp. */
+const ORBIT_BLINK_OFF_COLOR = 240;
 
 /** Stable 32-bit FNV-1a hash of a string (phase offsets for per-node animations). */
 function hashStr(s: string): number {
@@ -196,18 +200,19 @@ function breatheColor(tick: unknown, dim: number, bright: number, period = 8, of
 }
 
 /**
- * Status colour, animated by tick: a running agent keeps its steady green (its
- * glyph is already the spinner), queued and error breathe in intensity, and
- * idle / cancelled agents stay static.
+ * Status colour, animated by tick: a running agent keeps its steady muted green
+ * (its glyph is already the spinner), queued and error breathe inside their own
+ * narrow value range (muted amber-grey / muted red), and idle / cancelled agents
+ * stay static grey.
  */
 function statusColor(status: AgentStatus, tick?: number): number {
 	switch (status) {
 		case "running":
-			return 114;
+			return 108;
 		case "queued":
-			return breatheColor(tick, 220, 214, 8);
+			return breatheColor(tick, 144, 180, 8);
 		case "error":
-			return breatheColor(tick, 203, 196, 6);
+			return breatheColor(tick, 131, 167, 6);
 		case "cancelled":
 			return 244;
 		case "idle":
@@ -218,10 +223,10 @@ function statusColor(status: AgentStatus, tick?: number): number {
 
 /** Speaker accent colours (bar + label) per message type. */
 const SPEAKER_BAR: Record<"user" | "assistant" | "message_in" | "message_out", string[]> = {
-	user: [ANSI.bold, fg(213)],
-	assistant: [ANSI.bold, fg(51)],
-	message_in: [ANSI.bold, fg(114)],
-	message_out: [ANSI.bold, fg(75)],
+	user: [ANSI.bold, fg(111)],
+	assistant: [ANSI.bold, fg(110)],
+	message_in: [ANSI.bold, fg(109)],
+	message_out: [ANSI.bold, fg(103)],
 };
 
 /** Strip user/runtime text of control codes and ANSI escapes so it cannot corrupt the frame. */
@@ -359,19 +364,19 @@ function renderHeader(state: ClientState, W: number): string {
 	const total = Number.isFinite(slots.totalAgents) ? slots.totalAgents : Object.keys(agentsMap).length;
 	const tick = tickOf(state);
 	const full = max > 0 && running >= max;
-	const loadColor = full ? 203 : max > 0 && running / max >= 0.75 ? 220 : 114;
-	// Saturated pool: the slot counter shimmers red instead of sitting still.
-	const slotsColor = full ? breatheColor(tick, 203, 196, 6) : loadColor;
+	const loadColor = full ? 167 : max > 0 && running / max >= 0.75 ? 180 : 108;
+	// Saturated pool: the slot counter shimmers inside the muted error range.
+	const slotsColor = full ? breatheColor(tick, 131, 167, 6) : loadColor;
 
 	const segs: Seg[] = [
-		// The brand mark: a pink ASCII cat face, pulsing through LOGO_PINK.
+		// The brand mark: the ASCII cat face, pulsing through the accent ramp (LOGO_PINK).
 		{ text: " ", codes: [] },
 		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK))] },
 		{ text: " ", codes: [] },
 		{ text: "INCEPTION", codes: [ANSI.bold, fg(231)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "session ", codes: [fg(245)] },
-		{ text: sid, codes: [ANSI.bold, fg(75)] },
+		{ text: sid, codes: [ANSI.bold, fg(103)] },
 	];
 	const restSegs: Seg[] = [
 		{ text: " · ", codes: [fg(240)] },
@@ -379,26 +384,26 @@ function renderHeader(state: ClientState, W: number): string {
 		{ text: `${running}/${max}`, codes: [ANSI.bold, fg(slotsColor)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "queued ", codes: [fg(245)] },
-		{ text: `${queued}`, codes: queued > 0 ? [ANSI.bold, fg(220)] : [fg(242)] },
+		{ text: `${queued}`, codes: queued > 0 ? [ANSI.bold, fg(180)] : [fg(242)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "agents ", codes: [fg(245)] },
-		{ text: `${total}`, codes: [ANSI.bold, fg(51)] },
+		{ text: `${total}`, codes: [ANSI.bold, fg(110)] },
 		{ text: " ", codes: [] },
 	];
 	const titleSegs: Seg[] = title
 		? [{ text: " · ", codes: [fg(240)] }, { text: title, codes: [ANSI.bold, fg(255)] }]
 		: [];
 
-	// The connection dot breathes (green while linked, red when offline); the
+	// The connection dot breathes (muted green while linked, muted red when offline); the
 	// words stay static so the literal "● connected" assertion is untouched.
 	const connSegs: Seg[] = state.connected
 		? [
-				{ text: "●", codes: [ANSI.bold, fg(breatheColor(tick, 114, 120, 8))] },
-				{ text: " connected ", codes: [ANSI.bold, fg(114)] },
+				{ text: "●", codes: [ANSI.bold, fg(breatheColor(tick, 65, 108, 8))] },
+				{ text: " connected ", codes: [ANSI.bold, fg(108)] },
 			]
 		: [
-				{ text: "○", codes: [ANSI.bold, fg(breatheColor(tick, 203, 196, 6))] },
-				{ text: " offline ", codes: [ANSI.bold, fg(203)] },
+				{ text: "○", codes: [ANSI.bold, fg(breatheColor(tick, 131, 167, 6))] },
+				{ text: " offline ", codes: [ANSI.bold, fg(167)] },
 			];
 	const right = renderSegs(connSegs, base);
 	const rw = strWidth(right);
@@ -630,8 +635,8 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 				ts,
 				bar: SPEAKER_BAR.user,
 				firstPrefix: [
-					{ text: "❯ ", codes: [ANSI.bold, fg(213)] },
-					{ text: "YOU: ", codes: [ANSI.bold, fg(213)] },
+					{ text: "❯ ", codes: [ANSI.bold, fg(111)] },
+					{ text: "YOU: ", codes: [ANSI.bold, fg(111)] },
 				],
 				contIndent: 2,
 				text,
@@ -653,8 +658,8 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 				ts,
 				bar: SPEAKER_BAR.assistant,
 				firstPrefix: [
-					{ text: "● ", codes: [ANSI.bold, fg(51)] },
-					{ text: `${name}: `, codes: [ANSI.bold, fg(51)] },
+					{ text: "● ", codes: [ANSI.bold, fg(110)] },
+					{ text: `${name}: `, codes: [ANSI.bold, fg(110)] },
 				],
 				contIndent: 2,
 				text,
@@ -670,8 +675,8 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 				showTs,
 				ts,
 				firstPrefix: [
-					{ text: "⚙ ", codes: [ANSI.bold, fg(220)] },
-					{ text: name, codes: [ANSI.bold, fg(220)] },
+					{ text: "⚙ ", codes: [ANSI.bold, fg(180)] },
+					{ text: name, codes: [ANSI.bold, fg(180)] },
 					{ text: args ? " " : "", codes: [] },
 				],
 				contIndent: 2,
@@ -685,7 +690,7 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 		case "tool_result": {
 			const ok = entry.ok !== false;
 			const icon = ok ? "↳ " : "✗ ";
-			const iconCodes = ok ? [fg(114)] : [ANSI.bold, fg(203)];
+			const iconCodes = ok ? [fg(108)] : [ANSI.bold, fg(167)];
 			const nameRaw = entry.name ? truncatePlain(clean(entry.name), nameBudget(w)) + " " : "";
 			const prefix: Seg[] = [{ text: icon, codes: iconCodes }];
 			if (nameRaw) prefix.push({ text: nameRaw, codes: [fg(240)] });
@@ -717,10 +722,10 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 				w,
 				showTs,
 				ts,
-				firstPrefix: [{ text: "✕ ", codes: [ANSI.bold, fg(203)] }],
+				firstPrefix: [{ text: "✕ ", codes: [ANSI.bold, fg(167)] }],
 				contIndent: 2,
 				text,
-				textCodes: [ANSI.bold, fg(203)],
+				textCodes: [ANSI.bold, fg(167)],
 			});
 		case "message_in": {
 			const nm = truncatePlain(singleLine(entry.from ?? entry.name ?? "?") || "?", nameBudget(w));
@@ -730,8 +735,8 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 				ts,
 				bar: SPEAKER_BAR.message_in,
 				firstPrefix: [
-					{ text: "← ", codes: [ANSI.bold, fg(114)] },
-					{ text: `${nm}: `, codes: [ANSI.bold, fg(114)] },
+					{ text: "← ", codes: [ANSI.bold, fg(109)] },
+					{ text: `${nm}: `, codes: [ANSI.bold, fg(109)] },
 				],
 				contIndent: 2,
 				text,
@@ -746,8 +751,8 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 				ts,
 				bar: SPEAKER_BAR.message_out,
 				firstPrefix: [
-					{ text: "→ ", codes: [ANSI.bold, fg(75)] },
-					{ text: `${nm}: `, codes: [ANSI.bold, fg(75)] },
+					{ text: "→ ", codes: [ANSI.bold, fg(103)] },
+					{ text: `${nm}: `, codes: [ANSI.bold, fg(103)] },
 				],
 				contIndent: 2,
 				text,
@@ -785,7 +790,7 @@ function pendingLines(
 	// brightens with the tick. While dark the cell is simply omitted, so the line
 	// keeps its width (the caller pads with fitLine()).
 	const cursorOn = animPhase(tick, CURSOR_BLINK_PERIOD) !== CURSOR_BLINK_PERIOD - 1;
-	const cursorColor = cycleColor(tick, [213, 219]);
+	const cursorColor = cycleColor(tick, [110, 111, 111, 111]);
 	const reasoning = singleLine(pending.reasoning ?? "");
 	const content = cleanMultiline(pending.content ?? "");
 	if (!reasoning && !content.trim() && !running) return [];
@@ -823,7 +828,7 @@ function pendingLines(
 			const segs: Seg[] = [{ text: BAR, codes: SPEAKER_BAR.assistant }];
 			if (i === 0) {
 				segs.push({ text: " ".repeat(gutterW), codes: [] });
-				segs.push({ text: "● ", codes: [ANSI.bold, fg(51)] });
+				segs.push({ text: "● ", codes: [ANSI.bold, fg(110)] });
 			} else {
 				segs.push({ text: " ".repeat(gutterW + 2), codes: [] });
 			}
@@ -846,11 +851,11 @@ function pendingLines(
 }
 
 // ---------------------------------------------------------------------------
-// Empty-pane splash: the pink ASCII cat logo
+// Empty-pane splash: the ASCII cat logo in the slate accent
 // ---------------------------------------------------------------------------
 
 /**
- * The pink splash for an empty conversation pane: the cat face
+ * The accent-coloured splash for an empty conversation pane: the cat face
  * (`CAT_FACE_ONE_LINE`, 7 columns), centred in `w` columns and coloured
  * through the LOGO_PINK cycle so it pulses as the TUI ticks. `offset` shifts
  * the palette phase, which lets the face run out of step with the header mark.
@@ -923,15 +928,15 @@ export function contextUseOf(agent: unknown): ContextGauge | null {
 }
 
 /**
- * Gauge colour by fill level: < 60% dim green (114), 60-80% yellow (220),
- * >= 80% red (203), >= 95% bold red (203 + bold).
+ * Gauge colour by fill level: < 60% dim muted green (108), 60-80% muted
+ * amber-grey (180), >= 80% muted red (167), >= 95% bold muted red (167 + bold).
  */
 export function contextGaugeCodes(pct: number): string[] {
 	const p = Number.isFinite(pct) ? pct : 0;
-	if (p >= 95) return [ANSI.bold, fg(203)];
-	if (p >= 80) return [fg(203)];
-	if (p >= 60) return [fg(220)];
-	return [ANSI.dim, fg(114)];
+	if (p >= 95) return [ANSI.bold, fg(167)];
+	if (p >= 80) return [fg(167)];
+	if (p >= 60) return [fg(180)];
+	return [ANSI.dim, fg(108)];
 }
 
 /** Cells inside the `[███░░░░░]` context bar (the brackets add 2 columns). */
@@ -1011,9 +1016,9 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const off = Math.min(scrollOffset, maxOffset);
 
 	// ---- Title row
-	const collapsedFull = paint(" ⌄ details collapsed (Ctrl+T) ", [ANSI.bold, fg(220)]);
-	const collapsedMid = paint(" ⌄ collapsed (Ctrl+T) ", [fg(220)]);
-	const collapsedShort = paint(" ⌄ collapsed ", [fg(220)]);
+	const collapsedFull = paint(" ⌄ details collapsed (Ctrl+T) ", [ANSI.bold, fg(180)]);
+	const collapsedMid = paint(" ⌄ collapsed (Ctrl+T) ", [fg(180)]);
+	const collapsedShort = paint(" ⌄ collapsed ", [fg(180)]);
 	let title: string;
 	if (agent) {
 		const lc = layerColor(agent.layer);
@@ -1030,16 +1035,16 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		];
 		if ((agent.inboxCount ?? 0) > 0) {
 			// Unread mail breathes so it catches the eye without moving the text.
-			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(breatheColor(tick, 220, 214, 8))] });
+			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(breatheColor(tick, 144, 180, 8))] });
 		}
 		const left = renderSegs(segs);
 		const rights: string[] = [];
 		if (off > 0 && collapsed) {
-			rights.push(paint(` ↑ ${off} more · `, [ANSI.bold, fg(220)]) + collapsedShort);
+			rights.push(paint(` ↑ ${off} more · `, [ANSI.bold, fg(180)]) + collapsedShort);
 		}
 		if (off > 0) {
-			rights.push(paint(` ↑ ${off} more (PgDn) `, [ANSI.bold, fg(220)]));
-			rights.push(paint(` ↑ ${off} more `, [ANSI.bold, fg(220)]));
+			rights.push(paint(` ↑ ${off} more (PgDn) `, [ANSI.bold, fg(180)]));
+			rights.push(paint(` ↑ ${off} more `, [ANSI.bold, fg(180)]));
 		}
 		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
 		rights.push(paint(" (Tab: switch agent) ", [fg(240)]), paint(" (Tab ⇄) ", [fg(240)]));
@@ -1102,14 +1107,14 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		),
 	];
 	if (!agent) {
-		// No agent selected: the pink cat face above the hint when it fits.
+		// No agent selected: the cat face in the accent above the hint when it fits.
 		const text = placeholder("No agent selected.", "Press Tab to pick an agent on the map.");
 		const extra = 1 + text.length; // blank separator + the hint rows
 		const face = faceSplash(w, viewH, tick, extra, 2);
 		if (face) placeBlock([face, "", ...text]);
 		else view.push(...text);
 	} else if (allLines.length === 0) {
-		// Empty transcript: the same pink face as the header mark, above the hint.
+		// Empty transcript: the same accent face as the header mark, above the hint.
 		const text = placeholder(
 			"No transcript yet.",
 			`Type below and press Enter to message ${clean(agent.name)}.`,
@@ -1449,14 +1454,14 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 		} else if (c.text === " ") {
 			codes = [];
 		} else if (c.text === ROUND_DOT_GLYPH) {
-			// The travelling dot pulses magenta → pink → bright pink → pink.
+			// The travelling dot brightens one accent step per tick (same hue throughout).
 			codes = [ANSI.bold, fg(cycleColor(tick, DOT_PULSE))];
 		} else if (c.text === ROUND_PATH_GLYPH) {
 			// Ping along every dotted path: a two-cell bright front that slides one
 			// column per tick (offset by the row so the wave reads as movement).
 			// Plain text is unchanged, so the canvas geometry is untouched.
 			const wave = animPhase(tick, 8, -(c.col + row * 2));
-			codes = wave === 0 ? [ANSI.bold, fg(219)] : wave === 1 ? [ANSI.bold, fg(213)] : [fg(240)];
+			codes = wave === 0 ? [ANSI.bold, fg(110)] : wave === 1 ? [ANSI.bold, fg(109)] : [fg(240)];
 		} else if (ROUND_RING_GLYPHS.has(c.text)) {
 			codes = [fg(238)];
 		} else {
@@ -1509,10 +1514,10 @@ function mapSpanCodes(span: MapSpan, selected: boolean, tick = 0): string[] {
 		case "dot":
 			// The travelling `●` pulses; the `⇄` direction marker breathes more gently.
 			return span.text === "⇄"
-				? [ANSI.bold, fg(breatheColor(tick, 215, 221, 8))]
+				? [ANSI.bold, fg(breatheColor(tick, 109, 110, 8))]
 				: [ANSI.bold, fg(cycleColor(tick, DOT_PULSE))];
 		case "peer":
-			return [ANSI.bold, fg(215)];
+			return [ANSI.bold, fg(110)];
 		case "task":
 			return [fg(243), ANSI.italic];
 		case "sep":
@@ -1547,9 +1552,9 @@ function mapRowLine(row: MapRow, w: number, tick = 0): string {
 	if (selected && !alreadyMarked) {
 		const first = segs[0];
 		if (first && plainWidth(first.text) === 2 && first.text.trim() === "") {
-			segs[0] = { text: "▸ ", codes: [ANSI.bold, fg(213)] };
+			segs[0] = { text: "▸ ", codes: [ANSI.bold, fg(111)] };
 		} else {
-			segs.unshift({ text: "▸ ", codes: [ANSI.bold, fg(213)] });
+			segs.unshift({ text: "▸ ", codes: [ANSI.bold, fg(111)] });
 		}
 	}
 	return fitLine(renderSegs(segs, base), w);
@@ -1580,7 +1585,7 @@ function wireLine(msg: WireMessage, w: number, tick = 0, newest = false): string
 	if (showChips) segs.push({ text: `[L${fl}]`, codes: [fg(242)] });
 	segs.push({
 		text: " → ",
-		codes: newest ? [ANSI.bold, fg(cycleColor(tick, [215, 219, 215, 250]))] : [fg(244)],
+		codes: newest ? [ANSI.bold, fg(cycleColor(tick, [110, 111, 111, 110]))] : [fg(244)],
 	});
 	segs.push({ text: to, codes: [ANSI.bold, fg(layerColor(tl))] });
 	if (showChips) segs.push({ text: `[L${tl}]`, codes: [fg(242)] });
@@ -1687,7 +1692,7 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 		const linksN = links.length;
 		const rightText = `${agentsN} agent${agentsN === 1 ? "" : "s"} · ${linksN} link${linksN === 1 ? "" : "s"}`;
 		const mapTitle = fullscreen ? "AGENT MAP — full screen (Ctrl+A to exit)" : "AGENT MAP";
-		mapOut.push(sectionHeader(mapTitle, rightText, w, 51, tick));
+		mapOut.push(sectionHeader(mapTitle, rightText, w, 110, tick));
 		if (contentH > 0) {
 			// "No agents at all" is the only case that shows the placeholder; a session
 			// whose agents were all cancelled still renders the TO-only map.
@@ -1740,7 +1745,7 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 	// ---- ROUND TABLE (anchored to the bottom of the pane)
 	if (wireH >= 1) {
 		const count = wire.length > 0 ? `${wire.length} msg${wire.length === 1 ? "" : "s"}` : "empty";
-		wireOut.push(sectionHeader("ROUND TABLE", count, w, 114, tick));
+		wireOut.push(sectionHeader("ROUND TABLE", count, w, 109, tick));
 		const rows = Math.max(0, wireH - 1);
 		if (rows > 0) {
 			if (wire.length === 0) {
@@ -1866,8 +1871,8 @@ function wrapInputLines(raw: string, width: number): string[] {
  */
 export function renderInputLines(state: ClientState, W: number): string[] {
 	if (W <= 0) return [""];
-	const promptCodes = [ANSI.bold, fg(213)];
-	const cursorCodes = [ANSI.bold, state.connected ? fg(213) : fg(203)];
+	const promptCodes = [ANSI.bold, fg(111)];
+	const cursorCodes = [ANSI.bold, state.connected ? fg(111) : fg(167)];
 	const prompt = paint("> ", promptCodes);
 	const cursor = paint(INPUT_CURSOR, cursorCodes);
 	if (W === 1) return [fitLine(paint(">", promptCodes), W)];
@@ -1933,7 +1938,7 @@ function renderAttachmentsLine(state: ClientState, W: number): string | null {
 	else namesStr = truncatePlain(names, namesBudget, "…");
 	const segs: Seg[] = [
 		{ text: " ", codes: [] },
-		{ text: "📎 ", codes: [ANSI.bold, fg(213)] },
+		{ text: "📎 ", codes: [ANSI.bold, fg(111)] },
 		{ text: head, codes: [ANSI.bold, fg(255)] },
 		{ text: namesStr, codes: [fg(245)] },
 	];
@@ -1963,7 +1968,7 @@ function renderFooter(state: ClientState, W: number): string {
 	// Banner takes over the footer line when present (colored by level).
 	if (state.banner) {
 		const isErr = state.banner.level === "error";
-		const base = isErr ? bg(88) : bg(24);
+		const base = isErr ? bg(95) : bg(237);
 		const icon = isErr ? "✕" : "●";
 		const text = oneLine(clean(state.banner.text ?? ""), Math.max(1, W - 4));
 		const segs: Seg[] = [
@@ -1976,12 +1981,12 @@ function renderFooter(state: ClientState, W: number): string {
 	}
 
 	if (!state.connected) {
-		const base = bg(52);
+		const base = bg(95);
 		const segs: Seg[] = [
 			{ text: " ", codes: [] },
 			{ text: "○", codes: [ANSI.bold, fg(231)] },
 			{ text: " DISCONNECTED ", codes: [ANSI.bold, fg(231)] },
-			{ text: "· daemon unreachable — waiting for reconnect ", codes: [fg(224)] },
+			{ text: "· daemon unreachable — waiting for reconnect ", codes: [fg(252)] },
 		];
 		return fitLine(renderSegs(segs, base), W);
 	}
@@ -1999,7 +2004,7 @@ function renderFooter(state: ClientState, W: number): string {
 		{ text: "^C", codes: [ANSI.bold, fg(250)] },
 		{ text: " quit ", codes: [fg(242)] },
 	]);
-	const right = paint(" send → TO ", [ANSI.bold, fg(114)]);
+	const right = paint(" send → TO ", [ANSI.bold, fg(108)]);
 	return fitLine(twoSides(left, right, W, false), W);
 }
 
@@ -2048,7 +2053,7 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 	if (headerPlainW + rightW <= W) {
 		const pad = W - headerPlainW - rightW;
 		header = fullWidthLine(
-			[...headerLeft, { text: " ".repeat(pad), codes: [] }, { text: right, codes: [ANSI.bold, fg(51)] }],
+			[...headerLeft, { text: " ".repeat(pad), codes: [] }, { text: right, codes: [ANSI.bold, fg(110)] }],
 			bg(236),
 			W,
 		);
@@ -2058,7 +2063,7 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 				{ text: " ", codes: [] },
 				{ text: "◆", codes: [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))] },
 				{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
-				{ text: `${countText}`, codes: [ANSI.bold, fg(51)] },
+				{ text: `${countText}`, codes: [ANSI.bold, fg(110)] },
 			],
 			bg(236),
 			W,
@@ -2089,8 +2094,8 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 		const usageText = truncatePlain(clean(item.usage ?? `/${item.name}`), usageW);
 		const usagePadded = usageText + " ".repeat(Math.max(0, usageW - plainWidth(usageText)));
 		const segs: Seg[] = [
-			{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 213 : 240)] },
-			{ text: usagePadded, codes: [ANSI.bold, fg(isSel ? 231 : 51)] },
+			{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 111 : 240)] },
+			{ text: usagePadded, codes: [ANSI.bold, fg(isSel ? 231 : 110)] },
 		];
 		if (descW >= 8) {
 			const descText = truncatePlain(clean(item.description ?? ""), descW);

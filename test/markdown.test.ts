@@ -143,7 +143,7 @@ describe("markdown inline spans", () => {
 		expect(lineText(lines[0])).toBe("run foo(1, 2) now");
 		const codeSeg = lines[0].find((s) => s.text.includes("foo(1, 2)"));
 		expect(codeSeg).toBeDefined();
-		expect(codeSeg!.codes).toContain(fg(114));
+		expect(codeSeg!.codes).toContain(fg(109));
 	});
 
 	test("inline code is not inline-parsed inside", () => {
@@ -220,13 +220,13 @@ describe("markdown headings", () => {
 		expect(lineText(lines[0])).toBe("The Title");
 		const codes = lineCodes(lines[0]);
 		expect(codes).toContain(ANSI.bold);
-		expect(codes).toContain(fg(213));
+		expect(codes).toContain(fg(111));
 	});
 
 	test("h2 and h3+ use different colours", () => {
-		expect(lineCodes(markdownLines("## Two", 40)[0])).toContain(fg(75));
-		expect(lineCodes(markdownLines("### Three", 40)[0])).toContain(fg(114));
-		expect(lineCodes(markdownLines("###### Six", 40)[0])).toContain(fg(114));
+		expect(lineCodes(markdownLines("## Two", 40)[0])).toContain(fg(110));
+		expect(lineCodes(markdownLines("### Three", 40)[0])).toContain(fg(109));
+		expect(lineCodes(markdownLines("###### Six", 40)[0])).toContain(fg(109));
 	});
 
 	test("heading text may contain inline markup", () => {
@@ -577,7 +577,7 @@ describe("markdown passthrough blocks", () => {
 		const lines = markdownLines("Title\n=====", 40);
 		const codes = lineCodes(lines[0]);
 		expect(lineText(lines[0])).toBe("Title =====");
-		expect(codes).not.toContain(fg(213));
+		expect(codes).not.toContain(fg(111));
 	});
 });
 
@@ -603,7 +603,7 @@ describe("markdown unmatched markers degrade to literal text", () => {
 	test("unmatched backtick is literal", () => {
 		const lines = markdownLines("a stray ` tick", 40);
 		expect(lineText(lines[0])).toBe("a stray ` tick");
-		expect(lineCodes(lines[0])).not.toContain(fg(114));
+		expect(lineCodes(lines[0])).not.toContain(fg(109));
 	});
 
 	test("math-like stars stay literal", () => {
