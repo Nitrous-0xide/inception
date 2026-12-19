@@ -297,7 +297,7 @@ Layout (wide terminals):
 - **Right — agent map:** a star / hub-and-spoke tree. TO is the **hub** — a 5×3 robot face (`╭───╮` / `│o_o│` / `╰───╯`) at the centre — and every other visible agent sits on a ring whose radius grows with its depth (layer 1 = the inner ring of robot faces, layer 2 = the next ring, layer 3 = the next …), spread evenly by angle. Spokes (`─ │ ╱ ╲`, box-drawing, dim) run from the hub to each layer-1 face and from each supervisor to its deeper agents, so the map reads as a tree radiating from TO; they are drawn after the faces are stamped and then the faces are re-stamped on top, so a spoke never wins a cell. Layer-2+ agents are single-cell dots (`o` / `∘` / `•`) that sit still on their ring and **blink** — 3 ticks bright, 3 dim, each with its own phase. Each active link is a dotted `·` path with one animated `●`. Capacity is smaller than a full ring would be because the hub takes the middle (a 40×22 canvas fits the hub + 3 ring-1 faces, 67×22 fits 6, 120×34 fits 8). When the pane is too small or too crowded (width < 30, height < 10, no agents, only TO visible, more faces than the area-based slot cap `clamp(floor(w*(h-4)/220), 8, 20)`, faces that cannot keep 7 columns / 5 rows apart, or a link dot that cannot be placed) the map falls back to the hierarchical row view, where the link is drawn inline on its sender's row as a connector (`══●══⇄══`) with the peer's name and a message preview; there the selected row is highlighted and rows window to keep it visible. The map shows **live work only**: TO is always shown; every other agent appears only while its status is `running`, `queued` or `error`, plus the currently selected agent even while `idle`; `cancelled` agents (including dismissed ones) are always hidden — cancelled wins over selected — and links to hidden agents are dropped. The `◆ AGENT MAP` header counts only the visible agents and surviving links (`2 agents · 1 link`), while the top session header still counts every agent in the session (`slots.totalAgents`). `Ctrl+A` expands the map to the full body — the conversation pane, the divider and the round-table feed are hidden while it is on, and the map header reads `◆ AGENT MAP — full screen (Ctrl+A to exit)`.
 - **Right — round table (below the agent map):** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom.
 - **Bottom:** input line `> …█` that wraps across up to 4 lines (tail-windowed) instead of scrolling horizontally, key help (`send → TO`), or a colored banner for command results/errors (and a disconnected indicator if the daemon goes away). When images are queued with `/image`, a `📎 N attached: a.png, b.jpg  (Ctrl+U clears)` row is drawn directly above the input rule.
-- **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description. Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close. The list is capped at 12 rows (a header plus up to 11 commands) and windows with the selection, so at a typical terminal height a few of the older commands are scrolled out of view; the header shows which entry is selected (`3/14`).
+- **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description. Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close. The list is capped at 12 rows (a header plus up to 11 commands) and windows with the selection, so the later commands are scrolled out of view: at the full 12-row cap, 5 of the 16 registered commands are hidden at any time, and a short terminal hides more. The header shows which entry is selected and the number of commands in the list (`3/16`; the denominator is the filtered count, so typing `/c` narrows it to that subset).
 
 Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the map pane stacks above the conversation.
 
@@ -315,17 +315,43 @@ Type `/` to open the command palette (every command is in the list, filtered as 
 | `/paste` | attach the image on the OS clipboard to the next prompt (no arguments) — see [Image attachments](#image-attachments-in-chat) |
 | `/compact [name]` | summarise that agent's conversation history to free context (no name = TO) |
 | `/cleanup` | clear the round-table (wire) history for this session |
-| `/help` | list commands and keys in the banner |
+| `/help` | list commands and keys in the banner (one flattened, width-truncated footer line) |
 | `/cancel <name>` | cancel an agent (or interrupt TO's current run if you name TO) |
 | `/select <name>` | switch the conversation pane to that agent |
-| `/sessions` | list sessions in the banner (current one marked `*`) |
+| `/sessions` | list sessions in the banner (current one marked `*`) and record the picker state — the picker is not drawn in this release, see [Session tabs and the session picker](#session-tabs-and-the-session-picker) |
+| `/new [title]` | create a session (optional title) and attach this client to it |
+| `/version` | print `INCEPTION <version>` in the banner, locally (no daemon round-trip) |
 | `/quit` / `/exit` | exit the UI — daemon and agents keep running |
 
-`/help` prints `HELP_TEXT` in the banner: the command list (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact`) plus the key help (`Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach`).
+`/help` prints `HELP_TEXT` in the banner: the command list (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version`) plus the key help (`Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab`). `HELP_TEXT` is a hand-maintained literal, not generated from the command registry, so its order is the order shown above (not the palette order) and it omits `/exit`. The banner is a single footer line that is flattened and truncated at the terminal width, so the tail is cut off with `…` on a narrow terminal.
 
 Bare `/model` prints the active model and provider, then the active provider's model list taken from the `models.list` RPC: `model: <id> · provider: <name> · 42 models (live): <first 5 ids> … (+37 more)`. The source in the model list is `live`, `cache`, or `static` (an empty list renders as `0 models (<source>)` with no ids). If `models.list` fails, the banner keeps the model/provider line and instead shows the active route's base URL and its resolution source (e.g. `(config)`, `(no route)`, `(unknown)`), followed by `models unavailable: <error>`. `/model <id>` and `/model auto` switch the model, and `/models [provider]` still lists a provider's models explicitly.
 
 Unknown `/…` input is never sent as a prompt — it shows the error banner `Unknown command <cmd> — type / for the command list (message not sent)`.
+
+### Session tabs and the session picker
+
+`/new [title]` creates a session (the `session.create` RPC, with an optional title) and
+attaches this client to it — the visible success message is the banner `attached to session
+<id>`, and a failure is `new: <msg>`. `/version` prints `INCEPTION <version>` from the
+banner taken from the CLI's own version constant: it is local only, with no daemon
+round-trip and no failure path.
+
+`/sessions` still prints the session summary banner it always did, and now also sets up a
+session picker over the sessions it just listed — state and key handling, not a drawn
+overlay (see below): `Up`/`Down` move the selection (both wrap around at the ends), `Enter`
+attaches the client to the highlighted session, and `Esc` closes the picker without
+attaching. The row for the session you are attached to starts selected.
+
+`Ctrl+N` cycles to the **next** session tab (forward only — there is no previous-tab
+binding) and re-attaches to it; with fewer than two tabs it is a no-op.
+
+**Neither the picker nor a tab strip is drawn in this release.** `renderFrame` is
+unchanged, so the frame is byte-identical to v0.1.11 — for one session and for many. The
+tab list (`state.tabs`, filled by `/new`), the visibility rule (`sessionTabStripVisible`,
+true only with two or more tabs) and the picker state (`state.sessionPicker`) exist as
+plumbing with working key handling, but nothing paints them: the banner the command
+already printed is the only feedback you get, and there are no tab-strip rows.
 
 ### Image attachments in chat
 
@@ -380,8 +406,9 @@ Compaction keeps the most recent messages verbatim (`INCEPTION_CONTEXT_COMPACT_K
 | `PgUp` / `PgDn` | scroll the conversation transcript |
 | `Ctrl+T` | collapse/expand thinking and tool-call/tool-result detail to single compact lines |
 | `Ctrl+A` | toggle the full-screen agent map (the map takes the whole body; the conversation pane, the divider and the round-table feed are hidden while it is on) |
+| `Ctrl+N` | cycle to the next session tab (forward-only, and a no-op with fewer than two tabs) |
 | `Backspace` | delete a character |
-| `Esc` | clear input |
+| `Esc` | close the session picker if it is open; otherwise clear the input and the command palette; otherwise a second `Esc` within 600 ms interrupts TO's current run (`Esc Esc`) |
 | `Ctrl+U` | clear input (also drops the slash palette and any queued image attachments) |
 | `Ctrl+V` | paste an image from the clipboard (attaches it like `/image`; if the clipboard holds text instead, that text is typed into the prompt) |
 | `Ctrl+L` | force redraw |

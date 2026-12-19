@@ -435,10 +435,12 @@ format.ts). Layout:
 - Command palette (while the input starts with `/`): drawn directly above the input
   rule, only when `H >= 10`; its rows come out of the body budget. One header row plus at
   most 11 item rows — `paletteH = Math.min(1 + items.length, Math.max(2, Math.min(12,
-  H - chromeH - inputH - attachH - 2)))` — so with the 14 registered commands at least three
-  are always off-screen; the list windows with the selection
+  H - chromeH - inputH - attachH - 2)))` — so with the 16 registered commands the
+  list can never show them all: at the full 12-row cap 5 are hidden (and a shorter
+  terminal hides more); the list windows with the selection
   (`start = clamp(selected - floor(avail / 2), 0, items.length - avail)`). The header shows
-  the selected index and the true count (`3/14`).
+  the selected index (1-based) and the count in the list (`items.length` — `3/16` for the
+  unfiltered palette; the denominator is the FILTERED count).
 - Use sensible 256-color styling; reset at line ends. No `Date.now()` dependence for
   determinism except static formatting of timestamps already in entries.
 - Animation is colour-only except for the streaming cursor, and a pure function of
@@ -479,12 +481,13 @@ commands handled locally —
 lists up to 5 model ids from the active provider via `models.list`, then `… (+N more)`;
 `/model <id>` / `/model auto` switch the model), `/models [provider]`, `/providers`,
 `/image <path|clear>` (alias `/img`), `/cleanup`, `/help`, `/cancel <name>`,
-`/sessions`, `/select <name>`, `/quit`, `/exit`, `/paste` (attaches the OS clipboard
+`/sessions`, `/select <name>`, `/new [title]`, `/version`, `/quit`, `/exit`, `/paste` (attaches the OS clipboard
 image; takes no arguments), `/compact [name]` (summarise that agent's model-facing history;
 no name targets the session's root agent; never falls through to a prompt); other text →
 `client.call("session.prompt", { sessionId, text, images? })` (send `images` only when
 `state.attachments` is non-empty, so a plain prompt's params stay `{ sessionId, text }`);
-clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (clear input), Tab /
+clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (three tiers, below), Ctrl+N
+(cycle to the next session tab, forward only), Tab /
 Shift-Tab cycle the selected agent (tree order via `renderTreeRows`), Up/Down scroll the
 transcript `WHEEL_STEP_LINES` (3) lines per press, PgUp/PgDn scroll a page, Ctrl+A toggles
 `state.mapFullscreen` (full-screen map; see the render.ts contract above), Ctrl+T toggles
@@ -499,12 +502,54 @@ updates links (`LinkState`, pair key = sorted ids joined by `|`, TTL 12s pruned 
 loop), pending streams, and returns true when a redraw is needed. Catch RPC errors and show
 in `state.banner`.
 
-`HELP_TEXT` (shown by `/help`) lists `/image`, `/cleanup`, `/paste` and `/compact` in its
-(`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help
-/quit /paste /compact`) and its key line reads
-`Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map ·
-Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image ·
-Ctrl+C: detach`.
+`HELP_TEXT` is a hand-maintained literal of 424 characters: a short prefix
+(`Type / for commands (↑/↓ select · Tab complete · Enter run)`), the 15-token command chain and
+the key help, joined by ` · `. It gained `/new` and `/version` on the chain and two hints on the
+key tail. Both halves, verbatim:
+
+    /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version
+    Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab
+
+The literal is
+hand-maintained, NOT derived from `SLASH_COMMANDS`: its order is not the registry order and
+it omits `/exit`. It is shown as a single footer line — the banner takes over the footer row
+and is flattened (`oneLine`) and truncated to `W - 4`, so the tail is cut off with `…` at
+narrow widths.
+
+`Esc` is a three-tier ladder, checked in this order
+(`tui.ts` `case "esc"`, `ESC_INTERRUPT_WINDOW_MS` 600):
+
+1. **Session picker open** — `Esc` closes the picker (`sessionPickerEsc` → `null`) and
+   never interrupts. Nothing else happens on that press.
+2. **Input non-empty, or the command palette open** — `Esc` clears `state.input` and
+   `state.palette` and RE-ARMS the interrupt detector (`escState = { lastEscAt: null }`), so
+   the next `Esc` starts the window over rather than completing a pair.
+3. **Otherwise** — `escInterruptStep(escState, Date.now())` (600 ms window, window bound
+   inclusive): a second `Esc` inside the window calls `interruptToRun`, which sends
+   `agent.cancel` with `{ sessionId }` ONLY — no `target` — and the daemon defaults the
+   target to `"me"`, the session's root agent. The banner reads `interrupted TO (cancelled:
+   <ids>)` or `interrupted TO's current run`, and `interrupt: <error>` on failure.
+
+Session tabs are client-side only. `state.tabs` (`SessionTab[]`: `{ id, title? }`) is filled
+by `/new`; `withSessionTabs` sets it, `activeSessionTabId` reads it, and
+`sessionTabStripVisible` returns `state.tabs.length >= 2`. `Ctrl+N` calls
+`nextSessionTab(state, 1)` — forward only, and the helper returns `""` for fewer than two
+tabs so the key is a no-op — then re-attaches through the same path as `/new`.
+
+The `/sessions` picker is `state.sessionPicker` (`SessionPickerState`: `{ items, selected }`).
+`openSessionPicker` seeds `items` from the `session.list` rows (`{ id, title }`, `title`
+falling back to the id) and starts on the attached session's row (`cur >= 0 ? cur : 0`).
+`moveSessionPicker` shifts `selected` by a delta reduced modulo the item count, so it wraps
+in both directions; `sessionPickerEnter` returns the highlighted id (`""` when the list is
+empty) and `sessionPickerEsc` returns `null`. While the picker is open those helpers own the
+key loop: `Enter` reads the id, closes the picker and attaches through the same
+`attachSession` path as `/new`, `Up`/`Down` move the selection by −1 / +1, and `Esc` closes it.
+
+**No renderer consumes any of this yet.** `src/render.ts` is unchanged in this release: it
+reads neither `state.tabs` nor `state.sessionPicker`, so there is no tab-strip row and the
+picker paints nothing (so `chromeH` is untouched). A frame is byte-identical to the
+pre-tabs release with one session and with many — the banner printed by `/sessions` is the
+only visible feedback the picker gives.
 
 `/cleanup` → `client.call("wire.clear", { sessionId })`, expecting `{ ok, cleared }`;
 on success it resets the local round-table view (`state.wire = []`, `state.links = {}`)
@@ -669,6 +714,13 @@ and runs when `import.meta.main`. Methods to handle (delegate to runtime; wrap e
 paths) and may omit `text` for an image-only prompt — it forwards to
 `runtime.prompt(sessionId, text, params.images)`. `wire.clear` takes `{ sessionId }` and
 returns `{ ok, cleared }` from `runtime.clearWire`.
+
+`agent.cancel` takes `{ sessionId }` plus the target under any of `target`, `name`,
+`agentId`, `agent` or `id`, and now **defaults the target to `"me"`** (the session's root
+agent) when none of them is present — that is what lets `interruptToRun` send only
+`{ sessionId }`. An explicitly empty or blank target is still an error: `agent.cancel
+requires a 'target' parameter`. `params.subtree` is passed through as the third argument to
+`runtime.cancelAgent`.
 
 Forward runtime events via `server.broadcast(ev.event, ev.data, ev.sessionId)`.
 Write `getPaths().pidFile`; remove on stop. Auto-exit after 15 min with no connected
