@@ -3052,3 +3052,60 @@ describe("round map — dot names are not lost in tight rings", () => {
 		}
 	});
 });
+
+describe("round map — the hub label is always at hub.y + 3 (Render-Rewrite's anchor)", () => {
+	// Render-Rewrite colours a face label geometrically: the run on row
+	// `iconRow + 3` centred within 6 columns of `col + 2` belongs to that face.
+	// That anchor is only exact while the hub's label is ALWAYS on the row below
+	// its box — the code has an "above the box" fallback for a tight bottom, so
+	// this test locks the fact that the fallback never actually fires. If a
+	// future change makes it fire, this fails and Render-Rewrite must be told.
+	function hubAgents(n: number): AgentDef[] {
+		const out = [makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 })];
+		for (let i = 0; i < n; i++) {
+			out.push(
+				makeAgent({
+					id: `c${i}`,
+					name: `W${i}`,
+					layer: 1,
+					parentId: "r",
+					status: "running",
+					createdAt: 10 + i,
+				}),
+			);
+		}
+		return out;
+	}
+
+	test("for every size where the star draws, the hub label is on row hub.y + 3", () => {
+		let canvases = 0;
+		for (let width = 30; width <= 120; width += 2) {
+			for (let height = 10; height <= 34; height++) {
+				for (const n of [1, 2, 3, 4, 5]) {
+					const r = renderRoundMap({
+						width,
+						height,
+						tick: 0,
+						selectedAgentId: "r",
+						rootAgentId: "r",
+						showTask: true,
+						links: [],
+						agents: hubAgents(n),
+					});
+					if (r.fallback) continue;
+					canvases++;
+					const hub = r.nodes.find((x) => x.ring === 0)!;
+					expect(hub).toBeDefined();
+					// the label (at least the name "TO") is on the row under the box
+					expect(r.lines[hub.y + 3] ?? "").toContain("TO");
+					// and it is centred within the anchor reach of the hub's centre
+					const row = r.lines[hub.y + 3] ?? "";
+					const at = row.indexOf("TO");
+					expect(at).toBeGreaterThanOrEqual(0);
+					expect(Math.abs(at + 1 - (hub.x + 2))).toBeLessThanOrEqual(6);
+				}
+			}
+		}
+		expect(canvases).toBeGreaterThan(1000); // the sweep really ran
+	});
+});
