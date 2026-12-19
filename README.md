@@ -25,7 +25,7 @@ INCEPTION runs a live family tree of LLM agents that work in parallel on your ma
 
 - **The daemon** (`src/daemon.ts`) owns all runtime state: agents, sessions, the global concurrency cap, provider selection, persistence, and LLM calls. It exposes newline-delimited JSON RPC over a **Unix socket** on POSIX (`$INCEPTION_HOME/daemon.sock`) or a **loopback TCP listener with a random auth token** on Windows; both write a discovery file `$INCEPTION_HOME/daemon.json` (mode 0600; `INCEPTION_TRANSPORT=tcp` forces TCP on POSIX). Runtime events (`agent.update`, `agent.log`, `agent.delta`, `message`, `slots`, …) are broadcast to every connected client.
 - **CLI / TUI** (`src/cli.ts`, `src/tui.ts`, `src/render.ts`) is a thin client. It auto-starts the daemon when needed, then attaches over the discovered endpoint. Closing the UI (`Ctrl+C`, `/quit`) only detaches — agents keep running, messages keep flowing, and results are persisted.
-- **Persistence** (`src/store.ts`) atomically writes each session (agents, transcripts, inboxes, wire traffic) to `$INCEPTION_HOME/sessions/<id>.json`. On daemon restart, sessions are reloaded; agents that were running/queued are restored as idle.
+- **Persistence** (`src/store.ts`) atomically writes each session (agents, transcripts, inboxes, wire traffic) to `$INCEPTION_HOME/sessions/<id>.json`. The root transcript is complete, but a **cancelled** non-root agent keeps only a bounded tail on disk (its last 20 log entries and ~8 messages) — a cancelled agent can never run again. On daemon restart, sessions are reloaded; agents that were running/queued are restored as idle.
 - **Idle lifecycle:** the daemon exits on its own after 15 minutes with no connected clients and no running or queued agents.
 
 Source layout:
@@ -387,7 +387,7 @@ Compaction keeps the most recent messages verbatim (`INCEPTION_CONTEXT_COMPACT_K
 | `Ctrl+L` | force redraw |
 | `Ctrl+C` | detach/exit (agents keep running) |
 
-Bracketed paste is supported, and a paste that is exactly one existing image path is attached instead of typed (see [Image attachments](#image-attachments-in-chat)). The TUI redraws at ~10 fps and every animation is a pure function of `state.tick` — the cat face and the `◆` section marks pulse, `● connected` / `○ offline` breathe, a saturated slots counter shimmers, queued/error statuses breathe, the map's deepest dots blink (3 ticks on / 3 off, per-agent phase) while a link's `●` pulses and a ping travels along the dotted path, the `⇄` marker breathes, the newest round-table row shimmers and the streaming cursor `▍` blinks off for one frame in six. Resize is handled cleanly.
+Bracketed paste is supported, and a paste that is exactly one existing image path is attached instead of typed (see [Image attachments](#image-attachments-in-chat)). The TUI redraws the text frame at ~10 fps (`TICK_MS` 100 ms) and every animation is a pure function of `state.tick` — the cat face and the `◆` section marks pulse, `● connected` / `○ offline` breathe, a saturated slots counter shimmers, queued/error statuses breathe, the map's deepest dots blink (3 ticks on / 3 off, per-agent phase) while a link's `●` pulses and a ping travels along the dotted path, the `⇄` marker breathes, the newest round-table row shimmers and the streaming cursor `▍` blinks off for one frame in six. Resize is handled cleanly.
 
 ### Terminal graphics (pixel agent map)
 
@@ -397,7 +397,10 @@ ring of faces, the spokes, the blinking orbit dots, the dotted link paths with t
 travelling packet) is rasterised and drawn over the map pane as a **sixel**, **kitty
 graphics** or **iTerm2 inline image**. The text frame is still written underneath — text
 written over an image erases its pixels, so the overlay is emitted last, inside the same
-synchronised-output write, and re-encoded on every frame from `state.tick`.
+synchronised-output write. The image is **encoded at most once per 250 ms**
+(`OVERLAY_MIN_REFRESH_MS`, ~4 fps) and the previous payload is re-sent unchanged in
+between, while the text frame keeps its 100 ms tick; so the picture may lag the text by up
+to ~250 ms, by design.
 
 Nothing needs configuring when your terminal advertises the capability: at startup, before
 the alternate screen is entered, the TUI sends one capability probe (DA1 plus a cell-size
@@ -440,10 +443,14 @@ to 4–64 px (10 × 20 px is used when the cell-size query never answered). Colo
 snapped to a fixed 16-entry palette (cool greys, one accent, one hue per layer) so a
 frame stays cheap to encode.
 
-**Cost and confidence.** The overlay is re-encoded on every frame, and at typical
-sizes that is currently about **20–30 ms per frame** — noticeable against the TUI's ~10 fps
-redraw but not a freeze. It is batched into the same synchronised write as the text frame,
-so a slow encode never tears the frame. The three encoders are covered by unit tests
+**Cost and confidence.** Encoding the overlay is the most expensive thing a frame does
+(up to ~270 ms on a big session), so it is throttled to at most one encode per 250 ms
+rather than one per tick — about **3× fewer encodes**. Measured overlay-encode CPU in a
+1.2 s window at 160x45: idle 109 ms → 46 ms, animated 468 ms → 235 ms; encodes per 1.2 s:
+14 → 4 idle, 11 → 4 animated. There is **no change in bytes written** — the frame is still
+written on every tick, because the tick-driven animations change the body; the win is CPU
+in the encoder. It is batched into the same synchronised write as the text frame, so a
+slow encode never tears the frame. The three encoders are covered by unit tests
 (byte-level, no terminal needed) but the feature has **not been verified on real terminals
 across the matrix** — treat it as new, and set `graphics: "off"` (or
 `INCEPTION_GRAPHICS=0`) if your terminal shows stray escape output.
@@ -460,6 +467,7 @@ daemon.log             daemon stdout/stderr (startup + runtime errors)
 config.json            maxAgents, provider/model selection, custom providers, maxSteps, defaultCwd (mode 0600)
 models-cache.json      cached model lists per provider from live auto-detection
 sessions/<id>.json     persisted sessions: agent defs, transcripts, inboxes, wire traffic
+                       (cancelled non-root agents keep only a bounded tail: last 20 log entries, ~8 messages; the root transcript is complete)
 prompts/to.md          TO role prompt (layer 0)
 prompts/layer1.md      layer 1 role prompt
 prompts/layer.md       layer ≥2 role prompt
@@ -469,6 +477,12 @@ tools/<slug>.sh|.py|.js|.ps1  custom tool script
 ```
 
 Session IDs look like `s<hex>`; agent IDs look like `A01`, `A02`, … (TO is the session's root agent).
+
+**How often the session file is written.** Writes are debounced (~250 ms) and an
+identical payload is not rewritten. A large session (over 4 MiB) is throttled to at most one
+write per 15 s, but pending data is always flushed after at most 30 s, and `flush()`/shutdown
+writes immediately. A write goes to a temp file that is renamed over the target (tmp + rename),
+so a crash normally leaves the previous complete file rather than a half-written one.
 
 ---
 

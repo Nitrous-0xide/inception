@@ -102,11 +102,11 @@ with an existing file).
 
 ### M9. TUI resize/raw-mode on Windows terminals — `src/tui.ts:1195, 1180-1181, 895-908`
 The TUI relies on `stdout.on("resize", onResize)`; on Windows this depends on Bun emulating resize events for conhost,
-which is not guaranteed (Windows has no SIGWINCH). `termSize()` (`src/tui.ts:905-908`) re-reads `stdout.columns/rows` on
-every redraw and the 250 ms interval timer redraws anyway, so a width change is picked up within one tick **if** Bun
-updates `columns/rows`; verify. `stdin.setRawMode(true)` on Windows is Bun's console raw mode; verify arrow keys/Esc
-work in both Windows Terminal and legacy conhost (if raw mode is unavailable, the TUI silently degrades to line input
-and is unusable).
+which is not guaranteed (Windows has no SIGWINCH). `termSize()` re-reads `stdout.columns/rows` on every redraw, and the
+redraw timer runs every `TICK_MS` (100 ms) and checks the size on every tick — before any frame-diff skip — so a width
+change is picked up within one tick **if** Bun updates `columns/rows`; verify. `stdin.setRawMode(true)` on Windows is
+Bun's console raw mode; verify arrow keys/Esc work in both Windows Terminal and legacy conhost (if raw mode is
+unavailable, the TUI silently degrades to line input and is unusable).
 **Fix:** track last `{width,height}` and call `redraw(true)` from the timer when `termSize()` changes (resize-event
 independent); verify `setRawMode` on Bun/Windows and, if needed, fail with a clear message or document Windows Terminal
 requirement; `stdin.on("data")` + `stdout.on("resize")` work only when stdin is a TTY.

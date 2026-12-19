@@ -124,22 +124,104 @@ already-prepared URLs, so base64 never reaches a snapshot or an event.
 ```ts
 export interface PersistedAgent { def: AgentDef; messages: LlmMessage[]; log: LogEntry[]; inbox: InboxMessage[]; initialDone?: boolean; }
 export interface PersistedSession { version: 1; session: SessionDef; agents: PersistedAgent[]; wire: WireMessage[]; }
+export interface StoreOptions {
+  persist?: boolean;
+  debounceMs?: number;           // quiet period after the last schedule (default 250)
+  maxWaitMs?: number;            // hard cap on how long pending data may wait (default 30 000)
+  minWriteIntervalMs?: number;   // per-session write spacing, only above throttleAboveBytes (default 0 = off)
+  throttleAboveBytes?: number;   // size gate for minWriteIntervalMs (default 4 MiB)
+}
 export class Store {
-  constructor(opts?: { persist?: boolean; debounceMs?: number });
+  constructor(opts?: StoreOptions);
   listSessionIds(): string[];
   loadSession(id: string): PersistedSession | null;
   loadAll(): PersistedSession[];
   saveSession(session: PersistedSession): void;      // debounced atomic write
-  saveSessionNow(session: PersistedSession): void;   // immediate atomic write
-  flush(): Promise<void>;
+  scheduleSession(id: string, provider: () => PersistedSession | null | undefined): void;  // debounced; payload produced lazily AT WRITE TIME
+  saveSessionNow(session: PersistedSession): void;   // immediate atomic write (bypasses the pacing knobs)
+  flush(): Promise<void>;                            // write everything pending now (bypasses the pacing knobs)
   deleteSession(id: string): void;
+  stats(): { writes: number; skips: number; deferred: number };  // deterministic tallies
 }
 ```
+
+The interfaces are unchanged by the persistence tuning (no type break), but for a cancelled
+non-root agent `messages` / `log` hold only the bounded tail described under
+"Persisted-payload trim" below.
 
 Uses `getPaths()` dynamically (so `INCEPTION_HOME` override works). Writes
 `<sessionsDir>/<id>.json` atomically (tmp + rename, mkdir -p). Debounce ~250ms per
 session. Corrupt files are ignored by `loadSession`/`loadAll`. No-op when
 `persist:false`. Validate session ids (no path traversal).
+
+**Write pacing.** All knobs default to the historical behaviour (a plain trailing-edge
+debounce, no throttling), so small/test sessions are paced exactly as before:
+
+- `debounceMs` (default 250) — quiet period after the last schedule before a write.
+- `maxWaitMs` (default 30 000) — hard cap: pending data is written at the latest
+  `firstAt + maxWaitMs` after the FIRST un-written schedule, so a caller that re-schedules
+  faster than the debounce (an agent logging on every turn) can never starve the write.
+  The cap WINS over both the debounce and `minWriteIntervalMs`.
+- `minWriteIntervalMs` (default 0 = off) — minimum spacing between two writes of the SAME
+  session id, measured from the end of the last successful write. It is consulted only when
+  that session's last payload was at least `throttleAboveBytes` (default 4 MiB) bytes and a
+  payload of unknown size is never throttled, so enabling the throttle is a no-op for
+  test-sized data. The gate reads the size recorded for the PREVIOUS payload (the
+  fingerprint), never the new one, and the pacing decision is taken BEFORE the payload is
+  produced — so a deferred tick costs no `JSON.stringify` at all: the lazy
+  `scheduleSession` provider simply runs later, when the re-armed timer fires (and if it
+  then yields nothing, e.g. the session was deleted, the write is a no-op). Only the first
+  write past the threshold serializes once before it can be deferred.
+
+`saveSessionNow()` and `flush()` are immediate escape hatches that bypass the pacing knobs.
+`scheduleSession(id, provider)` stores only a closure: the payload is produced at WRITE time,
+so hot callers can schedule on every mutation without paying for a serialize the debounce
+would have coalesced away. `InceptionRuntime` builds its store with
+`minWriteIntervalMs: PERSIST_MIN_INTERVAL_MS` (15 000) and `maxWaitMs: PERSIST_MAX_WAIT_MS`
+(30 000), leaving the 250 ms debounce and the 4 MiB gate at their defaults.
+
+**Identical-payload skip.** After a successful write the store remembers the payload's UTF-8
+BYTE length + hash, and a later write whose bytes are identical is skipped — but ONLY when
+the file on disk still provably holds that payload (the same byte size AND the same content
+witness), so a vanished, truncated, torn or externally replaced file IS rewritten. The
+witness (`witnessWindows`, `WITNESS_BYTES` 16 KiB per window) hashes the RAW bytes of the
+head, the midpoint and the tail (overlapping windows merged). It is a pure function of the
+byte length, so writer and reader sample exactly the same ranges, and because both hash
+bytes (never decoded text) a multi-byte character straddling a window edge cannot make them
+disagree. A payload of <= 3 * `WITNESS_BYTES` (48 KiB) is tiled in full, so every tamper is
+caught; longer payloads are SAMPLED, and a same-size replacement that differs only inside an
+unsampled region is NOT detected — it heals on the next payload change (the payload hash
+then differs and a full write happens). Only the sampled windows are read, through one fd,
+never the whole file (3 preads of 16 KiB instead of a 150–650 ms full read on a 300 MB
+session). `mtime` is deliberately NOT consulted (a parked or rewound mtime is legal) and
+neither is `ino`. The fingerprint is recorded only AFTER the atomic write returns; a write
+error clears it, and `deleteSession()` cancels the pending timer and clears it too.
+`stats()` returns the deterministic `{ writes, skips, deferred }` tallies — tests assert on
+those rather than on mtime, since a skipped identical payload legitimately leaves the file
+(and its mtime) untouched. A skip still advances the pacing clock (`lastWriteAt`) and counts
+in `stats().skips`, never in `writes`.
+
+**Persisted-payload trim (`serializeSession`, `src/runtime.ts`).** The serializer trims ONLY
+agents that are gone for good: a non-root agent whose `def.status === "cancelled"`
+(`src/runtime.ts:1116-1125`). Its `log` is sliced to the last `PERSIST_TERMINAL_LOG_ENTRIES`
+(20) entries and its `messages` to a TAIL of ~`PERSIST_TERMINAL_MESSAGES` (8) via
+`computeTailStart(messages, PERSIST_TERMINAL_MESSAGES)` — the same alignment the compaction
+path uses: the tail never opens on an orphan `tool` message (a `tool` result, or an assistant
+message carrying `tool_calls`, walks the start back until the boundary is safe), so a reload
+can never begin mid tool-call. When the walk finds no safe boundary it returns 0 and the whole
+message list is kept — the trim is a no-op and never drops everything. Both constants live
+next to the other runtime limits (`src/runtime.ts:141-142`), beside
+`PERSIST_MIN_INTERVAL_MS` (15 000) and `PERSIST_MAX_WAIT_MS` (30 000), the two pacing knobs
+the runtime passes to its `Store`. NOT trimmed: the session ROOT (the `a.def.id !== rootId`
+term — the root's log/transcript is the one the user reads) and `idle` / `error` /
+`running` / `queued` agents. `error` is kept because `requestRun` can put an error agent back
+to idle and re-run it, while a `cancelled` agent is a dead end (`requestRun` returns early on
+`status === "cancelled"`). In-memory state is untouched — the trim lives in the SERIALIZER,
+so it only affects what is written to disk; `inbox` and `wire` are not touched by this path.
+Measured on a 346 MB session: persisted payload 323.4 → 220.1 MB (−31.8 %) and
+`JSON.stringify` 1160.9 → 642.0 ms (−44.7 %); with the pacing enabled at a 250 ms save
+interval, writes drop 10.04 → 2.65 per minute and the `writeNow` duty cycle
+95.8 % → 4.7 %.
 
 ### src/library.ts + src/prompts.ts
 
@@ -367,6 +449,17 @@ format.ts). Layout:
   `ORBIT_BLINK_ON` 3), a link's `●` pulse (`DOT_PULSE`) with a ping travelling along the
   dotted path, a breathing `⇄`, a shimmering newest round-table row, and the streaming
   cursor `▍` drawn dark for one frame in `CURSOR_BLINK_PERIOD` (6).
+- **Per-entry render memo.** `entryLines()` is a pure function of (the entry's fields, `w`,
+  `showTs`, `collapsed`), so the wraps it produces are memoised: a `WeakMap` keyed by the
+  entry OBJECT (so the cache dies with the state and cannot leak between tests) holding up
+  to `ENTRY_LINES_VARIANTS` (4) renders per entry, one per `(w, showTs, collapsed)` shape.
+  Object identity is only the bucket — correctness comes from re-validating **every** field
+  the renderer reads (`type ts text name args ok from to images`, images compared element by
+  element against a shallow copy) on each call, so an entry mutated in place simply misses
+  and is re-rendered; the memo can never serve a stale line, and a miss is byte-identical
+  to the old path. `renderFrame` still runs on every tick; without the memo the same 271
+  entries were re-wrapped 10 times a second. Measured at 271 log entries / 160x45:
+  conversation-pane work in `renderFrame` 18.58 ms → 0.07 ms.
 
 ### src/tui.ts
 
@@ -378,8 +471,10 @@ export function applyEvent(state: ClientState, ev: { event: string; sessionId?: 
 ```
 
 Implements the interactive terminal UI: raw mode stdin, alternate screen, hide cursor,
-`renderFrame` redraw at ~10fps (animation `tick`), resize handling, clean restore on
-exit. Keyboard: printable chars → input; Enter sends: `/` commands handled locally —
+`renderFrame` redraw at ~10fps (animation `tick`, `TICK_MS` 100; the graphics overlay is
+encoded at most once per `OVERLAY_MIN_REFRESH_MS` 250 — see "Terminal graphics"), resize
+handling, clean restore on exit. Keyboard: printable chars → input; Enter sends: `/`
+commands handled locally —
 `/maxagents [N]`, `/model [id|auto]` (bare `/model` shows the active provider/model and
 lists up to 5 model ids from the active provider via `models.list`, then `… (+N more)`;
 `/model <id>` / `/model auto` switch the model), `/models [provider]`, `/providers`,
@@ -518,6 +613,19 @@ family (anthropic/claude 200k, gemini/google 1M, deepseek 65536, qwen/dashscope 
 `contextLimit` and `contextPercent` (rounded to 0.1%) through an intersection cast —
 `AgentSnapshot` in `src/types.ts` is NOT widened, so consumers read them as optional fields
 (the same fields the TUI's title-row gauge reads, see the render.ts contract above).
+
+`estimateTokensMemo(messages, extraText?)` is the memoised variant used by the snapshot hot
+path (`snapshotAgent`): a module-level `WeakMap` keyed on the messages ARRAY, validated on
+the length plus the identity of the first and last element — so a `push` is always a miss
+and a compaction swap (a NEW array) is a clean miss — and bypassed when a non-empty
+`extraText` is passed (the key would have to include it). `estimateTokens` itself is
+unchanged and still exported, and `estimateTokensMemoStats()` exposes `{ hits, misses }` for
+tests. The soundness rule — a message object inside `agent.messages` is never mutated after
+it is pushed — is a source-comment invariant, NOT enforced by the types: a mid-array
+in-place edit is undetected, so a producer that mutates in place must call `estimateTokens`
+directly. Attach cost drops ~110 ms → ~2 ms warm with numerically identical snapshots
+(`contextLimitForAgent()` is computed once per attach instead of once per agent, and the
+token estimate is memoised).
 
 In the TUI, `/compact [name]` calls `agent.compact` with `{ sessionId, agent: arg }` when a
 name is given and `{ sessionId }` otherwise, then shows the info banner
@@ -733,7 +841,11 @@ moves to the next band, and **the last band is never followed by a `-`** (a trai
 would leave the terminal's sixel cursor 6 px below the image); the last used column of
 each run is trimmed, zeros between painted columns are kept, runs of ≥4 identical chars
 are run-length compressed as `!Pn<char>`, and an image with no pixels still yields a
-valid minimal sequence. `encodeKitty` writes `ESC _ G a=T,f=24,s=<w>,v=<h>,m=<0|1>;<b64>
+valid minimal sequence. The band pass is **one pass per band, O(pixels)**: a
+`MAX_COLORS × width` column-mask buffer accumulates each colour's 6-bit column mask and
+tracks its last painted column, replacing the old per-colour full-band rescan that was
+O(colours × pixels); the bytes emitted are **identical** (sha256 golden set).
+`encodeKitty` writes `ESC _ G a=T,f=24,s=<w>,v=<h>,m=<0|1>;<b64>
 ESC \` with a 24-bit RGB payload, split into chunks of at most 4096 base64 bytes: the
 first chunk carries the keys (`a=T,f=24,s=…,v=…,m=…`), later chunks carry only `m=…`,
 `m=1` on every chunk but the last, and `i=` is never sent so the terminal never answers.
@@ -751,11 +863,28 @@ protocol)` dispatches to those three and returns `''` for `none`.
 **Emission point.** Writing text over a sixel image ERASES the image pixels — the glyph
 cells overwrite the band of the text grid the image occupies — so the encoded payload is
 emitted as its own string, **after** the text body of the same frame and **inside** the
-existing synchronized-output block, re-emitted on **every tick** in the one
-`stdout.write` per frame (`redraw()` builds `clearFirst ? ANSI.clear : ""` + `ANSI.home`
-+ `ANSI.syncOn` + `body` + `overlay` + `ANSI.syncOff`). It is never concatenated into a
-rendered `lines[i]` string and never wrapped by a render helper: the overlay is a separate
-string beside the frame, not a new field of it.
+existing synchronized-output block, re-emitted beside the body on **every frame that
+writes a body** in the one `stdout.write` per frame (`redraw()` builds
+`clearFirst ? ANSI.clear : ""` + `ANSI.home` + `ANSI.syncOn` + `body` + `overlay` +
+`ANSI.syncOff`). What is *not* rebuilt every tick is the image itself: see "Encode
+cadence" below. It is never concatenated into a rendered `lines[i]` string and never
+wrapped by a render helper: the overlay is a separate string beside the frame, not a new
+field of it.
+
+**Encode cadence.** The overlay is **encoded at most once per
+`OVERLAY_MIN_REFRESH_MS` (250 ms, ~4 fps)** — `src/tui.ts` exports `OVERLAY_MIN_REFRESH_MS`,
+`TICK_MS` (100 ms, unchanged), `FrameWriteState` and the pure per-frame decision
+`frameTickPlan(last, body, width, height, clearFirst, now, lastOverlayAt,
+overlayMinRefreshMs) -> { reencodeOverlay, write: "none" | "overlay" | "full" }`. Between
+encodes the last payload is re-sent **unchanged**, because the body write must never leave
+the map pane blank. `renderFrame` still runs and `state.tick` still advances on **every**
+`TICK_MS` tick — there is no idle gate (the animations read `state.tick`
+unconditionally), so the redrawn body is not skipped and there is **no byte-volume
+reduction**; the saving is CPU in the encoder. A frame whose padded text body is
+byte-identical to what is already on screen writes nothing (`"none"`); when the cadence is
+due it writes only the image (`"overlay"`, CUP + payload, no home and no body);
+`clearFirst`, the first frame and a terminal size change force a full write and a fresh
+encode. The price is that a pixel image may lag the text by up to ~250 ms, by design.
 
 **Fallback guarantee.** On a terminal that did not advertise capability the frame is
 byte-identical to today's text frame: the overlay is the empty string, no escape
@@ -792,8 +921,10 @@ tree and wired.
   (120 ms) and finishing early once the DA1 and `CSI 16t` answers arrive. A non-TTY skips
   it and writes no query bytes. The overlay is folded into the **single** frame write —
   `(clearFirst ? ANSI.clear : "")` + `ANSI.home` + `ANSI.syncOn` + `body` + `overlay` +
-  `ANSI.syncOff` — re-encoded from `state.tick` on every frame; a render error is swallowed
-  and the overlay falls back to `""`, so the text frame always survives.
+  `ANSI.syncOff` — encoded from `state.tick` at the `OVERLAY_MIN_REFRESH_MS` cadence (250 ms
+  — ~3x fewer encodes: in a 1.2 s window at 160x45, 14 → 4 idle and 11 → 4 animated),
+  with the last payload re-sent unchanged in between; a render error is swallowed and the
+  overlay falls back to `""`, so the text frame always survives.
 - **Teardown needs nothing new.** The image lives in the alternate-screen text buffer and
   the existing cleanup path removes it. **No DECSDM reset is emitted because nothing sets
   mode 80** — no `ESC [ ? 80 h` appears anywhere in `src/` — and the overlay payload
@@ -803,17 +934,20 @@ tree and wired.
   its last row is at most `H - 3`, leaving the rule, the input line and the footer beneath.
 - **Known limits, honestly.** There is **no resize re-probe**: a resize changes columns and
   rows, not the physical pixel size of a cell, so the cell stays whatever the `CSI 16t`
-  reply (or `DEFAULT_CELL`, 10 × 20, when it never answered) said. The overlay costs
-  roughly **20–30 ms per frame** at typical sizes because `encodeSixel` dominates — cheaper
-  than the text frame is not claimed. And it has **not been verified on real terminals**
-  across the sixel / kitty / iTerm2 matrix; the encoders are covered byte-level by unit
-  tests, not by end-to-end terminal runs.
+  reply (or `DEFAULT_CELL`, 10 × 20, when it never answered) said. Encoding the overlay was
+  the most expensive thing a frame did (up to ~270 ms on a big session); it now runs at the
+  `OVERLAY_MIN_REFRESH_MS` cadence — measured overlay-encode CPU in a 1.2 s window at
+  160x45 is 109 ms → 46 ms idle and 468 ms → 235 ms animated. And it has **not been verified
+  on real terminals** across the sixel / kitty / iTerm2 matrix; the encoders are covered
+  byte-level by unit tests, not by end-to-end terminal runs.
 - **Tests.** Three files cover the feature: `test/graphics.test.ts` (77 tests),
   `test/mapgfx.test.ts` (35) and `test/graphics-wire.test.ts` (21) — 133 in total, green,
-  with `bun run typecheck` clean. Two loose ends worth naming: `readGraphicsConfig` and
-  `currentGraphicsCap` have no test reference (the tests inject `configGraphics` and read
-  the cap back through `graphicsOverlayFor`), and no test isolates the
-  `width * height > MAX_PIXELS` branch inside the `dim`/`dims` guard.
+  with `bun run typecheck` clean. Two loose ends worth naming: `readGraphicsConfig` has no
+  test reference (the tests inject `configGraphics` and read the cap back through
+  `graphicsOverlayFor`), and no test isolates the
+  `width * height > MAX_PIXELS` branch inside the `dim`/`dims` guard. `currentGraphicsCap`,
+  by contrast, IS covered by `test/graphics-wire.test.ts` (5 references, including the
+  dedicated `currentGraphicsCap reflects what was installed` test at :271).
 
 ### src/mapgfx.ts
 

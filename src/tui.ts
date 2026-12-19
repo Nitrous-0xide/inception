@@ -57,7 +57,20 @@ export const READING_CLIPBOARD_BANNER = "reading the clipboard…";
 
 export const LINK_TTL_MS = 12_000;
 export const BANNER_TTL_MS = 12_000;
-const TICK_MS = 100;
+/**
+ * Period of the redraw tick: the TEXT frame is refreshed at most this often
+ * (~10 fps) while anything animates.
+ */
+export const TICK_MS = 100;
+/**
+ * Minimum interval between two graphics-overlay ENCODES (sixel / kitty /
+ * iTerm2). Building the image is the single most expensive thing a frame does
+ * (up to ~270 ms on a big session), and the picture is a slow animation, so it
+ * is rebuilt at most this often — ~4 fps — while the TEXT frame keeps its
+ * TICK_MS cadence. Between encodings the last payload is re-emitted unchanged
+ * beside the body, because writing text over the image erases its pixels.
+ */
+export const OVERLAY_MIN_REFRESH_MS = 250;
 const ESC_FLUSH_MS = 35;
 const MAX_WIRE = 500;
 const MAX_LOGS_PER_AGENT = 1000;
@@ -1969,7 +1982,8 @@ function queryTerminalForCapability(
  * Pure with respect to the TUI — it never touches stdout, never throws, and
  * its result is NEVER put into the text rows: the caller appends it to the
  * single frame write, AFTER the body (writing text erases image pixels, so the
- * image must come last and be re-emitted every tick).
+ * image must come last; the payload is re-sent unchanged with every frame write
+ * but is RE-ENCODED at most once per OVERLAY_MIN_REFRESH_MS — see frameTickPlan).
  */
 export function graphicsOverlayFor(
 	state: ClientState,
@@ -1994,6 +2008,72 @@ export function graphicsOverlayFor(
 		// user the text frame.
 		return "";
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Redraw-loop contract: idle detection + frame diffing
+// ---------------------------------------------------------------------------
+
+/** What the last successful write actually put on screen. */
+export interface FrameWriteState {
+	/** The height-padded text body: `lines.join("\r\n")`, no escapes. */
+	body: string;
+	/** The overlay written AFTER the body ("" when graphics are off). */
+	overlay: string;
+	width: number;
+	height: number;
+}
+
+/**
+ * What one redraw pass has to do, decided BEFORE any string is built.
+ *
+ * `reencodeOverlay` is the expensive half — building the sixel / kitty /
+ * iTerm2 image costs up to ~270 ms on a big session and is the one thing that
+ * must not run on every 100 ms tick. `write` is what actually reaches stdout:
+ * "none" (the frame is already on screen), "overlay" (only the image — the
+ * text is already there), or "full" (clear/home + body + image).
+ */
+export interface FrameTickPlan {
+	/** Call the overlay renderer again (it is time-throttled). */
+	reencodeOverlay: boolean;
+	/** What to write, if anything. */
+	write: "none" | "overlay" | "full";
+}
+
+/**
+ * The pure per-frame decision of the redraw loop.
+ *
+ *  - `clearFirst`, no previous write, or a changed terminal size -> a FULL
+ *    write and a fresh image: the screen cannot be trusted to hold anything,
+ *    and the image geometry itself depends on the size.
+ *  - a changed body -> a FULL write: writing text over the image erases its
+ *    pixels, so the image payload must ride along in the same write. Whether
+ *    it is RE-ENCODED is the cadence question below — until
+ *    `OVERLAY_MIN_REFRESH_MS` has elapsed the previous payload is re-sent
+ *    unchanged, which keeps the picture on screen for zero CPU.
+ *  - an unchanged body -> the frame is already on screen: NOTHING is written,
+ *    not even the escape prefix. When the cadence is due the image alone is
+ *    re-encoded and re-sent (CUP + payload, no home, no body), so the picture
+ *    still animates at ~4 fps on a text frame that is not moving.
+ */
+export function frameTickPlan(
+	last: FrameWriteState | null | undefined,
+	body: string,
+	width: number,
+	height: number,
+	clearFirst = false,
+	now = 0,
+	lastOverlayAt = 0,
+	overlayMinRefreshMs = OVERLAY_MIN_REFRESH_MS,
+): FrameTickPlan {
+	const sameSize = !!last && last.width === width && last.height === height;
+	if (clearFirst || !last || !sameSize) {
+		return { reencodeOverlay: true, write: "full" };
+	}
+	const due = now - lastOverlayAt >= overlayMinRefreshMs;
+	if (last.body !== body) return { reencodeOverlay: due, write: "full" };
+	if (!due) return { reencodeOverlay: false, write: "none" };
+	return { reencodeOverlay: true, write: "overlay" };
 }
 
 export async function runTui(opts: TuiOptions): Promise<void> {
@@ -2034,6 +2114,19 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		return { width, height };
 	};
 
+	// What the last successful write put on screen, the wall-clock stamp of the
+	// last overlay encode, and that encode's payload (re-emitted unchanged
+	// beside a body write until the cadence expires — see frameTickPlan).
+	let lastWrite: FrameWriteState | null = null;
+	let lastOverlayAt = 0;
+	let lastOverlay = "";
+	/** Forget what is on screen: the next redraw must be a FULL one. */
+	const resetFrameDiff = () => {
+		lastWrite = null;
+		lastOverlayAt = 0;
+		lastOverlay = "";
+	};
+
 	const redraw = (clearFirst = false) => {
 		if (exiting || restored) return;
 		const { width, height } = termSize();
@@ -2047,22 +2140,60 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		if (lines.length > height) lines.length = height;
 		while (lines.length < height) lines.push(" ".repeat(width));
 		const body = lines.join("\r\n");
+
+		// Frame diffing + overlay cadence (see frameTickPlan): the text body is
+		// re-rendered on every call, but a frame that is already on screen
+		// costs ZERO bytes of output — and the encoded image, by far the most
+		// expensive part of a frame (up to ~270 ms, ~15 KB), is only rebuilt
+		// when it can actually be shown: on clearFirst, when the body changed,
+		// or when OVERLAY_MIN_REFRESH_MS has elapsed.
+		const plan = frameTickPlan(
+			clearFirst ? null : lastWrite,
+			body,
+			width,
+			height,
+			clearFirst,
+			Date.now(),
+			lastOverlayAt,
+		);
+		if (plan.write === "none") return;
+
 		// Terminal graphics overlay (sixel / kitty / iTerm2). It goes LAST and
-		// inside the sync block: writing text over an image erases its pixels, so
-		// the picture must be re-emitted after the body on every frame. It is
-		// never part of the text rows, "" when graphics are off, and it never
-		// throws (see graphicsOverlayFor) — a broken overlay cannot cost the user
-		// the text frame.
-		const overlay = graphicsOverlayFor(state, width, height, overlayCap, {
-			tick: state.tick,
-			render: mapOverlayRenderer,
-		});
-		const out =
-			(clearFirst ? ANSI.clear : "") + ANSI.home + ANSI.syncOn + body + overlay + ANSI.syncOff;
+		// inside the sync block: writing text over an image erases its pixels,
+		// so the picture must be re-emitted after the body. It is never part of
+		// the text rows, "" when graphics are off, and it never throws (see
+		// graphicsOverlayFor) — a broken overlay cannot cost the user the text
+		// frame. When the plan says the image may not be re-encoded yet, the
+		// last payload is re-emitted unchanged: the text write must never leave
+		// the map pane blank, and re-sending 15 KB is free next to building it.
+		let overlay = lastOverlay;
+		if (plan.reencodeOverlay) {
+			overlay = graphicsOverlayFor(state, width, height, overlayCap, {
+				tick: state.tick,
+				render: mapOverlayRenderer,
+			});
+			lastOverlay = overlay;
+			lastOverlayAt = Date.now();
+		}
 		try {
-			stdout.write(out);
+			// "overlay" = the body is already on screen and re-writing it would
+			// only repaint identical text, so ONLY the CUP + image goes out (no
+			// home, no body, no clear).
+			stdout.write(
+				plan.write === "overlay"
+					? ANSI.syncOn + overlay + ANSI.syncOff
+					: (clearFirst ? ANSI.clear : "") +
+							ANSI.home +
+							ANSI.syncOn +
+							body +
+							overlay +
+							ANSI.syncOff,
+			);
+			lastWrite = { body, overlay, width, height };
 		} catch {
-			// Terminal went away; cleanup happens via signals/end.
+			// Terminal went away; cleanup happens via signals/end. Nothing is
+			// known to be on screen any more, so the next frame is a full one.
+			lastWrite = null;
 		}
 	};
 
@@ -2076,6 +2207,9 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		}
 		restored = true;
 		exiting = true;
+		// The screen is about to be torn down: never claim it still holds the
+		// last frame (a later redraw, if any, must be a full one).
+		resetFrameDiff();
 
 		if (timer) {
 			clearInterval(timer);
@@ -2481,9 +2615,15 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		let lastSize = termSize();
 		timer = setInterval(() => {
 			if (exiting) return;
+			const now = Date.now();
+			// state.tick is the animation clock every renderer derives its colours
+			// from (render.ts / mapview.ts read it unconditionally: the cat face,
+			// the ◆ heads, the orbit dots, a link's travelling packet, the error
+			// status breathe — all of them keep running with every agent idle), so
+			// it advances on EVERY tick exactly as before.
 			state.tick += 1;
-			pruneLinks(state, Date.now());
-			if (state.banner && Date.now() - state.banner.ts > BANNER_TTL_MS) {
+			pruneLinks(state, now);
+			if (state.banner && now - state.banner.ts > BANNER_TTL_MS) {
 				state.banner = null;
 			}
 			const conn = (client as any)?.connected;
@@ -2492,10 +2632,16 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			const size = termSize();
 			if (size.width !== lastSize.width || size.height !== lastSize.height) {
 				lastSize = size;
+				resetFrameDiff();
 				redraw(true);
-			} else {
-				redraw();
+				return;
 			}
+			// renderFrame still runs: the animations above mean the frame is never
+			// provably static, so skipping the render would freeze them. What the
+			// redraw does instead is DIFF: a frame whose bytes match what is
+			// already on screen writes nothing at all, and the ~15 KB image is
+			// only re-encoded every OVERLAY_MIN_REFRESH_MS.
+			redraw();
 		}, TICK_MS);
 	} catch (err) {
 		cleanup();

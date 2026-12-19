@@ -464,38 +464,44 @@ export function encodeSixel(img: RasterImage): string {
 	const pixels = img.pixels;
 	if (width > 0 && height > 0 && colorCount > 0 && pixels.length >= width * height) {
 		const bands = Math.ceil(height / 6);
-		const row = new Uint8Array(width);
+		// One pass per band. `masks[ci * width + x]` accumulates the 6-bit column
+		// mask for colour `ci`; colours are then emitted in ASCENDING index order
+		// (the order the pinned byte vectors in test/graphics.test.ts expect), and
+		// each band's most recent column per colour is tracked so the emitted row
+		// still stops at the last painted column. Exactly the bytes the old
+		// per-colour full-band rescan produced, with one pass over the pixels.
+		const masks = new Uint8Array(MAX_COLORS * width);
+		const seen = new Uint8Array(MAX_COLORS);
+		const lastCol = new Int32Array(MAX_COLORS);
 		for (let band = 0; band < bands; band++) {
 			const y0 = band * 6;
-			const present: number[] = [];
-			for (let y = y0; y < Math.min(y0 + 6, height); y++) {
+			for (let dy = 0; dy < 6; dy++) {
+				const y = y0 + dy;
+				if (y >= height) break;
 				const base = y * width;
+				const bit = 1 << dy; // LSB = TOP pixel of the band
 				for (let x = 0; x < width; x++) {
 					const ci = pixelAt(img, base + x);
-					if (!present.includes(ci)) present.push(ci);
+					const at = ci * width + x;
+					masks[at] = masks[at]! | bit;
+					seen[ci] = 1;
+					if (x > lastCol[ci]!) lastCol[ci] = x;
 				}
 			}
-			present.sort((a, b) => a - b);
 			const runs: string[] = [];
-			for (const ci of present) {
-				row.fill(0);
-				let lastPainted = -1;
-				for (let dy = 0; dy < 6; dy++) {
-					const y = y0 + dy;
-					if (y >= height) break;
-					const base = y * width;
-					const bit = 1 << dy; // LSB = TOP pixel of the band
-					for (let x = 0; x < width; x++) {
-						if (pixelAt(img, base + x) === ci) {
-							row[x] = row[x]! | bit;
-							if (x > lastPainted) lastPainted = x;
-						}
-					}
-				}
-				if (lastPainted < 0) continue;
+			for (let ci = 0; ci < MAX_COLORS; ci++) {
+				if (seen[ci] === 0) continue;
+				const off = ci * width;
+				const lastPainted = lastCol[ci]!;
 				let chars = "";
-				for (let x = 0; x <= lastPainted; x++) chars += String.fromCharCode(0x3f + row[x]!);
+				for (let x = 0; x <= lastPainted; x++) {
+					const v = masks[off + x]!;
+					chars += String.fromCharCode(0x3f + v);
+					masks[off + x] = 0; // reset for the next band
+				}
 				runs.push(`#${ci}${sixelRle(chars)}`);
+				seen[ci] = 0;
+				lastCol[ci] = 0;
 			}
 			if (runs.length > 0) out.push(runs.join("$"));
 			// '-' separates bands; the LAST band must never be followed by one.

@@ -622,8 +622,127 @@ interface EntryCtx {
 	collapsed: boolean;
 }
 
-/** Render one log entry to styled lines (each <= the pane width). */
+/**
+ * Per-entry render memo.
+ *
+ * `entryLines()` is a pure function of (the entry's FIELDS, w, showTs,
+ * collapsed) — it never reads `state.tick`, and its output depends on nothing
+ * else. A transcript is re-rendered on EVERY frame (10 fps), so without a memo
+ * the same 271 entries are re-wrapped from scratch 10 times a second: that was
+ * ~37 ms of a ~40 ms `renderFrame` on a live session.
+ *
+ * The cache is a WeakMap keyed by the entry OBJECT (so it dies with the state,
+ * needs no reset, and cannot leak between tests), holding a small list of
+ * renders of that entry — one per (w, showTs, collapsed) shape seen recently.
+ *
+ * The object identity is only the BUCKET. Correctness comes from re-validating
+ * every field `entryLines` reads (`type ts text name args ok from to images`)
+ * on each call: a hit is a hit only when all of them are still `===`/same
+ * array contents. So an entry mutated IN PLACE (which nothing in this repo
+ * does — `applyEvent` pushes a fresh object per event — but which a fixture or
+ * a future streaming path might) simply misses and is re-rendered; the memo
+ * can never serve a stale line.
+ */
+interface EntryLinesSlot {
+	w: number;
+	showTs: boolean;
+	collapsed: boolean;
+	/** The raw fields the renderer reads, as they were when `lines` was made. */
+	type: unknown;
+	ts: unknown;
+	text: unknown;
+	name: unknown;
+	args: unknown;
+	ok: unknown;
+	from: unknown;
+	to: unknown;
+	/** Shallow copy of `entry.images` (null when it was not an array). */
+	images: readonly unknown[] | null;
+	lines: string[];
+}
+
+/** Entry object -> its recent renders (bounded, FIFO-evicted, see ENTRY_LINES_VARIANTS). */
+const ENTRY_LINES_CACHE = new WeakMap<object, EntryLinesSlot[]>();
+
+/**
+ * How many distinct (w, showTs, collapsed) renders of ONE entry are kept. A
+ * terminal resize fits in 4 shapes; a resize STORM (drag) only evicts the
+ * oldest shape, so the steady state after the drag is still cached.
+ */
+const ENTRY_LINES_VARIANTS = 4;
+
+/** Snapshot of `entry.images` for the memo: a shallow copy, or null. */
+function entryImagesCopy(images: unknown): readonly unknown[] | null {
+	return Array.isArray(images) ? images.slice() : null;
+}
+
+/** True when `entry.images` still has exactly the elements the slot captured. */
+function entryImagesMatch(slotImages: readonly unknown[] | null, images: unknown): boolean {
+	if (slotImages === null) return !Array.isArray(images);
+	if (!Array.isArray(images) || images.length !== slotImages.length) return false;
+	for (let i = 0; i < slotImages.length; i++) {
+		if (images[i] !== slotImages[i]) return false;
+	}
+	return true;
+}
+
+/** Render one log entry to styled lines, re-using a memoised render when valid. */
 function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
+	const { w, showTs, collapsed } = ctx;
+	if (!entry || typeof entry !== "object") return entryLinesRaw(entry, ctx);
+	// A non-object entry cannot key the WeakMap; it is also never cached.
+	const raw = entry as unknown as Record<string, unknown>;
+	const slots = ENTRY_LINES_CACHE.get(entry as unknown as object);
+	if (slots) {
+		for (let i = 0; i < slots.length; i++) {
+			const s = slots[i]!;
+			if (s.w !== w || s.showTs !== showTs || s.collapsed !== collapsed) continue;
+			if (
+				s.type === raw.type &&
+				Object.is(s.ts, raw.ts) &&
+				s.text === raw.text &&
+				s.name === raw.name &&
+				s.args === raw.args &&
+				s.ok === raw.ok &&
+				s.from === raw.from &&
+				s.to === raw.to &&
+				entryImagesMatch(s.images, raw.images)
+			) {
+				return s.lines;
+			}
+			// Same shape, different content: the entry changed in place. Drop the
+			// stale render and fall through to a fresh one.
+			slots.splice(i, 1);
+			break;
+		}
+	}
+	const lines = entryLinesRaw(entry, ctx);
+	const slot: EntryLinesSlot = {
+		w,
+		showTs,
+		collapsed,
+		type: raw.type,
+		ts: raw.ts,
+		text: raw.text,
+		name: raw.name,
+		args: raw.args,
+		ok: raw.ok,
+		from: raw.from,
+		to: raw.to,
+		images: entryImagesCopy(raw.images),
+		lines,
+	};
+	if (slots) {
+		slots.push(slot);
+		if (slots.length > ENTRY_LINES_VARIANTS) slots.shift();
+	} else {
+		ENTRY_LINES_CACHE.set(entry as unknown as object, [slot]);
+	}
+	return lines;
+}
+
+/** Render one log entry to styled lines (each <= the pane width). */
+function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 	const { w, showTs, collapsed } = ctx;
 	const ts = Number.isFinite(entry?.ts) ? entry.ts : 0;
 	const text = typeof entry.text === "string" ? entry.text : "";
@@ -777,7 +896,74 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
  * The content stream is markdown-rendered and carries the assistant speaker bar,
  * so a live answer looks like the committed one.
  */
+interface PendingLinesSlot {
+	w: number;
+	showTs: boolean;
+	running: boolean;
+	collapsed: boolean;
+	/** The two tick-derived values the body actually branches on. */
+	cursorOn: boolean;
+	cursorColor: number;
+	content: unknown;
+	reasoning: unknown;
+	lines: string[];
+}
+
+/**
+ * One-entry memo for the streaming (pending) block. `pending` is mutated IN
+ * PLACE by `applyEvent` ("agent.delta" does `pending.content += text`), so the
+ * key is the CONTENT, not the object: a delta produces a new string and misses,
+ * which is exactly what we want. The only tick dependence is the cursor blink
+ * (period 6) and its colour (period 4), both captured explicitly, so a tick
+ * that changes neither re-uses the render and one that changes either does not.
+ */
+let pendingSlot: PendingLinesSlot | null = null;
+
+/** Memoised `pendingLines`: same output, one markdown render per changed stream. */
 function pendingLines(
+	pending: PendingStream | undefined,
+	w: number,
+	showTs: boolean,
+	running: boolean,
+	collapsed: boolean,
+	tick = 0,
+): string[] {
+	if (!pending) {
+		pendingSlot = null;
+		return [];
+	}
+	const cursorOn = animPhase(tick, CURSOR_BLINK_PERIOD) !== CURSOR_BLINK_PERIOD - 1;
+	const cursorColor = cycleColor(tick, [110, 111, 111, 111]);
+	const s = pendingSlot;
+	if (
+		s &&
+		s.w === w &&
+		s.showTs === showTs &&
+		s.running === running &&
+		s.collapsed === collapsed &&
+		s.cursorOn === cursorOn &&
+		s.cursorColor === cursorColor &&
+		s.content === pending.content &&
+		s.reasoning === pending.reasoning
+	) {
+		return s.lines;
+	}
+	const lines = pendingLinesRaw(pending, w, showTs, running, collapsed, tick);
+	pendingSlot = {
+		w,
+		showTs,
+		running,
+		collapsed,
+		cursorOn,
+		cursorColor,
+		content: pending.content,
+		reasoning: pending.reasoning,
+		lines,
+	};
+	return lines;
+}
+
+function pendingLinesRaw(
 	pending: PendingStream | undefined,
 	w: number,
 	showTs: boolean,

@@ -125,6 +125,21 @@ const MAX_INBOX_PER_AGENT = 100;
 const MAX_QUEUE = 500;
 const RATE_LIMIT_PER_MIN = 120;
 const MAX_LOG_ENTRIES = 1500;
+/**
+ * Persistence trim for agents that are gone for good.
+ *
+ * Only `status === "cancelled"` agents are trimmed on disk (a cancelled agent
+ * can never run again — see requestRun), and never the session's ROOT agent,
+ * whose log IS the transcript the user reads. `status === "error"` is NOT
+ * trimmed: requestRun can put an error agent back to idle and re-run it, so its
+ * messages stay intact. The log keeps its most recent entries; the message tail
+ * is aligned through computeTailStart so it never opens on an orphan tool
+ * result.
+ */
+const PERSIST_MIN_INTERVAL_MS = 15_000;
+const PERSIST_MAX_WAIT_MS = 30_000;
+const PERSIST_TERMINAL_LOG_ENTRIES = 20;
+const PERSIST_TERMINAL_MESSAGES = 8;
 const MAX_WIRE = 300;
 /** Images are inlined as base64 data URLs, so keep the count and size small. */
 const MAX_IMAGES_PER_PROMPT = 4;
@@ -381,6 +396,78 @@ export function estimateTokens(
 	return total;
 }
 
+/**
+ * Memoised variant of `estimateTokens` for the snapshot hot path.
+ *
+ * `snapshotAgent` runs once per agent on every attach (and on every
+ * `agent.update` emit), and `estimateTokens` is O(messages) with a
+ * `JSON.stringify` of `tool_calls` per message - ~0.05 ms for an 80-message
+ * agent, so ~70 ms for a 1,300-agent session per attach.
+ *
+ * The cache is a module-level WeakMap keyed on the LIVE `agent.messages`
+ * ARRAY, validated by three O(1) comparisons: length, and the identity of the
+ * first and last element. That is sound because of two invariants:
+ *
+ *   1. A message OBJECT inside `agent.messages` is never mutated after it is
+ *      pushed - every producer builds a fresh object (streaming accumulates in
+ *      ChatAccumulator and then pushes a new assistant message), and history
+ *      rewrites replace the whole ARRAY (`agent.messages = nextMessages` in
+ *      compaction) rather than editing elements in place.
+ *   2. Appends go through `push`, which changes `length` - so a push is always
+ *      a MISS, never a stale hit. Replacing an element moves `messages[0]` or
+ *      `messages[n-1]`, which the head/tail check catches. A compaction swap
+ *      is a NEW array object, i.e. a new key (this is exactly why the key is
+ *      the array and NOT (sessionId, agentId) - agent identity survives
+ *      compaction while the array does not).
+ *
+ * A mid-array in-place mutation (`arr[i].content = ...`) will NOT be detected;
+ * detecting it would cost the O(n) scan the memo exists to avoid. Invariant 1
+ * is what keeps that from happening - if you ever add a producer that mutates
+ * a message object in place, pass the array to `estimateTokens` directly.
+ *
+ * With a non-empty `extraText` the memo is bypassed (the key would have to
+ * include it, and no hot caller passes one).
+ */
+const TOKEN_MEMO = new WeakMap<
+	readonly unknown[],
+	{ len: number; head: unknown; tail: unknown; value: number }
+>();
+
+/**
+ * Deterministic tallies of the memo for tests. `hits` is a served cache entry,
+ * `misses` is a recompute (including the first-ever call for an array). A call
+ * with a non-empty `extraText`, or with a non-array argument, bypasses the
+ * memo and moves NEITHER counter - so a value-correctness assertion cannot
+ * tell a hit from a recompute when the result is the same, but a delta on
+ * these two can.
+ */
+const tokenMemoCounters = { hits: 0, misses: 0 };
+
+/** Tallies of `estimateTokensMemo` cache activity since module load. */
+export function estimateTokensMemoStats(): { hits: number; misses: number } {
+	return { ...tokenMemoCounters };
+}
+
+export function estimateTokensMemo(
+	messages: Array<LlmMessage | { role: "system"; content: string }>,
+	extraText?: string,
+): number {
+	if (!Array.isArray(messages)) return estimateTokens(messages, extraText);
+	if (typeof extraText === "string" && extraText.length) return estimateTokens(messages, extraText);
+	const n = messages.length;
+	const head = n > 0 ? messages[0] : undefined;
+	const tail = n > 0 ? messages[n - 1] : undefined;
+	const slot = TOKEN_MEMO.get(messages);
+	if (slot && slot.len === n && slot.head === head && slot.tail === tail) {
+		tokenMemoCounters.hits++;
+		return slot.value;
+	}
+	const value = estimateTokens(messages);
+	TOKEN_MEMO.set(messages, { len: n, head, tail, value });
+	tokenMemoCounters.misses++;
+	return value;
+}
+
 /** Render one message as compact text for the summariser prompt. */
 function serializeMessageForSummary(m: LlmMessage): string {
 	if (!m || typeof m !== "object") return "";
@@ -489,7 +576,16 @@ export class InceptionRuntime {
 		} catch {
 			// Library dirs may be created lazily; ensureDirs already ran.
 		}
-		this.store = new Store({ persist: this.persistEnabled });
+		// Write pacing for the runtime: the payload is only produced when a write
+		// actually runs (lazy provider, see persist()), and a session whose last
+		// payload exceeded the store's size gate is written at most once per
+		// PERSIST_MIN_INTERVAL_MS while the maxWaitMs cap guarantees a busy agent
+		// still gets flushed. Small sessions keep the plain 250 ms debounce.
+		this.store = new Store({
+			persist: this.persistEnabled,
+			minWriteIntervalMs: PERSIST_MIN_INTERVAL_MS,
+			maxWaitMs: PERSIST_MAX_WAIT_MS,
+		});
 		this.loadPersisted();
 	}
 
@@ -512,9 +608,12 @@ export class InceptionRuntime {
 		}
 	}
 
-	private snapshotAgent(agent: AgentState): AgentSnapshot {
-		const limit = this.contextLimitForAgent();
-		const tokens = estimateTokens(agent.messages);
+	private snapshotAgent(agent: AgentState, precomputedLimit?: number): AgentSnapshot {
+		// `contextLimitForAgent` takes no per-agent argument but env-scans when no
+		// provider is resolved yet (~0.43 ms each), so `attachSnapshot` computes it
+		// once and passes it in. Standalone callers (emitUpdate) keep the old path.
+		const limit = precomputedLimit ?? this.contextLimitForAgent();
+		const tokens = estimateTokensMemo(agent.messages);
 		// Context gauges ride on the snapshot as OPTIONAL fields. `AgentSnapshot`
 		// (src/types.ts) is not widened, so the object is cast through an
 		// intersection here; the TUI reads `contextTokens` / `contextLimit` /
@@ -1001,14 +1100,33 @@ export class InceptionRuntime {
 	private serializeSession(sessionId: string): PersistedSession | null {
 		const session = this.sessions.get(sessionId);
 		if (!session) return null;
+		const rootId = session.def.rootAgentId;
 		const agents: PersistedAgent[] = [];
 		for (const id of session.agentIds) {
 			const a = this.agents.get(id);
 			if (!a) continue;
+			// Foreign-agent guard: an agent whose def says it belongs to another
+			// session must never be written into THIS session's file (loadPersisted
+			// drops it on the way back in anyway, so it would only be dead weight).
+			if (a.def.sessionId !== sessionId) continue;
+			let messages = a.messages;
+			let log = a.log;
+			// Trim only agents that can never run again, and never the root agent:
+			// the root's log is the transcript the user reads.
+			if (a.def.id !== rootId && a.def.status === "cancelled") {
+				if (log.length > PERSIST_TERMINAL_LOG_ENTRIES) {
+					log = log.slice(-PERSIST_TERMINAL_LOG_ENTRIES);
+				}
+				if (messages.length > PERSIST_TERMINAL_MESSAGES) {
+					// Aligned tail: never starts on an orphan `tool` message.
+					const start = computeTailStart(messages, PERSIST_TERMINAL_MESSAGES);
+					if (start > 0) messages = messages.slice(start);
+				}
+			}
 			agents.push({
 				def: a.def,
-				messages: a.messages,
-				log: a.log,
+				messages,
+				log,
 				inbox: a.inbox,
 				initialDone: a.initialDone,
 			});
@@ -1016,10 +1134,20 @@ export class InceptionRuntime {
 		return { version: 1, session: session.def, agents, wire: session.wire };
 	}
 
+	/**
+	 * Schedule a debounced write for `sessionId`.
+	 *
+	 * The payload is produced LAZILY: only a closure is handed to the store, and
+	 * serializeSession() runs when the store actually writes. This matters
+	 * because persist() is called on every log line and every state change —
+	 * serializing 1,300 agents per call cost 0.4–1.3 s per call. If the session
+	 * is gone by write time serializeSession() returns null and the write is a
+	 * no-op.
+	 */
 	private persist(sessionId: string): void {
 		if (!this.persistEnabled) return;
-		const data = this.serializeSession(sessionId);
-		if (data) this.store.saveSession(data);
+		if (!this.sessions.has(sessionId)) return;
+		this.store.scheduleSession(sessionId, () => this.serializeSession(sessionId));
 	}
 
 	private persistNow(sessionId: string): void {
@@ -1262,10 +1390,13 @@ export class InceptionRuntime {
 		if (!session) return null;
 		const agents: AgentSnapshot[] = [];
 		const logs: Record<string, LogEntry[]> = {};
+		// The context limit depends only on the runtime's provider/config, never on
+		// the agent - compute it ONCE instead of once per agent (~1,300x).
+		const limit = this.contextLimitForAgent();
 		for (const id of session.agentIds) {
 			const a = this.agents.get(id);
 			if (!a) continue;
-			agents.push(this.snapshotAgent(a));
+			agents.push(this.snapshotAgent(a, limit));
 			logs[id] = a.log.slice(-500);
 		}
 		agents.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
