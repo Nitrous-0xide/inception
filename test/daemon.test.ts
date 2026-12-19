@@ -199,7 +199,9 @@ describe("daemon RPC", () => {
 		await expect(c.call("session.prompt", { sessionId: "s1" }, 2000)).rejects.toThrow(
 			"session.prompt requires a string 'text' parameter",
 		);
-		await expect(c.call("agent.cancel", { sessionId: "s1" }, 2000)).rejects.toThrow(
+		// agent.cancel with NO target now defaults to "me" (the running TO).
+		// An explicit empty target is what still trips the parameter guard.
+		await expect(c.call("agent.cancel", { sessionId: "s1", target: "" }, 2000)).rejects.toThrow(
 			"agent.cancel requires a 'target' parameter",
 		);
 		await expect(c.call("maxagents.set", {}, 2000)).rejects.toThrow(
@@ -515,6 +517,59 @@ describe("daemon RPC", () => {
 			2000,
 		);
 		expect(missing).toEqual({ ok: false, error: 'Agent "nonexistent" not found in this session' });
+
+		unsub();
+	});
+
+	test("agent.cancel with no target interrupts the running TO (double-Esc contract)", async () => {
+		await startTestDaemon();
+		const c = await connectClient();
+
+		const snap = await c.call<SessionSnapshot>("session.create", { cwd: tempHome }, 2000);
+		const sid = snap.session.id;
+		const rootId = snap.session.rootAgentId;
+
+		const events: any[] = [];
+		const unsub = c.onEvent((ev) => events.push(ev));
+
+		chatState.slow = true;
+		const res = await c.call<any>("session.prompt", { sessionId: sid, text: "slow task" }, 2000);
+		expect(res).toEqual({ ok: true });
+
+		await waitFor(
+			() =>
+				events.some(
+					(e) =>
+						e.event === "agent.update" &&
+						e.data?.agent?.id === rootId &&
+						e.data?.agent?.status === "running",
+				),
+			2000,
+			"TO running",
+		);
+
+		// The double-Esc interrupt sends `agent.cancel` with { sessionId } only.
+		// The daemon defaults the target to the "me" sentinel, which the runtime
+		// maps to the session's root agent.
+		const cancelRes = await c.call<any>("agent.cancel", { sessionId: sid }, 2000);
+		expect(cancelRes).toEqual({ ok: true, cancelled: ["TO"] });
+
+		await waitFor(
+			() =>
+				events.some(
+					(e) =>
+						e.event === "agent.update" &&
+						e.data?.agent?.id === rootId &&
+						e.data?.agent?.status === "idle",
+				),
+			2000,
+			"TO idle after no-target cancel",
+		);
+
+		const after = await c.call<SessionSnapshot>("session.attach", { sessionId: sid }, 2000);
+		const root = after.agents.find((a) => a.id === rootId)!;
+		expect(root.status).toBe("idle");
+		expect(after.slots.running).toBe(0);
 
 		unsub();
 	});

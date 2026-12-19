@@ -82,9 +82,21 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 		takesArgs: true,
 	},
 	{
+		name: "new",
+		usage: "/new [title]",
+		description: "Create a new session and switch to it",
+		takesArgs: true,
+	},
+	{
 		name: "help",
 		usage: "/help",
 		description: "Show commands and key bindings in the banner",
+		takesArgs: false,
+	},
+	{
+		name: "version",
+		usage: "/version",
+		description: "Show the INCEPTION version in the banner",
 		takesArgs: false,
 	},
 	{

@@ -364,6 +364,18 @@ export interface CommandPaletteState {
 	selected: number;
 }
 
+/** One session tab in the client-side tab strip. */
+export interface SessionTab {
+	id: string;
+	title: string;
+}
+
+/** The /sessions picker overlay: the session.list rows plus the selected row. */
+export interface SessionPickerState {
+	items: Array<{ id: string; title: string; label?: string }>;
+	selected: number;
+}
+
 export interface ClientState {
 	session: SessionDef;
 	agents: Record<string, AgentSnapshot>;
@@ -396,4 +408,8 @@ export interface ClientState {
 	daemonOutdated?: boolean;
 	/** Version string reported by the daemon's "ping" RPC, when known. */
 	daemonVersion?: string;
+	/** Client-side session tabs (tab strip rendered only when there are two or more). */
+	tabs?: SessionTab[];
+	/** Session picker overlay opened by /sessions (null when closed). */
+	sessionPicker?: SessionPickerState | null;
 }

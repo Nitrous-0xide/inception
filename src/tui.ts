@@ -43,7 +43,9 @@ import type {
 	ClientState,
 	LinkState,
 	LogEntry,
+	SessionPickerState,
 	SessionSnapshot,
+	SessionTab,
 	SlotsInfo,
 	WireMessage,
 } from "./types";
@@ -72,6 +74,11 @@ export const TICK_MS = 100;
  */
 export const OVERLAY_MIN_REFRESH_MS = 250;
 const ESC_FLUSH_MS = 35;
+/**
+ * Double-Esc interrupt window: two Esc presses at most this many milliseconds
+ * apart interrupt TO's current run (see escInterruptStep / interruptToRun).
+ */
+export const ESC_INTERRUPT_WINDOW_MS = 600;
 const MAX_WIRE = 500;
 const MAX_LOGS_PER_AGENT = 1000;
 const MAX_SCROLL = 50_000;
@@ -79,8 +86,8 @@ const MAX_SCROLL = 50_000;
 const WHEEL_STEP_LINES = 3;
 
 export const HELP_TEXT =
-	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact · " +
-	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach";
+	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version · " +
+	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab";
 
 // ---------------------------------------------------------------------------
 // TUI options / minimal client contracts
@@ -120,7 +127,7 @@ export type Key =
 	| { type: "pgup" }
 	| { type: "pgdn" }
 	| { type: "esc" }
-	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" | "v" };
+	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" | "v" | "n" };
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -269,6 +276,9 @@ export class KeyParser {
 				keys.push({ type: "ctrl", key: "t" });
 			} else if (cp === 0x01) {
 				keys.push({ type: "ctrl", key: "a" });
+			} else if (cp === 0x0e) {
+				// Ctrl+N cycles to the next session tab.
+				keys.push({ type: "ctrl", key: "n" });
 			} else if (cp === 0x16) {
 				// Ctrl+V. A real terminal usually delivers a paste as a
 				// bracketed paste (see PASTE_START) and never sends 0x16, but
@@ -290,6 +300,221 @@ export function parseKeys(input: string): Key[] {
 	const keys = parser.feed(input);
 	keys.push(...parser.flush());
 	return keys;
+}
+
+// ---------------------------------------------------------------------------
+// Double-Esc interrupt
+// ---------------------------------------------------------------------------
+
+/** State of the double-Esc detector: when the last unmatched Esc arrived. */
+export interface EscInterruptState {
+	lastEscAt: number | null;
+}
+
+/**
+ * Advance the double-Esc detector by one Esc press.
+ *
+ * Pure: takes the previous state (undefined/null means unarmed) and the press
+ * timestamp, and returns the next state plus whether THIS press interrupts.
+ * The window is inclusive at the edge: exactly ESC_INTERRUPT_WINDOW_MS apart
+ * still interrupts. A successful interrupt disarms, so the following Esc
+ * re-arms instead of firing again.
+ */
+export function escInterruptStep(
+	prev: EscInterruptState | null | undefined,
+	nowMs: number,
+	windowMs: number = ESC_INTERRUPT_WINDOW_MS,
+): { interrupted: boolean; lastEscAt: number | null } {
+	const last = prev && typeof prev.lastEscAt === "number" ? prev.lastEscAt : null;
+	if (last !== null && nowMs - last >= 0 && nowMs - last <= windowMs) {
+		return { interrupted: true, lastEscAt: null };
+	}
+	return { interrupted: false, lastEscAt: nowMs };
+}
+
+/**
+ * Interrupt TO's current run: the same RPC the no-argument `/cancel` sends —
+ * `agent.cancel` with `{ sessionId }` and NO target (the daemon targets "me",
+ * which runtime.cancelAgent maps to the session's root agent).
+ * Sets a banner either way. Returns true when the interrupt was accepted.
+ */
+export async function interruptToRun(ctx: DispatchContext): Promise<boolean> {
+	const { state, client, sessionId } = ctx;
+	const now = () => (ctx.now ? ctx.now() : Date.now());
+	try {
+		const res: any = await client.call("agent.cancel", { sessionId });
+		if (res && typeof res === "object" && (res.ok === false || res.error)) {
+			setBanner(state, "error", `interrupt: ${res.error ?? "failed"}`, now());
+			return false;
+		}
+		const cancelled = Array.isArray(res?.cancelled) ? res.cancelled.join(", ") : "";
+		setBanner(
+			state,
+			"info",
+			cancelled ? `interrupted TO (cancelled: ${cancelled})` : "interrupted TO's current run",
+			now(),
+		);
+		return true;
+	} catch (err) {
+		setBanner(state, "error", `interrupt: ${errorMessage(err)}`, now());
+		return false;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Session tabs and the /sessions picker
+// ---------------------------------------------------------------------------
+
+/**
+ * True when the tab strip should be drawn: two or more client-side tabs.
+ * A single session keeps the pre-tab frame byte-identical (no extra chrome).
+ */
+export function sessionTabStripVisible(state: ClientState): boolean {
+	const tabs = Array.isArray(state?.tabs) ? state.tabs : [];
+	return tabs.length >= 2;
+}
+
+/**
+ * Replace the client-side tab list. Returns the same state for chaining; the
+ * input rows may be bare ids or `{ id, title }` objects.
+ */
+export function withSessionTabs(
+	state: ClientState,
+	tabs: Array<string | { id?: string; title?: string }>,
+): ClientState {
+	const list: SessionTab[] = (Array.isArray(tabs) ? tabs : [])
+		.map((t) => {
+			if (typeof t === "string") return { id: t, title: t };
+			const id = String(t?.id ?? "");
+			const title = String(t?.title ?? "").trim();
+			return { id, title: title || id };
+		})
+		.filter((t) => t.id.length > 0);
+	state.tabs = list;
+	return state;
+}
+
+/** Alias of withSessionTabs kept for callers that prefer the setter name. */
+export function setSessionTabs(
+	state: ClientState,
+	tabs: Array<string | { id?: string; title?: string }>,
+): ClientState {
+	return withSessionTabs(state, tabs);
+}
+
+/** The tab id the TUI is attached to (the live session id wins over the list). */
+export function activeSessionTabId(state: ClientState): string {
+	return String(state?.session?.id ?? "");
+}
+
+/**
+ * Move the /sessions picker selection by delta. `delta` is reduced modulo the
+ * item count and the result wraps (Up from the first row lands on the last),
+ * so an oversized delta clamps back into range instead of running off the end.
+ */
+export function moveSessionPicker(picker: SessionPickerState, delta: number): SessionPickerState {
+	const items = Array.isArray(picker?.items) ? picker.items : [];
+	const n = items.length;
+	if (n === 0) return { items, selected: 0 };
+	const cur = Math.max(0, Math.min(n - 1, Math.trunc(Number(picker?.selected) || 0)));
+	const step = Math.trunc(Number(delta) || 0);
+	const selected = (((cur + step) % n) + n) % n;
+	return { items, selected };
+}
+
+/**
+ * Fill and open the /sessions picker from a `session.list` result. Accepts both
+ * the bare-array and the `{ sessions: [...] }` response shapes; the row for the
+ * session this client is attached to starts selected.
+ */
+export function openSessionPicker(state: ClientState, list: any[], currentId: string): SessionPickerState {
+	const raw = Array.isArray(list) ? list : [];
+	const items = raw
+		.map((item: any) => {
+			const sess = item?.session ?? item;
+			const id = String(sess?.id ?? item?.id ?? "");
+			const title = String(sess?.title ?? item?.title ?? "").trim();
+			if (!id) return null;
+			return { id, title: title || id };
+		})
+		.filter((x): x is { id: string; title: string } => x !== null);
+	const cur = items.findIndex((it) => it.id === currentId);
+	const picker: SessionPickerState = { items, selected: cur >= 0 ? cur : 0 };
+	state.sessionPicker = picker;
+	return picker;
+}
+
+/**
+ * The id of the next session tab after the live session, wrapping around.
+ * Returns "" when there are fewer than two tabs (nothing to cycle to).
+ */
+export function nextSessionTab(state: ClientState, dir: 1 | -1 = 1): string {
+	const tabs = Array.isArray(state?.tabs) ? state.tabs : [];
+	if (tabs.length < 2) return "";
+	const liveId = String(state?.session?.id ?? "");
+	const cur = tabs.findIndex((t) => t.id === liveId);
+	const idx = cur < 0 ? (dir > 0 ? -1 : 0) : cur;
+	const next = (((idx + dir) % tabs.length) + tabs.length) % tabs.length;
+	const id = String(tabs[next]?.id ?? "");
+	return id && id !== liveId ? id : "";
+}
+
+/** Enter in the /sessions picker: the id of the highlighted row ("" when empty). */
+export function sessionPickerEnter(picker: SessionPickerState | null | undefined): string {
+	const items = Array.isArray(picker?.items) ? picker!.items : [];
+	if (items.length === 0) return "";
+	const idx = Math.max(0, Math.min(items.length - 1, Math.trunc(Number(picker?.selected) || 0)));
+	return String(items[idx]?.id ?? "");
+}
+
+/** Esc in the /sessions picker: closes it (returns null). */
+export function sessionPickerEsc(_picker?: SessionPickerState | null): null {
+	return null;
+}
+
+/**
+ * Attach this client to another session: `session.attach { sessionId }` and, on
+ * success, rebuild the client state from the returned snapshot in place.
+ * Returns true when the state now tracks the new session.
+ */
+async function attachSession(ctx: DispatchContext, id: string): Promise<boolean> {
+	const { state, client } = ctx;
+	const now = () => (ctx.now ? ctx.now() : Date.now());
+	try {
+		const res: any = await client.call("session.attach", { sessionId: id });
+		const snap: SessionSnapshot | null =
+			res && typeof res === "object" && (res.session || Array.isArray(res.agents))
+				? (res as SessionSnapshot)
+				: null;
+		if (snap) {
+			const fresh = createClientState({
+				session: { ...(snap.session ?? state.session), id },
+				agents: Array.isArray(snap.agents) ? snap.agents : Object.values(state.agents),
+				logs: snap.logs ?? state.logs,
+				wire: Array.isArray(snap.wire) ? snap.wire : [],
+				maxAgents: snap.maxAgents ?? state.maxAgents,
+				slots: snap.slots ?? state.slots,
+			});
+			// Carry the client-side (non-snapshot) fields across the swap.
+			fresh.tabs = state.tabs;
+			fresh.sessionPicker = state.sessionPicker ?? null;
+			fresh.connected = state.connected;
+			fresh.collapsed = state.collapsed;
+			fresh.mapFullscreen = state.mapFullscreen;
+			fresh.attachments = state.attachments;
+			fresh.input = "";
+			fresh.palette = null;
+			Object.assign(state, fresh);
+		} else {
+			state.session = { ...state.session, id };
+		}
+		ctx.sessionId = id;
+		setBanner(state, "info", `attached to session ${id}`, now());
+		return true;
+	} catch (err) {
+		setBanner(state, "error", `attach ${id}: ${errorMessage(err)}`, now());
+		return false;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +648,8 @@ export function createClientState(snapshot: SessionSnapshot): ClientState {
 		palette: null,
 		collapsed: false,
 		mapFullscreen: false,
+		tabs: [],
+		sessionPicker: null,
 	};
 
 	// Reconstruct active links from recent wire history.
@@ -1429,9 +1656,41 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 				});
 				const more = list.length > shown.length ? ` · +${list.length - shown.length} more` : "";
 				setBanner(state, "info", `sessions: ${shown.join(" · ")}${more}`, now());
+				// The banner stays the one-line summary it always was; the picker is
+				// the navigable overlay (Up/Down move, Enter attaches, Esc closes).
+				openSessionPicker(state, list, sessionId);
 			} catch (err) {
 				setBanner(state, "error", `sessions: ${errorMessage(err)}`, now());
 			}
+			return true;
+		}
+
+		case "new": {
+			// /new [title] - create a session, then attach this client to it.
+			let createdId = "";
+			try {
+				const params: any = arg ? { title: arg } : {};
+				const res: any = await client.call("session.create", params);
+				const sess = res?.session ?? res;
+				createdId = String(sess?.id ?? res?.sessionId ?? "");
+				if (!createdId) throw new Error("session.create returned no session id");
+			} catch (err) {
+				setBanner(state, "error", `new: ${errorMessage(err)}`, now());
+				return true;
+			}
+			if (await attachSession(ctx, createdId)) {
+				const tabs = Array.isArray(state.tabs) ? state.tabs.slice() : [];
+				if (!tabs.some((t) => t.id === createdId)) {
+					tabs.push({ id: createdId, title: arg || createdId });
+				}
+				state.tabs = tabs;
+			}
+			return true;
+		}
+
+		case "version": {
+			// /version is local only: no RPC, the number comes from src/version.ts.
+			setBanner(state, "info", `INCEPTION ${VERSION}`, now());
 			return true;
 		}
 
@@ -2094,6 +2353,8 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 	// powershell.exe and takes ~0.5-1.3s, so a double tap must not attach the
 	// same image twice or interleave two `reading the clipboard…` banners.
 	let pasting = false;
+	// Double-Esc detector state (see escInterruptStep).
+	let escState: EscInterruptState = { lastEscAt: null };
 	let restored = false;
 	let screenActive = false;
 	let resolveDone!: () => void;
@@ -2336,6 +2597,17 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "enter": {
+					if (state.sessionPicker) {
+						const pickId = sessionPickerEnter(state.sessionPicker);
+						state.sessionPicker = sessionPickerEsc(state.sessionPicker);
+						needsRedraw = true;
+						if (pickId) {
+							void attachSession(ctx, pickId).then(() => {
+								if (!exiting) redraw();
+							});
+						}
+						break;
+					}
 					const pal = state.palette;
 					if (pal && pal.items.length > 0) {
 						if (isExactSelectedCommand(state.input, pal)) {
@@ -2364,10 +2636,26 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "esc": {
+					if (state.sessionPicker) {
+						// Esc closes the /sessions picker before it can interrupt TO.
+						state.sessionPicker = sessionPickerEsc(state.sessionPicker);
+						needsRedraw = true;
+						break;
+					}
 					if (state.input.length > 0 || state.palette) {
 						state.input = "";
 						state.palette = null;
+						escState = { lastEscAt: null };
 						needsRedraw = true;
+						break;
+					}
+					// Two Esc presses inside ESC_INTERRUPT_WINDOW_MS interrupt TO's run.
+					const step = escInterruptStep(escState, Date.now());
+					escState = { lastEscAt: step.lastEscAt };
+					if (step.interrupted) {
+						void interruptToRun(ctx).then(() => {
+							if (!exiting) redraw();
+						});
 					}
 					break;
 				}
@@ -2385,6 +2673,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "up": {
+					if (state.sessionPicker) {
+						state.sessionPicker = moveSessionPicker(state.sessionPicker, -1);
+						needsRedraw = true;
+						break;
+					}
 					const pal = state.palette;
 					if (pal) {
 						if (pal.items.length > 0) {
@@ -2401,6 +2694,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "down": {
+					if (state.sessionPicker) {
+						state.sessionPicker = moveSessionPicker(state.sessionPicker, 1);
+						needsRedraw = true;
+						break;
+					}
 					const pal = state.palette;
 					if (pal) {
 						if (pal.items.length > 0) {
@@ -2442,6 +2740,15 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						// Ctrl+A toggles the full-screen agent map.
 						toggleMapFullscreen(state);
 						needsRedraw = true;
+					} else if (key.key === "n") {
+						// Ctrl+N cycles to the next session tab (re-attaching to it).
+						const nextTab = nextSessionTab(state, 1);
+						if (nextTab) {
+							needsRedraw = true;
+							void attachSession(ctx, nextTab).then(() => {
+								if (!exiting) redraw();
+							});
+						}
 					} else if (key.key === "v") {
 						// Ctrl+V is /paste from the keyboard: attach the clipboard image,
 						// or type the clipboard text when there is no image. The probe

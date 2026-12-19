@@ -169,7 +169,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 
 			case "agent.cancel": {
 				const sessionId = requireSessionId(params, "agent.cancel");
-				const target = params.target ?? params.name ?? params.agentId ?? params.agent ?? params.id;
+				const target = params.target ?? params.name ?? params.agentId ?? params.agent ?? params.id ?? "me";
 				if (typeof target !== "string" || target.trim() === "") {
 					throw new Error("agent.cancel requires a 'target' parameter");
 				}
