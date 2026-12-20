@@ -36,7 +36,7 @@ export interface BuildModelCatalogOptions {
  *
  * Rules:
  *  - Unfiltered: only configured / active / custom providers are listed (the
- *    29 unconfigured presets with static model lists would otherwise flood the
+ *    30 unconfigured presets with static model lists would otherwise flood the
  *    dialog). The active route's live `models.list` models are merged in first.
  *  - `providerFilter` set: that provider is included even when unconfigured,
  *    and its explicit `models.list` response defines the live list.

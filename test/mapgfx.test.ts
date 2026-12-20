@@ -328,10 +328,11 @@ describe("mapgfx: what gets painted", () => {
 		expect(renderMapOverlay(makeState(2, { attachments: ["a.png"] }), W, H, SIXEL)).toMatch(CUP_RE);
 	});
 
-	test("fullscreen widens the pane to the whole terminal", () => {
+	test("fullscreen widens the pane to the whole frame interior", () => {
 		const state = makeState(2, { mapFullscreen: true });
 		const geo = mapPaneGeometry(state, W, H)!;
-		expect(geo.width).toBe(W);
+		expect(geo.width).toBe(W - 2); // outer side rails at columns 1 and W
+		expect(geo.col).toBe(2);
 		expect(renderMapOverlay(state, W, H, SIXEL)).toMatch(CUP_RE);
 	});
 });

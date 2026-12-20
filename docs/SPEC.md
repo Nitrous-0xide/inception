@@ -100,6 +100,7 @@ export function isImageDataUrl(s: string): boolean;             // data:image/<m
 ```
 
 OpenAI-compatible `POST {resolveChatEndpoint(baseUrl)}` with `Authorization: Bearer`,
+a default `User-Agent: inception/<VERSION>` (overridable through `opts.headers`),
 `Content-Type: application/json`, body `{ model, messages, tools?, stream: true,
 max_tokens?, temperature? }`. Parse SSE (`data: {...}` lines, `[DONE]`), accumulate
 `delta.content`, `delta.reasoning_content` (also accept `delta.reasoning`), and
@@ -307,24 +308,36 @@ Pure, deterministic ANSI frame renderer. Must return exactly `height` lines; eve
 must have display width exactly `width` (use `padAnsi`, `truncateAnsi`, `wrapText` from
 format.ts). Layout:
 
-- Header (1 line, **softer rounded bar**): `composeBorder` wraps the header as
-  `╭ <content> ─── <connection> ╮` with NO full-width background fill. Left content starts
-  with the cat face `≽^•⩊•^≼` (`CAT_FACE_ONE_LINE`, 7 columns, `cycleColor(tick,
-  LOGO_PINK)`), then muted slate `INCEPTION · session <id> · <title> · slots
-  <running>/<max> · queued <q> · agents <total> `; the right side carries `● connected` /
-  `○ offline` (fg 108 / 167, non-bold). Fit priority: full left + connection; left without
-  title + connection; at `W >= 76` connection kept and left truncated; below 76 cols the
-  connection is dropped so `INCEPTION` and the counters survive. Still 1 row / exact W.
-- Body: left conversation pane + divider `│` + right map pane (width split ~66% / 34%
-  for wide terminals; on narrow terminals width < 30 stacks the map pane above the
-  conversation instead; must never throw at 60x15 or 40x10).
+- Header (1 line, **clean soft rounded top border**): `composeBorder` wraps the header as
+  `╭ <content> ─── <connection> ╮` with NO full-width background fill. Left content is the
+  cat face `≽^•⩊•^≼` (`CAT_FACE_ONE_LINE`, 7 columns, `cycleColor(tick, LOGO_PINK)`),
+  muted slate `INCEPTION`, and the session title (` · <title>`, truncated to 40 cols);
+  the right side carries `● connected` / `○ offline` (fg 108 / 167, non-bold). The old
+  `session <id> · slots · queued · agents` metadata is intentionally gone from the top
+  bar. Fit priority: brand + title + connection; drop the title; drop the connection
+  (brand truncates last). Still 1 row / exact W.
+- **Complete outer frame (when `H >= 4 && W >= 12`, i.e. `boxedPrompt`):** the header's
+  `╭`/`╮` corners flow into `│` side rails at columns 0 and W-1 on every body row,
+  dialog/picker row, attachment row and input row. The body interior is W-2 wide
+  (`innerW`); the split keeps the right pane's historical width by taking the two frame
+  columns from the conversation pane: `leftW = max(1, floor(W * 0.66) - 2)`,
+  `rightW = innerW - 1 - leftW` (the pane divider sits at column `1 + leftW`). Prompt
+  bar top border becomes `├` + `─`×(W−2) + `┤` (T connectors joining the rails to the
+  prompt box), and the bottom border `╰─ … ─╯` closes the frame. `renderFrame` helpers:
+  `renderPromptTop` (T-border), `frameBodyRow(line W-2, W)` → `│` + line + `│`,
+  `frameInsetRow(line W-4, W)` → `│ ` + line + ` │` for dialogs. `H < 4` / `W < 12`
+  uses the legacy unframed rows.
+- Body: left conversation pane + divider `│` + right map pane (width split as above for
+  wide terminals; on narrow terminals width < 30 stacks the map pane above the
+  conversation at `innerW`; must never throw at 60x15 or 40x10).
 - Full screen (`state.mapFullscreen`, toggled by Ctrl+A): the AGENT MAP owns the
   whole body — no conversation pane, no `│` divider, no ROUND TABLE feed.
-  `renderRightPane(state, W, bodyH, true)` gets every body row (`mapH = h`, `wireH = 0`)
-  and its section header reads `◆ AGENT MAP — full screen (Ctrl+A to exit)`. Header,
-  rule, input, footer and palette keep their rows, so the frame is still exactly
-  `height` lines of `width` columns. Read defensively (`state.mapFullscreen === true`),
-  so a state without the field simply means off.
+  `renderRightPane(state, innerW, bodyH, true)` gets every body row (`mapH = h`,
+  `wireH = 0`), wrapped between the outer rails, and its section header reads
+  `◆ AGENT MAP — full screen (Ctrl+A to exit)`. Header, rails/input, footer and palette
+  keep their rows, so the frame is still exactly `height` lines of `width` columns. Read
+  defensively (`state.mapFullscreen === true`), so a state without the field simply
+  means off.
 - Left = conversation of `state.selectedAgentId`: title line with agent name, layer,
   status glyph (plus a `⌄ collapsed (Ctrl+T)` hint while `state.collapsed`; the
   Tab-to-switch hint lives only in the footer — R2 removed the duplicated title hint and
@@ -448,31 +461,33 @@ format.ts). Layout:
   recent `state.wire` entries `HH:MM A[L1] → B[L2]: preview`, newest at bottom, fit
   remaining rows.
 - Bottom — OpenCode-style prompt bar (when `H >= 4` and `W >= 12`): top border
-  `renderPromptTop(W)` → `╭` + `─`×(W−2) + `╮`; input rows are rendered by
-  `renderInputLines(state, W - 4)` then `frameInputLines()` wraps each as
-  `│ ` + exact-width inner line + ` │`, wrapped across up to 4 lines and
-  tail-windowed around the caret; the footer row is the rounded bottom border
-  (`renderFooter(state, W, true)`): `╰─ Tab switch · ^T details · /help ────
-  send → TO · <provider/model> ─╯`. The model badge (`state.modelInfo`, via
-  `modelBadgeText`) is omitted when unknown; when the border overflows the right side
-  is kept and the left hints are truncated first (`composeBorder`). Banners and the
-  disconnected state take over the same border row with their alert background
-  (`bg(95)` / `bg(237)`) and closing corner at column W (`alertBorder`), keeping the
-  text and geometry; `H < 4` / `W < 12` uses the plain input + footer rows.
-  `renderAttachmentsLine` only draws the fallback strip `📎 N attached: <leftover names>
-  (Ctrl+U clears)` when queued images are NOT all represented inline as `[Pasted image]`
-  tokens in `state.input` (it slices off `min(queued.length, countPastedImageTokens(
-  state.input))` leading paths and returns null when none remain). The row is paid for out
-  of the body budget, so the frame stays exactly `height` lines; `mapgfx.attachRows`
-  mirrors the same rule.
+  `renderPromptTop(W)` → `├` + `─`×(W−2) + `┤` (T connectors where the outer side rails
+  join the prompt box); input rows are rendered by `renderInputLines(state, W - 4)` then
+  `frameInputLines()` wraps each as `│ ` + exact-width inner line + ` │`, wrapped across
+  up to 4 lines and tail-windowed around the caret; the footer row is the rounded bottom
+  border (`renderFooter(state, W, true)`): `╰─ Tab switch · ^T details · /help ────
+  send → TO · <provider/model> ─╯`, closing the outer frame. The model badge
+  (`state.modelInfo`, via `modelBadgeText`) is omitted when unknown; when the border
+  overflows the right side is kept and the left hints are truncated first
+  (`composeBorder`). Banners and the disconnected state take over the same border row
+  with their alert background (`bg(95)` / `bg(237)`) and closing corner at column W
+  (`alertBorder`), keeping the text and geometry; `H < 4` / `W < 12` uses the plain
+  input + footer rows. `renderAttachmentsLine` only draws the fallback strip
+  `📎 N attached: <leftover names> (Ctrl+U clears)` when queued images are NOT all
+  represented inline as `[Pasted image]` tokens in `state.input` (it slices off
+  `min(queued.length, countPastedImageTokens(state.input))` leading paths and returns
+  null when none remain). It is rendered at `innerW = W - 2` and wrapped in
+  `frameBodyRow`, paid for out of the body budget, so the frame stays exactly `height`
+  lines; `mapgfx.attachRows` mirrors the same rule.
 - `state.modelPicker` (OpenCode-style model dialog): drawn by `renderModelPicker()`
   directly above the prompt bar whenever set and `H >= 10`; height is
   `modelPickerH = min(2 + clamp(visibleCount || 1, 1, 8), max(4, min(12, H - chromeH -
   inputH - attachH - 2)))`, taken out of the body budget (the command palette is
-  suppressed while the dialog is open). Rows: top border
-  `╭─ Select model ──── search: <query> ─╮` (the search hint is dropped on narrow
-  panes so the title stays whole); one boxed row per visible item
-  `│ ▸ ● openai/gpt-4o  active   │` / `│   openai/gpt-4o-mini  live │` with
+  suppressed while the dialog is open). The dialog is rendered at `dialogW = W - 4` and
+  wrapped by `frameInsetRow` → `│ ` + dialog row + ` │`, keeping the outer side rails
+  intact. Dialog rows: top border `╭─ Select model ──── search: <query> ─╮` (the search
+  hint is dropped on narrow panes so the title stays whole); one boxed row per visible
+  item `│ ▸ ● openai/gpt-4o  active   │` / `│   openai/gpt-4o-mini  live │` with
   provider dim, `/` dim, model bright, selected row `bg(236)` full width
   (`boxContentRow`), the active row marked `●` + `active`; empty results show
   `no models match "<query>"`; bottom border `╰─ ↑↓ select · Enter switch · type to
@@ -481,10 +496,11 @@ format.ts). Layout:
   `rows`.
 - Command palette (while the input starts with `/`): drawn directly above the input
   rule, only when `H >= 10`; its rows come out of the body budget. **Softer bordered
-  dialog** matching the model picker: top border `composeBorder` →
-  `╭─ ◆ COMMANDS ─────╮` (muted bold-110 title, no filled background); middle rows via
-  `boxContentRow` → `│ ▸ /usage  description │` (selected row full-width `bg(236)`,
-  usage bold-110/231, description fg 252/244; empty result row
+  dialog** matching the model picker, rendered at `dialogW = W - 4` and wrapped inset in
+  the outer frame via `frameInsetRow` → `│ ╭─ ◆ COMMANDS ─────╮ │`: top border
+  `composeBorder` → `╭─ ◆ COMMANDS ─────╮` (muted bold-110 title, no filled background);
+  middle rows via `boxContentRow` → `│ ▸ /usage  description │` (selected row
+  full-width `bg(236)`, usage bold-110/231, description fg 252/244; empty result row
   `  No matching commands — press Esc to clear` dim italic); bottom border
   `╰─ ↑/↓ select · Tab complete · Enter run · Esc close ── N/M ─╯` with the selected
   position (`selected+1/items.length`, or `0`) right-aligned. Height
@@ -1462,3 +1478,90 @@ This section records the shipped design of the pending-request batches (`PENDING
   (rounded header + palette)`, updated header/runtime/ctrlV expectations. README adds
   "Pasting into the prompt" and documents the soft rounded header + palette; `docs/SPEC.md`
   contract sections above are updated.
+
+---
+
+## OpenCode Go provider support (follow-up after v0.1.14)
+
+- **`src/providers.ts`:** `PROVIDER_PRESETS` gains a 30th built-in preset, `opencode-go`
+  (`label: "OpenCode Go"`), placed with the hosted providers before `openkodo`:
+  - `baseUrl: "https://opencode.ai/inference/go/openai/v1"` (chat endpoint resolves to
+    `https://opencode.ai/inference/go/openai/v1/chat/completions`, and `<base>/models`
+    serves the Go model list);
+  - `envKeys: ["OPENCODE_API_KEY"]`, `docs: "https://opencode.ai/docs/console/go/"`;
+  - `defaultModel: "deepseek-v4.1-flash"` with a static chat-only `models` catalog
+    (`deepseek-v4.1-flash`, `deepseek-v4-pro`, `glm-5.3`, `glm-5.3-flash`, `grok-4.7`,
+    `gpt-5.6-luna`, `gpt-6-luna`, `claude-haiku-5-5`, `kimi-k3`, `kimi-k3.1-pro`,
+    `mimo-v2.6-flash`, `mimo-v2.6-pro`, `minimax-m3`, `minimax-m3.1-flash`, `minimax-m4`,
+    `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `qwen4-max`, `gemini-4-argon`,
+    `glm-5.4`, `longcat-2.5`, `hy4`, `hy4-flash`, `step-5`, `muse-ember-1.1`,
+    `deepseek-v4.1-flash-fast`, `glm-5.3-fast`, `kimi-k3.1-pro-fast`,
+    `iceman-contributor-free`, `beam-contributor`, `subq-savant-1.4-free`); decision
+    and embedding models are excluded; live detection/caching and `--model auto` still
+    work as for every preset;
+  - `sessionHeader: "x-opencode-session"` on `ProviderPreset` (optional field) so the
+    runtime knows the Go gateway requires a stable per-session id.
+  - `detectModels()` now also sends `User-Agent: inception/<VERSION>` by default (custom
+    `headers` still win).
+- **`src/runtime.ts`:** new private `chatHeaders(provider, sessionId)` merges
+  `provider.headers` and, when the resolved provider's preset declares a `sessionHeader`
+  not already present (case-insensitive in configured headers), adds
+  `<sessionHeader>: <sessionId>`. Both `runLoop` and `summarizePrefix` use it, so every
+  OpenCode Go request (including compaction summaries and later turns/restarts of the
+  same session) carries the same `x-opencode-session` value equal to the Inception session
+  id; a user-supplied header of that name is respected.
+- **`src/llm.ts`:** `streamChat` adds default `User-Agent: inception/${VERSION}` to every
+  chat request (before `opts.headers`, so explicit custom headers can override); auth is
+  the existing `Authorization: Bearer <OPENCODE_API_KEY>`.
+- **`src/modelpick.ts`:** comment count updated from 29 to 30 presets.
+- **Tests:** `test/providers.test.ts` (preset fields/default model/sessionHeader/catalog,
+  hosted ordering before `openkodo`, `OPENCODE_API_KEY` auto-selection to `opencode-go`),
+  `test/providers-runtime.test.ts` new `OpenCode Go chat requests` suite (`providers.use`
+  default model + `OPENCODE_API_KEY`; real `streamChat` against a local mock: Bearer auth,
+  `User-Agent: inception/<VERSION>`, `x-opencode-session` equal to the session id and
+  stable across two turns, default model `deepseek-v4.1-flash`), `test/llm.test.ts`
+  (`User-Agent` on streamed chat requests).
+  `README.md` lists `opencode-go` among built-in providers and adds an "OpenCode Go"
+  subsection; this section documents the contract.
+
+---
+
+## Clean header + complete outer frame (follow-up after v0.1.14)
+
+- **Clean top bar (`src/render.ts` `renderHeader`):** the header is now only
+  `╭ ≽^•⩊•^≼ INCEPTION · <title> ─── ● connected ╮` (or `○ offline`). The session id,
+  `slots r/m`, `queued q` and `agents n` tokens are gone from the top bar; total counts
+  stay in the panes (map header/`/providers`). Title truncation is 40 cols; fit drops the
+  title first, then the connection, then truncates the brand last. No background fill.
+- **Complete outer frame (`src/render.ts`):** for `boxedPrompt` (`H >= 4 && W >= 12`) the
+  header's rounded top corners continue into `│` side rails at columns 0 and W-1 on every
+  body row, attach row, dialog row and input row. Body interior width is `innerW = W - 2`;
+  the split uses `leftW = max(1, floor(W * 0.66) - 2)` and
+  `rightW = innerW - 1 - leftW` so the right pane keeps its historical width and the
+  two frame columns come out of the conversation pane (`divider` at column `1 + leftW`).
+  `frameBodyRow(line, W)` wraps a width-(W-2) line in `│` rails; `frameInsetRow(line, W)`
+  wraps a width-(W-4) dialog row as `│ ` + line + ` │`.
+- **T-connector prompt border:** `renderPromptTop(W)` now returns
+  `├` + `─`×(W−2) + `┤`, joining the side rails to the prompt box; the input rows
+  (`│ > … │`) and bottom border (`╰─ … ─╯`) close the same frame. `H === 4` uses the same
+  T-border with no body rows; `H < 4` or `W < 12` keeps the legacy unframed rows.
+- **Dialogs & attach row:** command palette and model picker render at `W - 4` and are
+  wrapped by `frameInsetRow`, so outer rails stay continuous around them
+  (`│ ╭─ ◆ COMMANDS ─…╮ │`); the optional attachment strip renders at `innerW` and is
+  wrapped by `frameBodyRow`.
+- **`src/mapgfx.ts` geometry mirror:** `mapPaneGeometry` now uses the framed interior:
+  `framed = W >= 12`, `interiorW = W - 2`, `interiorCol0 = 1`, fullscreen/stacked
+  `col = 2`, split `leftW = floor(W * 0.66) - 2`, `col = interiorCol0 + leftW + 2`
+  (1-based), `paneW = interiorW - 1 - leftW`. `paletteRows` also matches the current
+  bordered palette height (`2 + items`, clamped 4..12) and suppresses the palette while
+  `modelPicker` is open.
+- **Narrow-pane preservation:** the empty-transcript/no-agent placeholder drops its
+  two-space indent when the pane is too narrow, so `No transcript yet.` / `No agent
+  selected.` stay whole at 20x10 inside the frame.
+- **Tests:** `test/render.test.ts` helper `frameGeo(width)` drives left/right pane
+  slicing and divider positions; updated header assertions (clean title/connection, no
+  counters/session id), frame rails/T-border prompt assertions, inset palette/model
+  picker markers, full-screen interior geometry, narrow-stack placeholder checks;
+  `test/mapgfx.test.ts` fullscreen geometry expects the frame interior (`W - 2`, col 2);
+  `test/command-palette.test.ts` passes unchanged with the inset dialog. README and this
+  section document the new layout.

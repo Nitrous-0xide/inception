@@ -936,6 +936,23 @@ export class InceptionRuntime {
 		}
 	}
 
+	/**
+	 * Per-request headers for a chat call: the provider's configured headers plus
+	 * any required conversation header (OpenCode Go needs a stable
+	 * `x-opencode-session` per session). A user-configured header wins.
+	 */
+	private chatHeaders(provider: ProviderConfig, sessionId: string): Record<string, string> | undefined {
+		const headers: Record<string, string> = { ...(provider.headers ?? {}) };
+		const sessionHeader = provider.provider ? getPreset(provider.provider)?.sessionHeader : undefined;
+		if (sessionHeader) {
+			const lower = sessionHeader.toLowerCase();
+			if (!Object.keys(headers).some((k) => k.toLowerCase() === lower)) {
+				headers[sessionHeader] = sessionId;
+			}
+		}
+		return Object.keys(headers).length ? headers : undefined;
+	}
+
 	/** One summarisation LLM call over the old prefix. Throws on failure. */
 	private async summarizePrefix(agent: AgentState, prefix: LlmMessage[]): Promise<string> {
 		const provider = await this.getProvider();
@@ -955,7 +972,7 @@ export class InceptionRuntime {
 			tools: [],
 			signal: agent.abort?.signal,
 			maxTokens: provider.maxTokens ?? this.config.maxTokens,
-			headers: provider.headers,
+			headers: this.chatHeaders(provider, agent.def.sessionId),
 		});
 		const text = typeof result?.content === "string" ? result.content.trim() : "";
 		if (!text) throw new Error("summariser returned no content");
@@ -1956,7 +1973,7 @@ export class InceptionRuntime {
 					tools: toolDefs,
 					signal,
 					maxTokens: provider.maxTokens ?? this.config.maxTokens,
-					headers: provider.headers,
+					headers: this.chatHeaders(provider, sessionId),
 					onContent: (delta) => {
 						if (!delta) return;
 						this.emit({

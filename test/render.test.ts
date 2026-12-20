@@ -340,20 +340,51 @@ function collapsed(frame: string): string {
 	return stripAnsi(frame).replace(/\s+/g, " ");
 }
 
+/**
+ * Outer-frame geometry for a terminal `width`: framed terminals (W >= 12) have
+ * side rails at columns 0 and W-1, an interior W-2 wide, and the split keeps
+ * the right pane's historical width by taking the frame columns from the left.
+ */
+function frameGeo(width: number): {
+	framed: boolean;
+	start: number;
+	innerW: number;
+	leftW: number;
+	divider: number;
+	rightStart: number;
+	rightEnd: number;
+} {
+	const framed = width >= 12;
+	const start = framed ? 1 : 0;
+	const innerW = framed ? Math.max(1, width - 2) : width;
+	const leftW =
+		width < 30
+			? innerW
+			: Math.max(1, Math.floor(width * LEFT_FRACTION) - (framed ? 2 : 0));
+	return {
+		framed,
+		start,
+		innerW,
+		leftW,
+		divider: start + leftW,
+		rightStart: framed ? start + leftW + 1 : leftW + 1,
+		rightEnd: framed ? width - 1 : width,
+	};
+}
+
 /** Text of the left (conversation) pane, joined so wrapped phrases can be matched. */
 function leftText(frame: string, width: number): string {
-	const lw = Math.floor(width * LEFT_FRACTION);
+	const geo = frameGeo(width);
 	return plainLines(frame)
-		.map((l) => l.slice(0, lw))
+		.map((l) => l.slice(geo.start, geo.start + geo.leftW))
 		.join(" ")
 		.replace(/\s+/g, " ");
 }
 
 /** The right (agent map / round table) pane lines of a frame. */
 function rightLines(frame: string, width: number): string[] {
-	const lw = Math.floor(width * LEFT_FRACTION);
-	const from = lw + 1; // skip the "│" divider column
-	return plainLines(frame).map((l) => l.slice(from));
+	const geo = frameGeo(width);
+	return plainLines(frame).map((l) => l.slice(geo.rightStart, geo.rightEnd));
 }
 
 /** Right-pane rows as the map sees them (trailing padding stripped). */
@@ -449,16 +480,18 @@ describe("frame geometry", () => {
 
 describe("pane split", () => {
 	test("conversation pane is 66% of the width; the divider separates the panes", () => {
-		// floor(120 * 0.66) = 79 -> "│" at 79, right pane 40 wide
+		// Framed 120 cols: outer rails at 0/119, interior 118; left 77 -> divider at 78, right pane 40 wide
 		const frame = renderFrame(STATE, 120, 40);
 		assertDims(frame, 120, 40);
-		const lw = Math.floor(120 * LEFT_FRACTION);
-		expect(lw).toBe(79);
-		expect(120 - 1 - lw).toBe(40);
+		const geo = frameGeo(120);
+		expect(geo.innerW).toBe(118);
+		expect(geo.leftW).toBe(77);
+		expect(geo.divider).toBe(78);
+		expect(geo.rightEnd - geo.rightStart).toBe(40);
 		const body = plainLines(frame).slice(2, -3); // skip the header + title row
 		expect(body.length).toBeGreaterThan(10);
 		for (const row of body) {
-			expect(row[lw]).toBe("│");
+			expect(row[geo.divider]).toBe("│");
 		}
 		// the right pane holds the agent map, the left one the transcript
 		const right = rightText(frame, 120).join("\n");
@@ -471,15 +504,16 @@ describe("pane split", () => {
 		const sentence = "WIDEPANECHECK Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor.";
 		const s = mkState({ logs: { a0: [mkLog({ id: "w", type: "user", text: sentence })] }, pending: {} });
 		const frame = renderFrame(s, 120, 40);
-		const lw = Math.floor(120 * LEFT_FRACTION);
+		const geo = frameGeo(120);
 		// the first rendered row carries far more than the old 44% slice could hold
 		const row = plainLines(frame).find((r) => r.includes("WIDEPANECHECK"))!;
 		expect(row).toBeDefined();
-		expect(row.slice(0, lw)).toContain("consectetur");
+		const left = row.slice(geo.start, geo.start + geo.leftW);
+		expect(left).toContain("consectetur");
 		// the line carries content past the old 44% slice (52 columns), which proves
 		// the transcript is laid out for the wider pane (the clean transcript has no
 		// timestamp gutter, so text starts 6 columns earlier than it used to)
-		expect(row.slice(0, lw).replace(/\s+$/, "").length).toBeGreaterThan(Math.floor(120 * 0.44));
+		expect(left.replace(/\s+$/, "").length).toBeGreaterThan(Math.floor(120 * 0.44));
 	});
 
 	test("narrow terminals stack the panes instead of splitting them", () => {
@@ -503,17 +537,18 @@ describe("header, input and footer", () => {
 	const frame = renderFrame(STATE, 120, 40);
 	const plain = plainText(frame);
 
-	test("header shows brand, session, title, slots, queued, agents and connection", () => {
+	test("header is clean: brand, session title and connection only, no counters or session id", () => {
 		const header = plainLines(frame)[0]!;
 		expect(header).toContain("INCEPTION");
-		expect(header).toContain("session s1");
 		expect(header).toContain("Build the inception renderer");
-		expect(header).toContain("slots 5/20");
-		expect(header).toContain("queued 2");
-		expect(header).toContain("agents 8");
 		expect(header).toContain("● connected");
+		// The old cluttered metadata is gone from the top bar.
+		expect(header).not.toContain("session s1");
+		expect(header).not.toContain("slots ");
+		expect(header).not.toContain("queued ");
+		expect(header).not.toContain("agents ");
 		// Soft rounded header: starts with the cat face after the corner, no heavy bg bar.
-		expect(header.startsWith(`╭ ${CAT_FACE_ONE_LINE} INCEPTION`)).toBe(true);
+		expect(header.startsWith(`╭ ${CAT_FACE_ONE_LINE} INCEPTION · Build the inception renderer`)).toBe(true);
 		expect(header.endsWith("╮")).toBe(true);
 		expect(header).not.toContain("◆");
 		// …and the face is drawn in one of the LOGO_PINK colours.
@@ -601,7 +636,7 @@ describe("header, input and footer", () => {
 		const bodyRows = (fr: string) =>
 			plainLines(fr)
 				.slice(1, -1)
-				.filter((r) => r[Math.floor(60 * LEFT_FRACTION)] === "│").length;
+				.filter((r) => r[frameGeo(60).divider] === "│").length;
 		expect(bodyRows(f)).toBeLessThan(bodyRows(shortFrame));
 		// and the same holds for a tiny frame
 		assertDims(renderFrame(mkState({ input: longInput }), 40, 10), 40, 10);
@@ -862,7 +897,7 @@ describe("conversation pane", () => {
 		const s = mkState({ logs: { a0: logs }, pending: {} });
 		const f = renderFrame(s, 120, 40);
 		assertDims(f, 120, 40);
-		const left = plainLines(f).map((l) => l.slice(0, Math.floor(120 * LEFT_FRACTION)).replace(/\s+$/, ""));
+		const left = plainLines(f).map((l) => l.slice(frameGeo(120).start, frameGeo(120).divider).replace(/\s+$/, ""));
 		const at = (needle: string) => left.findIndex((l) => l.includes(needle));
 		const i1 = at("USERBLOCK one");
 		const i2 = at("ASSISTANTBLOCK reply");
@@ -979,7 +1014,7 @@ describe("image attachments", () => {
 		const plainRows = plainLines(f);
 		const att = plainRows.findIndex((r) => r.includes("📎"));
 		expect(att).toBeGreaterThan(0);
-		expect(plainRows[att + 1]).toMatch(/^╭─+╮$/);
+		expect(plainRows[att + 1]).toMatch(/^├─+┤$/);
 		expect(plainRows[att + 2]).toContain("> ");
 		// the footer is still the last row (never amputated)
 		expect(lines[lines.length - 1]).toContain("send → TO");
@@ -1075,7 +1110,7 @@ describe("image attachments", () => {
 		const att = plainRows.findIndex((r) => r.includes("📎"));
 		expect(cmd).toBeGreaterThan(0);
 		expect(att).toBeGreaterThan(cmd);
-		expect(plainRows[plainRows.length - 3]).toMatch(/^╭─+╮$/);
+		expect(plainRows[plainRows.length - 3]).toMatch(/^├─+┤$/);
 		expect(plainRows[plainRows.length - 2]).toContain("> ");
 		expect(plainRows[plainRows.length - 1]).toContain("send → TO");
 	});
@@ -1149,7 +1184,7 @@ describe("user log entries with images", () => {
 		});
 		const f = renderFrame(withBlank, 100, 20);
 		assertDims(f, 100, 20);
-		const left = plainLines(f).map((l) => l.slice(0, Math.floor(100 * LEFT_FRACTION)).replace(/\s+$/, ""));
+		const left = plainLines(f).map((l) => l.slice(frameGeo(100).start, frameGeo(100).divider).replace(/\s+$/, ""));
 		const iUser = left.findIndex((l) => l.includes("first"));
 		const iImg = left.findIndex((l) => l.includes("🖼"));
 		const iAsst = left.findIndex((l) => l.includes("second"));
@@ -1187,14 +1222,16 @@ describe("full-screen agent map", () => {
 		expect(plain).not.toContain("▌");
 		expect(plain).not.toContain("YOU:");
 		expect(plain).not.toContain("Please inspect the repo");
-		// no divider column at the 66% split position
-		const lw = Math.floor(120 * LEFT_FRACTION);
+		// no pane divider at the split position (only the outer frame rails remain)
+		const geo = frameGeo(120);
 		for (const row of plainLines(full).slice(2, -3)) {
-			expect(row[lw]).not.toBe("│");
+			expect(row[0]).toBe("│");
+			expect(row[119]).toBe("│");
+			expect(row[geo.divider]).not.toBe("│");
 		}
 		// …while the normal frame has all of those
 		expect(plainText(normal)).toContain("▌");
-		expect(plainLines(normal).slice(2, -3).every((r) => r[lw] === "│")).toBe(true);
+		expect(plainLines(normal).slice(2, -3).every((r) => r[geo.divider] === "│")).toBe(true);
 	});
 
 	test("the section title advertises the mode and the round table is dropped", () => {
@@ -1215,8 +1252,8 @@ describe("full-screen agent map", () => {
 	test("header, rule, input and footer keep their rows", () => {
 		const lines = plainLines(full);
 		expect(lines[0]).toContain("INCEPTION");
-		expect(lines[0]).toContain("session s1");
-		expect(lines[lines.length - 3]).toMatch(/^╭─+╮$/);
+		expect(lines[0]).toContain("Build the inception renderer");
+		expect(lines[lines.length - 3]).toMatch(/^├─+┤$/);
 		expect(lines[lines.length - 2]).toContain("> please run the tests█");
 		expect(lines[lines.length - 1]).toContain("send → TO");
 		expect(lines[lines.length - 1]).toContain("Tab");
@@ -1237,21 +1274,21 @@ describe("full-screen agent map", () => {
 			expect(faceRow).toBeDefined();
 			const cols = [...faceRow!.matchAll(/│o_o│/g)].map((m) => m.index ?? 0);
 			expect(cols.length).toBe(2);
-			const leftW = Math.floor(w * LEFT_FRACTION);
+			const geo = frameGeo(w);
 			// the star is spread across the frame: the two faces are far apart
 			expect(Math.abs(cols[0]! - cols[1]!)).toBeGreaterThan(10);
-			// and the map's own drawing reaches past the 66% divider column, which the
-			// old right-pane-only map could never do (rows are padded to full width,
-			// so measure the RIGHTMOST NON-SPACE column)
+			// and the map's own drawing reaches past the split divider column, which
+			// the old right-pane-only map could never do (rows are padded to full
+			// width, so measure the RIGHTMOST NON-SPACE column)
 			const rightmost = Math.max(...rows.slice(2, -3).map((r) => r.replace(/\s+$/, "").length));
-			expect(rightmost).toBeGreaterThan(leftW + 5);
+			expect(rightmost).toBeGreaterThan(geo.divider + 5);
 
 			// in the normal split the faces live inside the right pane instead
 			const split = plainLines(renderFrame(STATE, w, 40)).find((r) => r.includes("│o_o│"));
 			expect(split).toBeDefined();
 			const splitCols = [...split!.matchAll(/│o_o│/g)].map((m) => m.index ?? 0);
 			expect(splitCols.length).toBeGreaterThanOrEqual(1);
-			expect(splitCols.every((c) => c > leftW)).toBe(true);
+			expect(splitCols.every((c) => c > geo.divider)).toBe(true);
 		}
 	});
 
@@ -1709,10 +1746,10 @@ describe("agent map", () => {
 		expect(toRow).toContain("Orchestrate");
 		expect(rightRow(wide, 280, "[L1] Workers0")).toBeDefined();
 		// the map never pushes the pane divider around in the body rows
-		const lw = Math.floor(280 * LEFT_FRACTION);
+		const geo = frameGeo(280);
 		for (const raw of wide.split("\n").slice(1, -3)) {
 			expect(strWidth(raw)).toBe(280);
-			expect(stripAnsi(raw)[lw]).toBe("│");
+			expect(stripAnsi(raw)[geo.divider]).toBe("│");
 		}
 		// nothing from the map leaks into the conversation pane slice
 		const leftOnly = leftText(frame, 120);
@@ -2259,10 +2296,11 @@ describe("collapsed details", () => {
 		assertDims(b, 120, 40);
 		expect(b).not.toBe(a);
 		// the squashed transcript occupies strictly fewer left-pane rows
+		const geo = frameGeo(120);
 		const used = (f: string) =>
 			plainLines(f)
 				.slice(1, -3)
-				.map((l) => l.slice(0, Math.floor(120 * LEFT_FRACTION)).replace(/\s+$/, ""))
+				.map((l) => l.slice(geo.start, geo.start + geo.leftW).replace(/\s+$/, ""))
 				.filter((l) => l.length > 0).length;
 		expect(used(b)).toBeLessThan(used(a));
 	});
@@ -2316,10 +2354,11 @@ describe("collapsed details", () => {
 		expect(resultRows.length).toBe(1);
 		expect(resultRows[0]).toContain("…");
 		// strictly fewer transcript rows than the expanded rendering
+		const geo = frameGeo(120);
 		const countResultRows = (f: string) =>
 			plainLines(f)
 				.slice(0, 40)
-				.map((l) => l.slice(0, Math.floor(120 * LEFT_FRACTION)))
+				.map((l) => l.slice(geo.start, geo.start + geo.leftW))
 				.filter((l) => /spawned Scout|result payload|at layer 1/.test(l)).length;
 		expect(countResultRows(shut)).toBeLessThan(countResultRows(open));
 	});
@@ -2634,10 +2673,10 @@ describe("empty-transcript cat face", () => {
 	 * is skipped: its brand mark is the same face, so it must not be counted.
 	 */
 	function paneRows(frame: string, width: number): string[] {
-		const lw = Math.floor(width * LEFT_FRACTION);
+		const geo = frameGeo(width);
 		return plainLines(frame)
 			.slice(1)
-			.map((l) => l.slice(0, lw));
+			.map((l) => l.slice(geo.start, geo.start + geo.leftW));
 	}
 
 	/** The conversation pane rows that carry the cat face. */
@@ -2657,8 +2696,8 @@ describe("empty-transcript cat face", () => {
 		expect(left).toContain("Type below and press Enter to message Scout.");
 		// the face sits ABOVE the hint
 		const rows = plainLines(f);
-		const paneW120 = Math.floor(120 * LEFT_FRACTION);
-		const faceRow = rows.findIndex((l, i) => i > 0 && l.slice(0, paneW120).includes(CAT_FACE_ONE_LINE));
+		const geo = frameGeo(120);
+		const faceRow = rows.findIndex((l, i) => i > 0 && l.slice(geo.start, geo.start + geo.leftW).includes(CAT_FACE_ONE_LINE));
 		const hintRow = rows.findIndex((l) => l.includes("No transcript yet."));
 		expect(faceRow).toBeGreaterThan(0); // row 0 is the header mark
 		expect(hintRow).toBeGreaterThan(faceRow);
@@ -2666,17 +2705,17 @@ describe("empty-transcript cat face", () => {
 
 	test("the splash face wears the slate accent: its raw line carries a LOGO_PINK foreground code", () => {
 		const f = renderFrame(emptyState(), 120, 40);
-		const paneW = Math.floor(120 * LEFT_FRACTION);
+		const geo = frameGeo(120);
 		const raw = f
 			.split("\n")
 			.slice(1)
-			.find((l) => stripAnsi(l).slice(0, paneW).includes(CAT_FACE_ONE_LINE));
+			.find((l) => stripAnsi(l).slice(geo.start, geo.start + geo.leftW).includes(CAT_FACE_ONE_LINE));
 		expect(raw).toBeDefined();
 		expect(LOGO_PINK.some((c) => raw!.includes(`\x1b[38;5;${c}m`))).toBe(true);
 	});
 
 	test("the splash face is centred inside the conversation pane", () => {
-		const paneW = Math.floor(120 * LEFT_FRACTION);
+		const paneW = frameGeo(120).leftW;
 		const f = renderFrame(emptyState(), 120, 40);
 		const row = faceRows(f, 120)[0]!;
 		expect(row).toBeDefined();
@@ -2740,11 +2779,11 @@ describe("empty-transcript cat face", () => {
 		expect(left).toContain("No agent selected.");
 		expect(left).toContain("Press Tab to pick an agent on the map.");
 		// it wears the accent too
-		const paneW = Math.floor(80 * LEFT_FRACTION);
+		const geo80 = frameGeo(80);
 		const raw = f
 			.split("\n")
 			.slice(1)
-			.find((l) => stripAnsi(l).slice(0, paneW).includes(CAT_FACE_ONE_LINE))!;
+			.find((l) => stripAnsi(l).slice(geo80.start, geo80.start + geo80.leftW).includes(CAT_FACE_ONE_LINE))!;
 		expect(LOGO_PINK.some((c) => raw.includes(`\x1b[38;5;${c}m`))).toBe(true);
 		// …and it degrades on a tiny pane
 		const tiny = renderFrame(noAgent(), 20, 10);
@@ -2779,8 +2818,8 @@ describe("empty-transcript cat face", () => {
 		] as const) {
 			const f = renderFrame(emptyState(), w, h);
 			assertDims(f, w, h);
-			// the pane is the full width below 30 cols (stacked layout), else 66%
-			const paneW = w < 30 ? w : Math.floor(w * LEFT_FRACTION);
+			// the pane fills the frame interior below 30 cols (stacked layout)
+			const paneW = frameGeo(w).leftW;
 			for (const row of paneRows(f, w)) {
 				const at = row.indexOf(CAT_FACE_ONE_LINE);
 				if (at < 0) continue;
@@ -2798,11 +2837,11 @@ describe("empty-transcript cat face", () => {
 		// tick 0 is sane: the header brand mark rests on the first palette entry
 		expect(frames[0]!.split("\n")[0]).toContain(`\x1b[38;5;${LOGO_PINK[0]}m${CAT_FACE_ONE_LINE}`);
 		// and the splash face starts on the same palette entry
-		const paneW = Math.floor(120 * LEFT_FRACTION);
+		const geo = frameGeo(120);
 		const splash0 = frames[0]!
 			.split("\n")
 			.slice(1)
-			.find((l) => stripAnsi(l).slice(0, paneW).includes(CAT_FACE_ONE_LINE))!;
+			.find((l) => stripAnsi(l).slice(geo.start, geo.start + geo.leftW).includes(CAT_FACE_ONE_LINE))!;
 		expect(splash0).toContain(`\x1b[38;5;${LOGO_PINK[0]}m${CAT_FACE_ONE_LINE}`);
 		// over 8 ticks the header mark walks all four slate tones
 		const seen = new Set<number>();
@@ -2959,11 +2998,11 @@ describe("R2 cleaner conversation frame", () => {
 		expect(plain).not.toContain("(Tab: switch agent)");
 		expect(plain).not.toContain("(Tab ⇄)");
 		const rows = plainLines(frame);
-		const lw = Math.floor(120 * LEFT_FRACTION);
+		const geo = frameGeo(120);
 		expect(rows[1]).toContain("▸ TO [L0]");
 		// No left-pane row in the body is a bare `─` rubric: the title is followed
-		// directly by transcript rows (the full-width input rule at -3 is outside).
-		const leftBody = rows.slice(1, -3).map((r) => r.slice(0, lw).trim());
+		// directly by transcript rows (the prompt divider at -3 is outside).
+		const leftBody = rows.slice(1, -3).map((r) => r.slice(geo.start, geo.start + geo.leftW).trim());
 		expect(leftBody.some((r) => /^─+$/.test(r))).toBe(false);
 		const footer = rows[rows.length - 1]!;
 		expect(footer).toContain("Tab");
@@ -3018,7 +3057,8 @@ describe("R4 calmer main pane — fewer flashing lights", () => {
 		const frames = [0, 1, 2, 3, 5].map((tick) => renderFrame({ ...STATE, tick }, 120, 40));
 		const rightHeader = frames.map((f) => {
 			const raw = f.split("\n").find((l) => stripAnsi(l).includes("AGENT MAP"))!;
-			const cut = raw.indexOf("│");
+			const first = raw.indexOf("│");
+			const cut = raw.indexOf("│", first + 1); // past the outer left rail → pane divider
 			return raw.slice(cut);
 		});
 		expect(new Set(rightHeader).size).toBe(1);
@@ -3091,7 +3131,7 @@ describe("OpenCode-style prompt bar", () => {
 		assertDims(f, 100, 24);
 		const rows = plainLines(f);
 		const top = rows[rows.length - 3]!;
-		expect(top).toMatch(/^╭─+╮$/);
+		expect(top).toMatch(/^├─+┤$/);
 		const inputRow = rows[rows.length - 2]!;
 		expect(inputRow.startsWith("│ ")).toBe(true);
 		expect(inputRow.endsWith(" │")).toBe(true);
@@ -3117,7 +3157,7 @@ describe("OpenCode-style prompt bar", () => {
 			const f = renderFrame(mkState({ logs: { a0: [] }, pending: {} }), w, h);
 			assertDims(f, w, h);
 			const rows = plainLines(f);
-			const topIdx = rows.findIndex((r, i) => i > 0 && /^╭─+╮$/.test(r));
+			const topIdx = rows.findIndex((r, i) => i > 0 && /^├─+┤$/.test(r));
 			expect(topIdx).toBeGreaterThanOrEqual(1);
 			expect(rows[rows.length - 1]).toMatch(/^╰─.*─╯$/);
 			expect(rows[rows.length - 1]).not.toContain("undefined/undefined");
@@ -3135,7 +3175,9 @@ describe("OpenCode-style prompt bar", () => {
 		const f = renderFrame(mkState({ input: longInput }), 60, 15);
 		assertDims(f, 60, 15);
 		const rows = plainLines(f);
-		const inputRows = rows.filter((r) => /^│ [> ]/.test(r));
+		const topIdx = rows.findIndex((r, i) => i > 0 && /^├─+┤$/.test(r));
+		expect(topIdx).toBeGreaterThan(0);
+		const inputRows = rows.slice(topIdx + 1, -1);
 		expect(inputRows.length).toBeGreaterThanOrEqual(2);
 		for (const r of inputRows) {
 			expect(r.startsWith("│ ")).toBe(true);
@@ -3192,7 +3234,7 @@ describe("OpenCode-style model picker dialog", () => {
 		// dialog is above the prompt bar
 		const rows = plainLines(f);
 		const dialogTop = rows.findIndex((r) => r.includes("Select model"));
-		const promptTop = rows.findIndex((r) => /^╭─+╮$/.test(r));
+		const promptTop = rows.findIndex((r) => /^├─+┤$/.test(r));
 		expect(dialogTop).toBeGreaterThan(1);
 		expect(dialogTop).toBeLessThan(promptTop);
 		// the selected row carries the highlight background
@@ -3291,8 +3333,26 @@ describe("softer chrome (rounded header + palette)", () => {
 		expect(header.endsWith("╮")).toBe(true);
 		expect(header).toContain("● connected");
 		expect(rawHeader).not.toContain("\x1b[48;5;236m");
-		// the connection state sits on the soft right side
-		expect(header.indexOf("● connected")).toBeGreaterThan(header.indexOf("agents 8"));
+		// clean header: the connection state sits on the right of the title only
+		expect(header.indexOf("● connected")).toBeGreaterThan(header.indexOf("Build the inception renderer"));
+		expect(header).not.toContain("slots ");
+		expect(header).not.toContain("queued ");
+		expect(header).not.toContain("agents ");
+	});
+
+	test("the header top border connects to the prompt bar via side rails and T connectors", () => {
+		const f = renderFrame(STATE, 120, 40);
+		assertDims(f, 120, 40);
+		const rows = plainLines(f);
+		expect(rows[0]!.startsWith("╭")).toBe(true);
+		expect(rows[0]!.endsWith("╮")).toBe(true);
+		const tRow = rows.findIndex((r) => /^├─+┤$/.test(r));
+		expect(tRow).toBeGreaterThan(1);
+		for (const row of rows.slice(1, tRow)) {
+			expect(row.startsWith("│")).toBe(true);
+			expect(row.endsWith("│")).toBe(true);
+		}
+		expect(rows[rows.length - 1]).toMatch(/^╰─.*─╯$/);
 	});
 
 	test("the command palette uses the same bordered dialog rows as the model picker", () => {
@@ -3312,13 +3372,13 @@ describe("softer chrome (rounded header + palette)", () => {
 		assertDims(f, 100, 24);
 		const rows = plainLines(f);
 		const top = rows.find((r) => r.includes("COMMANDS"))!;
-		expect(top).toMatch(/^╭─ ◆ COMMANDS ─+╮$/);
+		expect(top).toMatch(/^│ ╭─ ◆ COMMANDS ─+╮ │$/);
 		expect(top).not.toContain("\x1b[48;5;236m");
 		const sel = rows.find((r) => r.includes("▸ /maxagents [N]"))!;
-		expect(sel).toMatch(/^│ ▸ \/maxagents \[N\].*│$/);
+		expect(sel).toMatch(/^│ │ ▸ \/maxagents \[N\].*│ │$/);
 		const bottom = rows.find((r) => r.includes("↑/↓ select"))!;
-		expect(bottom.startsWith("╰─")).toBe(true);
-		expect(bottom.endsWith("─╯")).toBe(true);
+		expect(bottom.startsWith("│ ╰─")).toBe(true);
+		expect(bottom.endsWith("─╯ │")).toBe(true);
 		expect(f).toContain("\x1b[48;5;236m"); // selected row highlight stays
 	});
 });

@@ -7,6 +7,7 @@
  */
 
 import { resolveChatEndpoint } from "./config";
+import { VERSION } from "./version";
 import type {
   ChatFn,
   ChatOptions,
@@ -537,6 +538,7 @@ export const streamChat: ChatFn = async (opts: ChatOptions): Promise<ChatResult>
       res = await fetch(endpoint, {
         method: "POST",
         headers: {
+          "User-Agent": `inception/${VERSION}`,
           ...(opts.headers ?? {}),
           ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
           "Content-Type": "application/json",

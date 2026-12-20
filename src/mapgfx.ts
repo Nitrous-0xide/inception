@@ -31,10 +31,13 @@
  *                 row of the right pane is the "AGENT MAP" section header, so
  *                 the map CONTENT starts on frame row 3.
  *   bodyH       = H - 3 (chrome) - inputH - paletteH - attachH
- *   fullscreen  : pane = whole width, contentH = bodyH - 1, col 1
- *   W < 30      : stacked; pane = whole width, rightH = floor(bodyH*0.55),
- *                 contentH = mapH - 1, col 1
- *   W >= 30     : leftW = floor(W*0.66), pane = W-1-leftW, col = leftW + 2
+ *   framed      : W >= 12 → outer side rails at cols 1..W, interior W-2 wide
+ *                 starting at col 2; otherwise legacy unframed width W at col 1
+ *   fullscreen  : pane = interior width, contentH = bodyH - 1, col = interior start
+ *   W < 30      : stacked; pane = interior width, rightH = floor(bodyH*0.55),
+ *                 contentH = mapH - 1, col = interior start
+ *   W >= 30     : leftW = floor(interiorW*0.66), pane = interiorW-1-leftW,
+ *                 col = interior start + leftW + 1 (past the divider)
  *   mapH        : allocateRight(paneH, visibleAgents, wire.length).mapH
  *   contentH    = mapH - 1
  *
@@ -308,12 +311,12 @@ function attachRows(state: ClientState): number {
 /** Rows the slash-command palette takes (mirrors render.ts's paletteH). */
 function paletteRows(state: ClientState, H: number, inputH: number, attachH: number): number {
 	const pal = state?.palette;
-	if (!pal || H < 10) return 0;
+	if (!pal || (state as { modelPicker?: unknown }).modelPicker || H < 10) return 0;
 	const items = Array.isArray((pal as { items?: unknown[] }).items)
 		? ((pal as { items?: unknown[] }).items as unknown[]).length
 		: 0;
-	const wanted = 1 + Math.max(1, items);
-	const maxPal = Math.max(2, Math.min(12, H - CHROME_H - inputH - attachH - 2));
+	const wanted = 2 + Math.max(1, items);
+	const maxPal = Math.max(4, Math.min(12, H - CHROME_H - inputH - attachH - 2));
 	return Math.min(wanted, maxPal);
 }
 
@@ -396,22 +399,30 @@ export function mapPaneGeometry(state: ClientState, width: number, height: numbe
 	const wireN = Array.isArray(state?.wire) ? state.wire.length : 0;
 	const fullscreen = (state as { mapFullscreen?: boolean } | undefined)?.mapFullscreen === true;
 
+	const framed = W >= 12; // renderFrame's boxedPrompt width gate (H > 4 here)
+	const interiorW = framed ? Math.max(1, W - 2) : W;
+	const interiorCol0 = framed ? 1 : 0; // 0-based column where the interior starts
+	const interiorCol = interiorCol0 + 1; // 1-based column
+
 	let paneW: number;
 	let col: number;
 	let paneH: number;
 
 	if (fullscreen) {
-		paneW = W;
-		col = 1;
+		paneW = interiorW;
+		col = interiorCol;
 		paneH = bodyH;
 	} else if (W < NARROW_W) {
-		paneW = W;
-		col = 1;
+		paneW = interiorW;
+		col = interiorCol;
 		paneH = bodyH >= 2 ? Math.max(1, Math.floor(bodyH * 0.55)) : 0;
 	} else {
-		const leftW = Math.max(1, Math.floor(W * CONVERSATION_SPLIT));
-		paneW = Math.max(1, W - 1 - leftW);
-		col = leftW + 2; // past the divider
+		const leftW = Math.max(
+			1,
+			Math.min(interiorW - 1, Math.floor(W * CONVERSATION_SPLIT) - (framed ? 2 : 0)),
+		);
+		paneW = Math.max(1, interiorW - 1 - leftW);
+		col = interiorCol0 + leftW + 2; // past the divider
 		paneH = bodyH;
 	}
 	if (paneH <= 0) return null;

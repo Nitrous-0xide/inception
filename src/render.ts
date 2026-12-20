@@ -342,49 +342,17 @@ function segsWidth(segs: readonly Seg[]): number {
 }
 
 function renderHeader(state: ClientState, W: number): string {
-	const sid = prune(state.session?.id ?? "?", 14);
-	const title = oneLine(clean(state.session?.title ?? ""), 28);
-	const agentsMap = state.agents ?? {};
-	const slots = state.slots ?? {
-		running: 0,
-		max: state.maxAgents ?? 0,
-		queued: 0,
-		totalAgents: Object.keys(agentsMap).length,
-		sessions: 1,
-	};
-	const running = Number.isFinite(slots.running) ? slots.running : 0;
-	const max = Number.isFinite(slots.max) ? slots.max : state.maxAgents ?? 0;
-	const queued = Number.isFinite(slots.queued) ? slots.queued : 0;
-	const total = Number.isFinite(slots.totalAgents) ? slots.totalAgents : Object.keys(agentsMap).length;
+	const title = oneLine(clean(state.session?.title ?? ""), 40);
 	const tick = tickOf(state);
-	const full = max > 0 && running >= max;
-	const loadColor = full ? 167 : max > 0 && running / max >= 0.75 ? 180 : 108;
-	// Saturated pool: steady muted red (R4 — no breathing on the header).
-	const slotsColor = full ? 167 : loadColor;
 
-	// Softer OpenCode-style header: a single rounded border row (`╭─ … ─╮`) with
-	// no heavy full-width background fill, muted slate text, and the connection
-	// state tucked in on the right. Same literal tokens as before.
+	// Clean rounded top border: only the brand, the session title and the
+	// connection state — the session id and counters live in the panes below
+	// (or /providers) so the top bar stays calm.
 	const headSegs: Seg[] = [
 		// The brand mark: the ASCII cat face, walking through LOGO_PINK.
 		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK))] },
 		{ text: " ", codes: [] },
 		{ text: "INCEPTION", codes: [ANSI.bold, fg(110)] },
-		{ text: " · ", codes: [fg(240)] },
-		{ text: "session ", codes: [fg(245)] },
-		{ text: sid, codes: [fg(250)] },
-	];
-	const restSegs: Seg[] = [
-		{ text: " · ", codes: [fg(240)] },
-		{ text: "slots ", codes: [fg(245)] },
-		{ text: `${running}/${max}`, codes: [fg(slotsColor)] },
-		{ text: " · ", codes: [fg(240)] },
-		{ text: "queued ", codes: [fg(245)] },
-		{ text: `${queued}`, codes: queued > 0 ? [fg(180)] : [fg(242)] },
-		{ text: " · ", codes: [fg(240)] },
-		{ text: "agents ", codes: [fg(245)] },
-		{ text: `${total}`, codes: [fg(110)] },
-		{ text: " ", codes: [] },
 	];
 	const titleSegs: Seg[] = title
 		? [{ text: " · ", codes: [fg(240)] }, { text: title, codes: [fg(252)] }]
@@ -399,18 +367,21 @@ function renderHeader(state: ClientState, W: number): string {
 				{ text: " offline ", codes: [fg(167)] },
 			];
 	const rightSegs: Seg[] = [{ text: " ", codes: [] }, ...connSegs];
-	const leftWith: Seg[] = [{ text: " ", codes: [] }, ...headSegs, ...titleSegs, ...restSegs];
-	const leftWithout: Seg[] = [{ text: " ", codes: [] }, ...headSegs, ...restSegs];
+	const leftWith: Seg[] = [
+		{ text: " ", codes: [] },
+		...headSegs,
+		...titleSegs,
+		{ text: " ", codes: [] },
+	];
+	const leftWithout: Seg[] = [{ text: " ", codes: [] }, ...headSegs, { text: " ", codes: [] }];
 	const inner = Math.max(0, W - 2);
 	const lwWith = segsWidth(leftWith);
 	const lwWithout = segsWidth(leftWithout);
 	const rw = segsWidth(rightSegs);
-	// Keep the connection indicator and counters when they fit; drop the title
-	// first; on narrow panes (< 76 cols) keep the left information and drop the
-	// connection state rather than truncating INCEPTION away.
+	// Fit priority: full brand + title + connection, then drop the title, then
+	// drop the connection so INCEPTION survives on the narrowest terminals.
 	if (lwWith + rw + 1 <= inner) return composeBorder(leftWith, rightSegs, W, "╭", "╮");
 	if (lwWithout + rw + 1 <= inner) return composeBorder(leftWithout, rightSegs, W, "╭", "╮");
-	if (W >= 76) return composeBorder(leftWithout, rightSegs, W, "╭", "╮");
 	return composeBorder(leftWithout, [], W, "╭", "╮");
 }
 
@@ -1364,12 +1335,18 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		view.push(...block);
 	};
 	/** The two-space-indented placeholder rows used in the empty states. */
-	const placeholder = (labelText: string, hintText: string): string[] => [
-		renderSegs([{ text: "  ", codes: [] }, { text: labelText, codes: [fg(245)] }]),
-		...wrapText(hintText, Math.max(1, w - 2)).map((l) =>
-			renderSegs([{ text: "  ", codes: [] }, { text: l, codes: [fg(240)] }]),
-		),
-	];
+	const placeholder = (labelText: string, hintText: string): string[] => {
+		// Keep the label legible on tiny panes: drop the two-space indent when it
+		// would force the last character to truncate.
+		const pad = w >= plainWidth(labelText) + 2 ? 2 : 0;
+		const padText = " ".repeat(pad);
+		return [
+			renderSegs([{ text: padText, codes: [] }, { text: labelText, codes: [fg(245)] }]),
+			...wrapText(hintText, Math.max(1, w - pad)).map((l) =>
+				renderSegs([{ text: padText, codes: [] }, { text: l, codes: [fg(240)] }]),
+			),
+		];
+	};
 	if (!agent) {
 		// No agent selected: the cat face in the accent above the hint when it fits.
 		const text = placeholder("No agent selected.", "Press Tab to pick an agent on the map.");
@@ -2357,10 +2334,28 @@ function composeBorder(
 	);
 }
 
-/** Top edge of the OpenCode-style prompt bar: `╭────────╮`. */
+/**
+ * Prompt-bar top edge joined to the outer frame with T connectors:
+ * `├────────┤`. The outer side rails run down from the header top border
+ * to here, then the prompt box's own sides continue to the bottom corners.
+ */
 function renderPromptTop(W: number): string {
 	if (W <= 1) return fitLine("─", W);
-	return fitLine(paint("╭" + "─".repeat(Math.max(0, W - 2)) + "╮", [fg(238)]), W);
+	if (W === 2) return fitLine(paint("├┤", [fg(238)]), W);
+	return fitLine(paint("├" + "─".repeat(Math.max(0, W - 2)) + "┤", [fg(238)]), W);
+}
+
+/** Wrap a width-(W-2) body row between the outer frame's side rails. */
+function frameBodyRow(line: string, W: number): string {
+	if (W <= 2) return fitLine(line, W);
+	const rail = paint("│", [fg(238)]);
+	return fitLine(rail + line + rail, W);
+}
+
+/** Wrap a width-(W-4) dialog row inside the outer frame with one-cell inset. */
+function frameInsetRow(line: string, W: number): string {
+	if (W <= 4) return fitLine(line, W);
+	return fitLine(paint("│ ", [fg(238)]) + line + paint(" │", [fg(238)]), W);
 }
 
 /** Frame already-width-exact input rows inside the prompt bar's side borders. */
@@ -2708,10 +2703,12 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const H = Math.max(0, Math.floor(Number.isFinite(height) ? height : 24));
 	if (H <= 0) return "";
 
-	// OpenCode-style prompt bar: rounded top/bottom borders with the input rows
-	// framed between side borders (`│ > … │`). Degenerate tiny frames fall back to
-	// the plain rows so H <= 3 stays sane.
+	// Complete soft frame: the header's rounded top border flows into side rails
+	// (`│`) that enclose the body, attach strip, dialogs and prompt box, then meet
+	// the prompt bar's top border at T connectors (`├ … ┤`). Degenerate tiny frames
+	// fall back to plain rows so H <= 3 stays sane.
 	const boxedPrompt = H >= 4 && W >= 12;
+	const innerW = boxedPrompt ? Math.max(1, W - 2) : W;
 	const inputW = boxedPrompt ? Math.max(1, W - 4) : W;
 	const inputLinesRaw = renderInputLines(state, inputW);
 	const inputLines = boxedPrompt ? frameInputLines(inputLinesRaw, W) : inputLinesRaw;
@@ -2719,7 +2716,8 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const tailInput = inputLines[inputLines.length - 1] ?? fitLine("", W);
 	// Pending image attachments: ONE line directly above the input rule. It is
 	// paid for out of the body budget below, so the frame stays exactly H lines.
-	const attachLine = renderAttachmentsLine(state, W);
+	const attachRaw = renderAttachmentsLine(state, innerW);
+	const attachLine = attachRaw ? (boxedPrompt ? frameBodyRow(attachRaw, W) : attachRaw) : null;
 	const attachH = attachLine ? 1 : 0;
 
 	const lines: string[] = [renderHeader(state, W)];
@@ -2770,33 +2768,51 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 
 	if (isMapFullscreen(state)) {
 		// Ctrl+A: the AGENT MAP takes the entire body — no conversation pane, no
-		// divider, and no ROUND TABLE feed. Header, borders/input/footer and palette
+		// divider, and no ROUND TABLE feed. Header, rails/input/footer and palette
 		// keep their rows, so the frame is still exactly H lines of W columns.
-		for (const l of renderRightPane(state, W, bodyH, true)) lines.push(l);
+		for (const l of renderRightPane(state, innerW, bodyH, true)) {
+			lines.push(boxedPrompt ? frameBodyRow(l, W) : l);
+		}
 	} else if (W < 30) {
 		// Very narrow terminal: stack the map pane above the conversation.
 		const rightH = bodyH >= 2 ? Math.max(1, Math.floor(bodyH * 0.55)) : 0;
 		const leftH = bodyH - rightH;
-		for (const l of renderRightPane(state, W, rightH)) lines.push(l);
-		for (const l of renderConversationPane(state, W, leftH)) lines.push(l);
+		for (const l of renderRightPane(state, innerW, rightH)) {
+			lines.push(boxedPrompt ? frameBodyRow(l, W) : l);
+		}
+		for (const l of renderConversationPane(state, innerW, leftH)) {
+			lines.push(boxedPrompt ? frameBodyRow(l, W) : l);
+		}
 	} else {
-		const leftW = Math.max(1, Math.floor(W * CONVERSATION_SPLIT));
-		const rightW = Math.max(1, W - 1 - leftW);
+		// Keep the right pane's historical width by taking the two frame columns
+		// out of the conversation pane (otherwise narrow maps lose a column).
+		const leftW = Math.max(
+			1,
+			Math.min(innerW - 1, Math.floor(W * CONVERSATION_SPLIT) - (boxedPrompt ? 2 : 0)),
+		);
+		const rightW = Math.max(1, innerW - 1 - leftW);
 		const left = renderConversationPane(state, leftW, bodyH);
 		const right = renderRightPane(state, rightW, bodyH);
 		const divider = paint("│", [fg(238)]);
 		for (let i = 0; i < bodyH; i++) {
 			const l = left[i] ?? fitLine("", leftW);
 			const r = right[i] ?? fitLine("", rightW);
-			lines.push(l + divider + r);
+			const row = l + divider + r;
+			lines.push(boxedPrompt ? frameBodyRow(row, W) : row);
 		}
 	}
 
 	if (paletteH > 0) {
-		for (const l of renderCommandPalette(state, W, paletteH)) lines.push(l);
+		const dialogW = boxedPrompt ? Math.max(1, W - 4) : W;
+		for (const l of renderCommandPalette(state, dialogW, paletteH)) {
+			lines.push(boxedPrompt ? frameInsetRow(l, W) : l);
+		}
 	}
 	if (modelPickerH > 0) {
-		for (const l of renderModelPicker(state, W, modelPickerH)) lines.push(l);
+		const dialogW = boxedPrompt ? Math.max(1, W - 4) : W;
+		for (const l of renderModelPicker(state, dialogW, modelPickerH)) {
+			lines.push(boxedPrompt ? frameInsetRow(l, W) : l);
+		}
 	}
 	if (attachLine) lines.push(attachLine);
 	lines.push(boxedPrompt ? renderPromptTop(W) : renderRule(W));

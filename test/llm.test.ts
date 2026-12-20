@@ -7,6 +7,7 @@ import {
   streamChat,
 } from "../src/llm";
 import type { ChatOptions, LlmContentPart, LlmMessage } from "../src/types";
+import { VERSION } from "../src/version";
 
 type MockServer = ReturnType<typeof Bun.serve>;
 
@@ -173,6 +174,7 @@ describe("streamChat", () => {
       path: string;
       auth: string | null;
       contentType: string | null;
+      userAgent: string | null;
     }> = [];
     let capturedBody: any = null;
 
@@ -183,6 +185,7 @@ describe("streamChat", () => {
         path: url.pathname,
         auth: req.headers.get("authorization"),
         contentType: req.headers.get("content-type"),
+        userAgent: req.headers.get("user-agent"),
       });
       capturedBody = await req.json();
       return chunkedResponse(parts);
@@ -216,6 +219,7 @@ describe("streamChat", () => {
     expect(seenRequests[0].path).toBe("/v1/chat/completions");
     expect(seenRequests[0].auth).toBe("Bearer test-key");
     expect(seenRequests[0].contentType).toContain("application/json");
+    expect(seenRequests[0].userAgent).toBe(`inception/${VERSION}`);
 
     expect(capturedBody.model).toBe("test-model");
     expect(capturedBody.stream).toBe(true);

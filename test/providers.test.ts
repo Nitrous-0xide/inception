@@ -59,6 +59,7 @@ const ENV_KEYS = [
 	"HF_TOKEN",
 	"HUGGINGFACE_TOKEN",
 	"REQUESTY_API_KEY",
+	"OPENCODE_API_KEY",
 	"INCEPTION_OPENKODO_API_KEY",
 	"OPENKODO_API_KEY",
 	"OLLAMA_API_KEY",
@@ -534,6 +535,20 @@ describe("provider resolution precedence", () => {
 		expect(r.source).toBe("environment");
 	});
 
+	test("auto-selects the opencode-go preset from OPENCODE_API_KEY", () => {
+		process.env.OPENCODE_API_KEY = "oc_sk_go";
+		const r = resolveProviderDetailed(makeConfig());
+		expect(r.name).toBe("opencode-go");
+		expect(r.kind).toBe("builtin");
+		expect(r.baseUrl).toBe("https://opencode.ai/inference/go/openai/v1");
+		expect(r.apiKey).toBe("oc_sk_go");
+		expect(r.keySource).toBe("env:OPENCODE_API_KEY");
+		expect(r.model).toBe("deepseek-v4.1-flash");
+		expect(r.models).toContain("deepseek-v4.1-flash");
+		expect(r.models).toContain("glm-5.3");
+		expect(r.source).toBe("environment");
+	});
+
 	test("auto-selected preset model precedence: config.model > preset.defaultModel", () => {
 		process.env.DEEPSEEK_API_KEY = "sk-ds";
 		const cfg = makeConfig({ model: "deepseek-reasoner" });
@@ -912,6 +927,16 @@ describe("getPreset / presets", () => {
 		expect(getPreset("openai")?.baseUrl).toBe("https://api.openai.com/v1");
 		expect(getPreset("deepseek")?.envKeys).toEqual(["DEEPSEEK_API_KEY"]);
 		expect(getPreset("openkodo")?.envKeys).toEqual(["INCEPTION_OPENKODO_API_KEY", "OPENKODO_API_KEY"]);
+		const ocGo = getPreset("opencode-go");
+		expect(ocGo?.label).toBe("OpenCode Go");
+		expect(ocGo?.baseUrl).toBe("https://opencode.ai/inference/go/openai/v1");
+		expect(ocGo?.envKeys).toEqual(["OPENCODE_API_KEY"]);
+		expect(ocGo?.defaultModel).toBe("deepseek-v4.1-flash");
+		expect(ocGo?.sessionHeader).toBe("x-opencode-session");
+		expect(ocGo?.models).toContain("deepseek-v4.1-flash");
+		expect(ocGo?.models).toContain("glm-5.3");
+		expect(ocGo?.models).toContain("grok-4.7");
+		expect(ocGo?.models).not.toContain("text-embedding-3-small");
 		expect(getPreset("ollama")?.apiKeyOptional).toBe(true);
 		expect(getPreset("nope")).toBeUndefined();
 
@@ -919,6 +944,7 @@ describe("getPreset / presets", () => {
 		const idx = (id: string) => PROVIDER_PRESETS.findIndex((p) => p.id === id);
 		expect(idx("openai")).toBe(0);
 		expect(idx("openkodo")).toBeGreaterThan(idx("requesty"));
+		expect(idx("opencode-go")).toBeLessThan(idx("openkodo"));
 		for (const local of ["ollama", "lmstudio", "llamacpp", "vllm"]) {
 			expect(idx(local)).toBeGreaterThan(idx("openkodo"));
 		}

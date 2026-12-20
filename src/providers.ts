@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { getPaths, loadConfig, saveConfig } from "./config";
+import { VERSION } from "./version";
 import type {
 	ActiveProviderInfo,
 	CustomProviderConfig,
@@ -30,6 +31,8 @@ export interface ProviderPreset {
 	defaultModel?: string;
 	models?: string[];
 	headers?: Record<string, string>;
+	/** Required per-conversation request header (e.g. OpenCode Go's x-opencode-session). */
+	sessionHeader?: string;
 	docs?: string;
 }
 
@@ -207,6 +210,49 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
 		baseUrl: "https://router.requesty.ai/v1",
 		envKeys: ["REQUESTY_API_KEY"],
 		docs: "https://docs.requesty.ai",
+	},
+	{
+		id: "opencode-go",
+		label: "OpenCode Go",
+		baseUrl: "https://opencode.ai/inference/go/openai/v1",
+		envKeys: ["OPENCODE_API_KEY"],
+		defaultModel: "deepseek-v4.1-flash",
+		models: [
+			"deepseek-v4.1-flash",
+			"deepseek-v4-pro",
+			"glm-5.3",
+			"glm-5.3-flash",
+			"grok-4.7",
+			"gpt-5.6-luna",
+			"gpt-6-luna",
+			"claude-haiku-5-5",
+			"kimi-k3",
+			"kimi-k3.1-pro",
+			"mimo-v2.6-flash",
+			"mimo-v2.6-pro",
+			"minimax-m3",
+			"minimax-m3.1-flash",
+			"minimax-m4",
+			"qwen3.8-max",
+			"qwen3.8-flash",
+			"qwen3.7-plus",
+			"qwen4-max",
+			"gemini-4-argon",
+			"glm-5.4",
+			"longcat-2.5",
+			"hy4",
+			"hy4-flash",
+			"step-5",
+			"muse-ember-1.1",
+			"deepseek-v4.1-flash-fast",
+			"glm-5.3-fast",
+			"kimi-k3.1-pro-fast",
+			"iceman-contributor-free",
+			"beam-contributor",
+			"subq-savant-1.4-free",
+		],
+		sessionHeader: "x-opencode-session",
+		docs: "https://opencode.ai/docs/console/go/",
 	},
 	{
 		id: "openkodo",
@@ -612,7 +658,10 @@ export async function detectModels(opts: {
 
 	for (const candidate of candidates) {
 		const url = `${candidate}/models`;
-		const headers: Record<string, string> = { Accept: "application/json" };
+		const headers: Record<string, string> = {
+			Accept: "application/json",
+			"User-Agent": `inception/${VERSION}`,
+		};
 		if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 		if (opts.headers && typeof opts.headers === "object") {
 			for (const [k, v] of Object.entries(opts.headers)) {

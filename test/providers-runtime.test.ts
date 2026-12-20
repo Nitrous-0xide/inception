@@ -25,6 +25,7 @@ const { startDaemon } = await import("../src/daemon");
 const { readEndpointFile, toRpcEndpoint } = await import("../src/endpoint");
 const { RpcClient } = await import("../src/protocol");
 const { InceptionRuntime } = await import("../src/runtime");
+const { VERSION } = await import("../src/version");
 
 const ENV_KEYS = [
 	"INCEPTION_HOME",
@@ -63,6 +64,7 @@ const ENV_KEYS = [
 	"HF_TOKEN",
 	"HUGGINGFACE_TOKEN",
 	"REQUESTY_API_KEY",
+	"OPENCODE_API_KEY",
 	"INCEPTION_OPENKODO_API_KEY",
 	"OPENKODO_API_KEY",
 	"OLLAMA_API_KEY",
@@ -103,6 +105,8 @@ interface ChatRequest {
 	method: string;
 	path: string;
 	auth: string | null;
+	session: string | null;
+	userAgent: string | null;
 	body: any;
 }
 
@@ -159,7 +163,14 @@ function startMock(): MockOpenAi {
 				} catch {
 					body = null;
 				}
-				chatRequests.push({ method: "POST", path: url.pathname, auth, body });
+				chatRequests.push({
+					method: "POST",
+					path: url.pathname,
+					auth,
+					session: req.headers.get("x-opencode-session"),
+					userAgent: req.headers.get("user-agent"),
+					body,
+				});
 				const texts: string[] = Array.isArray(body?.messages)
 					? body.messages
 							.filter((m: any) => m?.role === "user")
@@ -474,6 +485,84 @@ describe("runtime provider management", () => {
 		await expect(runtime.removeProvider("ghost-provider")).rejects.toThrow(
 			/Unknown provider "ghost-provider"/,
 		);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// OpenCode Go request headers
+// ---------------------------------------------------------------------------
+
+describe("OpenCode Go chat requests", () => {
+	test("providers.use activates the builtin with its default model and OPENCODE_API_KEY", async () => {
+		process.env.OPENCODE_API_KEY = "oc_sk_use";
+		const runtime = new InceptionRuntime({ chatFn: fakeChatFn, home: tempHome, persist: false });
+		const used = await runtime.useProvider({ name: "opencode-go" });
+		expect(used.provider).toBe("opencode-go");
+		expect(used.model).toBe("deepseek-v4.1-flash");
+		expect(used.baseUrl).toBe("https://opencode.ai/inference/go/openai/v1");
+		expect(used.keyConfigured).toBe(true);
+		expect(used.keySource).toBe("env:OPENCODE_API_KEY");
+		const cfg = readConfigJson();
+		expect(cfg.provider).toBe("opencode-go");
+		expect(cfg.model).toBe("deepseek-v4.1-flash");
+		const info = runtime.getModelInfo();
+		expect(info.provider).toBe("opencode-go");
+		expect(info.model).toBe("deepseek-v4.1-flash");
+		expect(info.baseUrl).toBe("https://opencode.ai/inference/go/openai/v1");
+	});
+
+	test("send a stable x-opencode-session, User-Agent, auth and default model via real streamChat", async () => {
+		const mock = startMock();
+		const workDir = join(tempHome, "work-ocgo");
+		mkdirSync(workDir, { recursive: true });
+		process.env.OPENCODE_API_KEY = "oc_sk_go_test";
+		process.env.INCEPTION_PROVIDER = "opencode-go";
+		// Keep the resolved provider name (so the preset's session header applies)
+		// but point its OpenAI-compatible route at the local mock.
+		process.env.INCEPTION_BASE_URL = `${mock.base}/v1`;
+
+		const runtime = new InceptionRuntime({ home: tempHome, persist: false });
+		try {
+			const snap = await runtime.createSession({ cwd: workDir, title: "OpenCode Go headers" });
+			const sid = snap.session.id;
+			const rootId = snap.session.rootAgentId;
+			const root = () => runtime.attachSnapshot(sid)?.agents.find((a) => a.id === rootId);
+
+			const p1 = await runtime.prompt(sid, "first opencode go turn");
+			expect(p1).toEqual({ ok: true });
+			await waitFor(
+				() => {
+					const r = root();
+					return Boolean(r && r.status === "idle" && r.turns === 1);
+				},
+				8000,
+				"opencode-go first turn idle",
+			);
+			const first = mock.chatRequests[mock.chatRequests.length - 1];
+			expect(first).toBeDefined();
+			expect(first.auth).toBe("Bearer oc_sk_go_test");
+			expect(first.path).toBe("/v1/chat/completions");
+			expect(first.session).toBe(sid);
+			expect(first.userAgent).toBe(`inception/${VERSION}`);
+			expect(first.body?.model).toBe("deepseek-v4.1-flash");
+
+			const p2 = await runtime.prompt(sid, "second opencode go turn");
+			expect(p2).toEqual({ ok: true });
+			await waitFor(
+				() => {
+					const r = root();
+					return Boolean(r && r.status === "idle" && r.turns === 2);
+				},
+				8000,
+				"opencode-go second turn idle",
+			);
+			const second = mock.chatRequests[mock.chatRequests.length - 1];
+			expect(second).toBeDefined();
+			expect(second.session).toBe(sid);
+			expect(second.userAgent).toBe(`inception/${VERSION}`);
+		} finally {
+			await runtime.shutdown();
+		}
 	});
 });
 
