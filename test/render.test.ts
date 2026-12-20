@@ -1014,7 +1014,7 @@ describe("image attachments", () => {
 		const plainRows = plainLines(f);
 		const att = plainRows.findIndex((r) => r.includes("📎"));
 		expect(att).toBeGreaterThan(0);
-		expect(plainRows[att + 1]).toMatch(/^├─+┤$/);
+		expect(plainRows[att + 1]).toMatch(/^├[─┴]+┤$/);
 		expect(plainRows[att + 2]).toContain("> ");
 		// the footer is still the last row (never amputated)
 		expect(lines[lines.length - 1]).toContain("send → TO");
@@ -1110,7 +1110,7 @@ describe("image attachments", () => {
 		const att = plainRows.findIndex((r) => r.includes("📎"));
 		expect(cmd).toBeGreaterThan(0);
 		expect(att).toBeGreaterThan(cmd);
-		expect(plainRows[plainRows.length - 3]).toMatch(/^├─+┤$/);
+		expect(plainRows[plainRows.length - 3]).toMatch(/^├[─┴]+┤$/);
 		expect(plainRows[plainRows.length - 2]).toContain("> ");
 		expect(plainRows[plainRows.length - 1]).toContain("send → TO");
 	});
@@ -1253,7 +1253,9 @@ describe("full-screen agent map", () => {
 		const lines = plainLines(full);
 		expect(lines[0]).toContain("INCEPTION");
 		expect(lines[0]).toContain("Build the inception renderer");
-		expect(lines[lines.length - 3]).toMatch(/^├─+┤$/);
+		expect(lines[lines.length - 3]).toMatch(/^├─+┤$/); // fullscreen has no pane divider/T
+		expect(lines[lines.length - 3]).not.toContain("┴");
+		expect(lines[0]).not.toContain("┬");
 		expect(lines[lines.length - 2]).toContain("> please run the tests█");
 		expect(lines[lines.length - 1]).toContain("send → TO");
 		expect(lines[lines.length - 1]).toContain("Tab");
@@ -3131,7 +3133,7 @@ describe("OpenCode-style prompt bar", () => {
 		assertDims(f, 100, 24);
 		const rows = plainLines(f);
 		const top = rows[rows.length - 3]!;
-		expect(top).toMatch(/^├─+┤$/);
+		expect(top).toMatch(/^├[─┴]+┤$/);
 		const inputRow = rows[rows.length - 2]!;
 		expect(inputRow.startsWith("│ ")).toBe(true);
 		expect(inputRow.endsWith(" │")).toBe(true);
@@ -3157,7 +3159,7 @@ describe("OpenCode-style prompt bar", () => {
 			const f = renderFrame(mkState({ logs: { a0: [] }, pending: {} }), w, h);
 			assertDims(f, w, h);
 			const rows = plainLines(f);
-			const topIdx = rows.findIndex((r, i) => i > 0 && /^├─+┤$/.test(r));
+			const topIdx = rows.findIndex((r, i) => i > 0 && /^├[─┴]+┤$/.test(r));
 			expect(topIdx).toBeGreaterThanOrEqual(1);
 			expect(rows[rows.length - 1]).toMatch(/^╰─.*─╯$/);
 			expect(rows[rows.length - 1]).not.toContain("undefined/undefined");
@@ -3175,7 +3177,7 @@ describe("OpenCode-style prompt bar", () => {
 		const f = renderFrame(mkState({ input: longInput }), 60, 15);
 		assertDims(f, 60, 15);
 		const rows = plainLines(f);
-		const topIdx = rows.findIndex((r, i) => i > 0 && /^├─+┤$/.test(r));
+		const topIdx = rows.findIndex((r, i) => i > 0 && /^├[─┴]+┤$/.test(r));
 		expect(topIdx).toBeGreaterThan(0);
 		const inputRows = rows.slice(topIdx + 1, -1);
 		expect(inputRows.length).toBeGreaterThanOrEqual(2);
@@ -3234,7 +3236,7 @@ describe("OpenCode-style model picker dialog", () => {
 		// dialog is above the prompt bar
 		const rows = plainLines(f);
 		const dialogTop = rows.findIndex((r) => r.includes("Select model"));
-		const promptTop = rows.findIndex((r) => /^├─+┤$/.test(r));
+		const promptTop = rows.findIndex((r) => /^├[─┴]+┤$/.test(r));
 		expect(dialogTop).toBeGreaterThan(1);
 		expect(dialogTop).toBeLessThan(promptTop);
 		// the selected row carries the highlight background
@@ -3344,14 +3346,20 @@ describe("softer chrome (rounded header + palette)", () => {
 		const f = renderFrame(STATE, 120, 40);
 		assertDims(f, 120, 40);
 		const rows = plainLines(f);
+		const geo = frameGeo(120);
 		expect(rows[0]!.startsWith("╭")).toBe(true);
 		expect(rows[0]!.endsWith("╮")).toBe(true);
-		const tRow = rows.findIndex((r) => /^├─+┤$/.test(r));
+		const tRow = rows.findIndex((r) => /^├[─┴]+┤$/.test(r));
 		expect(tRow).toBeGreaterThan(1);
 		for (const row of rows.slice(1, tRow)) {
 			expect(row.startsWith("│")).toBe(true);
 			expect(row.endsWith("│")).toBe(true);
+			expect(row[geo.divider]).toBe("│");
 		}
+		// The pane divider joins both horizontal borders: ┬ on the header, ┴ on
+		// the prompt-bar top border.
+		expect(rows[0]![geo.divider]).toBe("┬");
+		expect(rows[tRow]![geo.divider]).toBe("┴");
 		expect(rows[rows.length - 1]).toMatch(/^╰─.*─╯$/);
 	});
 

@@ -341,7 +341,7 @@ function segsWidth(segs: readonly Seg[]): number {
 	return w;
 }
 
-function renderHeader(state: ClientState, W: number): string {
+function renderHeader(state: ClientState, W: number, splitCol?: number): string {
 	const title = oneLine(clean(state.session?.title ?? ""), 40);
 	const tick = tickOf(state);
 
@@ -380,9 +380,9 @@ function renderHeader(state: ClientState, W: number): string {
 	const rw = segsWidth(rightSegs);
 	// Fit priority: full brand + title + connection, then drop the title, then
 	// drop the connection so INCEPTION survives on the narrowest terminals.
-	if (lwWith + rw + 1 <= inner) return composeBorder(leftWith, rightSegs, W, "╭", "╮");
-	if (lwWithout + rw + 1 <= inner) return composeBorder(leftWithout, rightSegs, W, "╭", "╮");
-	return composeBorder(leftWithout, [], W, "╭", "╮");
+	if (lwWith + rw + 1 <= inner) return composeBorder(leftWith, rightSegs, W, "╭", "╮", splitCol);
+	if (lwWithout + rw + 1 <= inner) return composeBorder(leftWithout, rightSegs, W, "╭", "╮", splitCol);
+	return composeBorder(leftWithout, [], W, "╭", "╮", splitCol);
 }
 
 // ---------------------------------------------------------------------------
@@ -2308,6 +2308,7 @@ function composeBorder(
 	W: number,
 	leftCap: string,
 	rightCap: string,
+	splitCol?: number,
 ): string {
 	const inner = Math.max(0, W - 2);
 	let left = renderSegs(leftSegs);
@@ -2327,7 +2328,16 @@ function composeBorder(
 		}
 	}
 	const fillW = Math.max(0, inner - lw - rw);
-	const fill = fillW > 0 ? paint("─".repeat(fillW), [fg(238)]) : "";
+	let fillText = "─".repeat(fillW);
+	if (fillW > 0 && typeof splitCol === "number") {
+		// Join the conversation/map divider to the top border with a T junction
+		// when the divider column falls inside the border fill (never over text).
+		const offset = splitCol - (1 + lw);
+		if (offset >= 0 && offset < fillW) {
+			fillText = "─".repeat(offset) + "┬" + "─".repeat(fillW - offset - 1);
+		}
+	}
+	const fill = fillW > 0 ? paint(fillText, [fg(238)]) : "";
 	return fitLine(
 		paint(leftCap, [fg(238)]) + left + fill + right + paint(rightCap, [fg(238)]),
 		W,
@@ -2338,11 +2348,34 @@ function composeBorder(
  * Prompt-bar top edge joined to the outer frame with T connectors:
  * `├────────┤`. The outer side rails run down from the header top border
  * to here, then the prompt box's own sides continue to the bottom corners.
+ * When `splitCol` is given, the pane divider meets this border with `┴`.
  */
-function renderPromptTop(W: number): string {
+function renderPromptTop(W: number, splitCol?: number): string {
 	if (W <= 1) return fitLine("─", W);
 	if (W === 2) return fitLine(paint("├┤", [fg(238)]), W);
-	return fitLine(paint("├" + "─".repeat(Math.max(0, W - 2)) + "┤", [fg(238)]), W);
+	const inner = Math.max(0, W - 2);
+	let fill = "─".repeat(inner);
+	if (typeof splitCol === "number" && splitCol >= 1 && splitCol <= inner) {
+		const offset = splitCol - 1;
+		fill = "─".repeat(offset) + "┴" + "─".repeat(inner - offset - 1);
+	}
+	return fitLine(paint("├" + fill + "┤", [fg(238)]), W);
+}
+
+/** Split geometry shared by the frame body and its pane-divider connectors. */
+function paneSplit(W: number, boxedPrompt: boolean): {
+	innerW: number;
+	leftW: number;
+	rightW: number;
+	dividerCol: number;
+} {
+	const innerW = boxedPrompt ? Math.max(1, W - 2) : W;
+	const leftW = Math.max(
+		1,
+		Math.min(innerW - 1, Math.floor(W * CONVERSATION_SPLIT) - (boxedPrompt ? 2 : 0)),
+	);
+	const rightW = Math.max(1, innerW - 1 - leftW);
+	return { innerW, leftW, rightW, dividerCol: boxedPrompt ? 1 + leftW : leftW };
 }
 
 /** Wrap a width-(W-2) body row between the outer frame's side rails. */
@@ -2709,6 +2742,11 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	// fall back to plain rows so H <= 3 stays sane.
 	const boxedPrompt = H >= 4 && W >= 12;
 	const innerW = boxedPrompt ? Math.max(1, W - 2) : W;
+	// The conversation/map divider exists only in the wide, non-fullscreen body.
+	// Its column gets T junctions on both horizontal borders so it joins the frame.
+	const fullscreen = isMapFullscreen(state);
+	const split = !fullscreen && W >= 30 && H >= 5 ? paneSplit(W, boxedPrompt) : null;
+	const splitCol = split?.dividerCol;
 	const inputW = boxedPrompt ? Math.max(1, W - 4) : W;
 	const inputLinesRaw = renderInputLines(state, inputW);
 	const inputLines = boxedPrompt ? frameInputLines(inputLinesRaw, W) : inputLinesRaw;
@@ -2720,7 +2758,7 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const attachLine = attachRaw ? (boxedPrompt ? frameBodyRow(attachRaw, W) : attachRaw) : null;
 	const attachH = attachLine ? 1 : 0;
 
-	const lines: string[] = [renderHeader(state, W)];
+	const lines: string[] = [renderHeader(state, W, splitCol)];
 	if (H === 1) return lines.join("\n");
 	if (H === 2) {
 		lines.push(tailInput);
@@ -2766,7 +2804,7 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	}
 	const bodyH = Math.max(0, H - chromeH - inputH - paletteH - modelPickerH - attachH);
 
-	if (isMapFullscreen(state)) {
+	if (fullscreen) {
 		// Ctrl+A: the AGENT MAP takes the entire body — no conversation pane, no
 		// divider, and no ROUND TABLE feed. Header, rails/input/footer and palette
 		// keep their rows, so the frame is still exactly H lines of W columns.
@@ -2786,17 +2824,13 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	} else {
 		// Keep the right pane's historical width by taking the two frame columns
 		// out of the conversation pane (otherwise narrow maps lose a column).
-		const leftW = Math.max(
-			1,
-			Math.min(innerW - 1, Math.floor(W * CONVERSATION_SPLIT) - (boxedPrompt ? 2 : 0)),
-		);
-		const rightW = Math.max(1, innerW - 1 - leftW);
-		const left = renderConversationPane(state, leftW, bodyH);
-		const right = renderRightPane(state, rightW, bodyH);
+		const cols = split ?? paneSplit(W, boxedPrompt);
+		const left = renderConversationPane(state, cols.leftW, bodyH);
+		const right = renderRightPane(state, cols.rightW, bodyH);
 		const divider = paint("│", [fg(238)]);
 		for (let i = 0; i < bodyH; i++) {
-			const l = left[i] ?? fitLine("", leftW);
-			const r = right[i] ?? fitLine("", rightW);
+			const l = left[i] ?? fitLine("", cols.leftW);
+			const r = right[i] ?? fitLine("", cols.rightW);
 			const row = l + divider + r;
 			lines.push(boxedPrompt ? frameBodyRow(row, W) : row);
 		}
@@ -2815,7 +2849,7 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 		}
 	}
 	if (attachLine) lines.push(attachLine);
-	lines.push(boxedPrompt ? renderPromptTop(W) : renderRule(W));
+	lines.push(boxedPrompt ? renderPromptTop(W, splitCol) : renderRule(W));
 	for (const l of shownInput) lines.push(l);
 	lines.push(renderFooter(state, W, boxedPrompt));
 

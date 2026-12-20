@@ -323,8 +323,13 @@ format.ts). Layout:
   columns from the conversation pane: `leftW = max(1, floor(W * 0.66) - 2)`,
   `rightW = innerW - 1 - leftW` (the pane divider sits at column `1 + leftW`). Prompt
   bar top border becomes `├` + `─`×(W−2) + `┤` (T connectors joining the rails to the
-  prompt box), and the bottom border `╰─ … ─╯` closes the frame. `renderFrame` helpers:
-  `renderPromptTop` (T-border), `frameBodyRow(line W-2, W)` → `│` + line + `│`,
+  prompt box), and the bottom border `╰─ … ─╯` closes the frame. In the wide split layout
+  the conversation/map divider column (`1 + leftW`) also joins both horizontal borders:
+  `composeBorder` replaces the header fill at that column with `┬` (when it falls in the
+  border fill) and `renderPromptTop(W, splitCol)` replaces the prompt-divider dash with
+  `┴`; fullscreen and `W < 30` stacked layouts have no divider and no junctions.
+  `renderFrame` helpers: `paneSplit` (shared width/divider geometry), `renderPromptTop`
+  (T-border + optional `┴`), `frameBodyRow(line W-2, W)` → `│` + line + `│`,
   `frameInsetRow(line W-4, W)` → `│ ` + line + ` │` for dialogs. `H < 4` / `W < 12`
   uses the legacy unframed rows.
 - Body: left conversation pane + divider `│` + right map pane (width split as above for
@@ -1541,10 +1546,17 @@ This section records the shipped design of the pending-request batches (`PENDING
   two frame columns come out of the conversation pane (`divider` at column `1 + leftW`).
   `frameBodyRow(line, W)` wraps a width-(W-2) line in `│` rails; `frameInsetRow(line, W)`
   wraps a width-(W-4) dialog row as `│ ` + line + ` │`.
-- **T-connector prompt border:** `renderPromptTop(W)` now returns
-  `├` + `─`×(W−2) + `┤`, joining the side rails to the prompt box; the input rows
-  (`│ > … │`) and bottom border (`╰─ … ─╯`) close the same frame. `H === 4` uses the same
-  T-border with no body rows; `H < 4` or `W < 12` keeps the legacy unframed rows.
+- **T-connector prompt border:** `renderPromptTop(W, splitCol?)` returns
+  `├` + `─`×(W−2) + `┤` (with `┴` at the pane-divider column in the wide split layout),
+  joining the side rails to the prompt box; the input rows (`│ > … │`) and bottom border
+  (`╰─ … ─╯`) close the same frame. `H === 4` uses the same T-border with no body rows;
+  `H < 4` or `W < 12` keeps the legacy unframed rows.
+- **Pane-divider junctions:** `paneSplit(W, boxedPrompt)` is shared by the body and the
+  borders. In the wide non-fullscreen split, `renderHeader` / `composeBorder` put `┬` at
+  `dividerCol` on the top header border (only when that column is in the border fill, so
+  text is never overwritten) and `renderPromptTop` puts `┴` at the same column on the
+  prompt top border, seating the vertical conversation/map divider between both
+  horizontal rules.
 - **Dialogs & attach row:** command palette and model picker render at `W - 4` and are
   wrapped by `frameInsetRow`, so outer rails stay continuous around them
   (`│ ╭─ ◆ COMMANDS ─…╮ │`); the optional attachment strip renders at `innerW` and is
@@ -1560,8 +1572,9 @@ This section records the shipped design of the pending-request batches (`PENDING
   selected.` stay whole at 20x10 inside the frame.
 - **Tests:** `test/render.test.ts` helper `frameGeo(width)` drives left/right pane
   slicing and divider positions; updated header assertions (clean title/connection, no
-  counters/session id), frame rails/T-border prompt assertions, inset palette/model
-  picker markers, full-screen interior geometry, narrow-stack placeholder checks;
+  counters/session id), frame rails/T-border prompt assertions, pane-divider `┬`/`┴`
+  junction assertions (and absence in fullscreen), inset palette/model picker markers,
+  full-screen interior geometry, narrow-stack placeholder checks;
   `test/mapgfx.test.ts` fullscreen geometry expects the frame interior (`W - 2`, col 2);
   `test/command-palette.test.ts` passes unchanged with the inset dialog. README and this
   section document the new layout.
