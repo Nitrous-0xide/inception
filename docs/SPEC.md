@@ -307,10 +307,14 @@ Pure, deterministic ANSI frame renderer. Must return exactly `height` lines; eve
 must have display width exactly `width` (use `padAnsi`, `truncateAnsi`, `wrapText` from
 format.ts). Layout:
 
-- Header (1 line, inverse/colored bar): the cat face `≽^•⩊•^≼`
-  (`CAT_FACE_ONE_LINE`, 7 columns, `cycleColor(tick, LOGO_PINK)`, replacing the old `◆`),
-  then ` INCEPTION · session <id> · <title> · slots <running>/<max> · queued <q> · agents
-  <total> ` (colors).
+- Header (1 line, **softer rounded bar**): `composeBorder` wraps the header as
+  `╭ <content> ─── <connection> ╮` with NO full-width background fill. Left content starts
+  with the cat face `≽^•⩊•^≼` (`CAT_FACE_ONE_LINE`, 7 columns, `cycleColor(tick,
+  LOGO_PINK)`), then muted slate `INCEPTION · session <id> · <title> · slots
+  <running>/<max> · queued <q> · agents <total> `; the right side carries `● connected` /
+  `○ offline` (fg 108 / 167, non-bold). Fit priority: full left + connection; left without
+  title + connection; at `W >= 76` connection kept and left truncated; below 76 cols the
+  connection is dropped so `INCEPTION` and the counters survive. Still 1 row / exact W.
 - Body: left conversation pane + divider `│` + right map pane (width split ~66% / 34%
   for wide terminals; on narrow terminals width < 30 stacks the map pane above the
   conversation instead; must never throw at 60x15 or 40x10).
@@ -454,10 +458,13 @@ format.ts). Layout:
   is kept and the left hints are truncated first (`composeBorder`). Banners and the
   disconnected state take over the same border row with their alert background
   (`bg(95)` / `bg(237)`) and closing corner at column W (`alertBorder`), keeping the
-  text and geometry; `H < 4` / `W < 12` uses the plain input + footer rows. When
-  `state.attachments` is non-empty one extra row `📎 N attached: a.png, b.jpg  (Ctrl+U
-  clears)` is drawn directly above the prompt bar's top border and paid for out of the
-  body budget, so the frame stays exactly `height` lines.
+  text and geometry; `H < 4` / `W < 12` uses the plain input + footer rows.
+  `renderAttachmentsLine` only draws the fallback strip `📎 N attached: <leftover names>
+  (Ctrl+U clears)` when queued images are NOT all represented inline as `[Pasted image]`
+  tokens in `state.input` (it slices off `min(queued.length, countPastedImageTokens(
+  state.input))` leading paths and returns null when none remain). The row is paid for out
+  of the body budget, so the frame stays exactly `height` lines; `mapgfx.attachRows`
+  mirrors the same rule.
 - `state.modelPicker` (OpenCode-style model dialog): drawn by `renderModelPicker()`
   directly above the prompt bar whenever set and `H >= 10`; height is
   `modelPickerH = min(2 + clamp(visibleCount || 1, 1, 8), max(4, min(12, H - chromeH -
@@ -473,14 +480,19 @@ format.ts). Layout:
   windows around the selection. Every line is exact width W and total rows equal
   `rows`.
 - Command palette (while the input starts with `/`): drawn directly above the input
-  rule, only when `H >= 10`; its rows come out of the body budget. One header row plus at
-  most 11 item rows — `paletteH = Math.min(1 + items.length, Math.max(2, Math.min(12,
-  H - chromeH - inputH - attachH - 2)))` — so with the 18 registered commands the
-  list can never show them all: at the full 12-row cap several are hidden (and a shorter
-  terminal hides more); the list windows with the selection
-  (`start = clamp(selected - floor(avail / 2), 0, items.length - avail)`). The header shows
-  the selected index (1-based) and the count in the list (`items.length` — `3/18` for the
-  unfiltered palette; the denominator is the FILTERED count).
+  rule, only when `H >= 10`; its rows come out of the body budget. **Softer bordered
+  dialog** matching the model picker: top border `composeBorder` →
+  `╭─ ◆ COMMANDS ─────╮` (muted bold-110 title, no filled background); middle rows via
+  `boxContentRow` → `│ ▸ /usage  description │` (selected row full-width `bg(236)`,
+  usage bold-110/231, description fg 252/244; empty result row
+  `  No matching commands — press Esc to clear` dim italic); bottom border
+  `╰─ ↑/↓ select · Tab complete · Enter run · Esc close ── N/M ─╯` with the selected
+  position (`selected+1/items.length`, or `0`) right-aligned. Height
+  `paletteH = Math.min(2 + items.length, Math.max(4, Math.min(12, H - chromeH - inputH -
+  attachH - 2)))` — two border rows plus up to 10 windowed item rows; with the 18
+  registered commands the list can never show them all: at the full 12-row cap several
+  are hidden (and a shorter terminal hides more). `start = clamp(selected - floor(itemRows
+  / 2), 0, items.length - itemRows)`; the denominator in `N/M` is the FILTERED count.
 - Use sensible 256-color styling; reset at line ends. No `Date.now()` dependence for
   determinism except static formatting of timestamps already in entries.
 - **Animation (R4 calmer main pane + R3 livelier map)**, pure function of `state.tick`:
@@ -801,9 +813,10 @@ switch provider+model atomically; `models.list`/`model.get` delegate to
 `runtime.listModels(params)` / `runtime.getModelInfo()`. `rag.search` takes `{ sessionId, query?, q?, limit?, agent?, before? }` and
 returns `{ ...RagSearchResult, text: formatRecallResult(res) }` from `runtime.ragSearch`.
 `session.prompt` accepts an optional `images: string[]` (local file
-paths) and may omit `text` for an image-only prompt — it forwards to
-`runtime.prompt(sessionId, text, params.images)`. `wire.clear` takes `{ sessionId }` and
-returns `{ ok, cleared }` from `runtime.clearWire`.
+paths), an optional `displayText: string` (compact transcript/log text when `text` is a
+compressed paste expansion) and may omit `text` for an image-only prompt — it forwards to
+`runtime.prompt(sessionId, text, params.images, params.displayText)`. `wire.clear` takes
+`{ sessionId }` and returns `{ ok, cleared }` from `runtime.clearWire`.
 
 `agent.cancel` takes `{ sessionId }` plus the target under any of `target`, `name`,
 `agentId`, `agent` or `id`, and now **defaults the target to `"me"`** (the session's root
@@ -827,7 +840,7 @@ class InceptionRuntime {
   createSession(opts?: { cwd?: string; title?: string }): Promise<SessionSnapshot>;
   listSessions(): SessionSummary[];
   attachSnapshot(sessionId: string): SessionSnapshot | null;
-  prompt(sessionId: string, text: string, images?: string[]): Promise<{ ok: boolean; error?: string }>;
+  prompt(sessionId: string, text: string, images?: string[], displayText?: string): Promise<{ ok: boolean; error?: string }>;
   cancelAgent(sessionId: string, target: string, subtree?: boolean): Promise<{ ok: boolean; cancelled?: string[]; error?: string }>;
   deleteSession(sessionId: string): Promise<{ ok: boolean; error?: string }>;
   clearWire(sessionId: string): Promise<{ ok: boolean; cleared: number }>;
@@ -1372,3 +1385,80 @@ This section records the shipped design of the pending-request batches (`PENDING
   `model.set { model, provider }` round-trip), plus updated dictation-default and clean
   frame tests. README documents the prompt bar and model picker under "The TUI" and
   "Model picker & prompt bar (OpenCode-style)".
+
+---
+
+## Composer paste tokens + softer chrome (follow-up after v0.1.13)
+
+- **No startup placeholder bar:** `Runtime.createSession()` no longer logs the
+  `Session ready in <cwd>. Talk to TO; TO delegates to layer 1 agents.` info entry — a new
+  session's root transcript starts empty. Tests updated in `test/runtime.test.ts`.
+- **`src/paste.ts` (new, pure):**
+  - `PASTED_IMAGE_TOKEN = "[Pasted image]"`; `PASTED_TEXT_MIN_LINES = 4`,
+    `PASTED_TEXT_MIN_CHARS = 280`, `PASTED_TEXT_TOKEN_RE = /\[Pasted text ~(\d+) lines?\]/g`.
+  - `pastedTextLineCount(raw)` = newline count for multi-line text, else `ceil(len/80)`;
+    `shouldCompressPastedText(raw)` = line count ≥ 4 or normalised length ≥ 280;
+    `formatPastedTextToken(lines)` → `[Pasted text ~N lines]`;
+    `sanitizePastedBlock(raw)` strips ANSI/control bytes, normalises CRLF→LF, expands
+    tabs to two spaces, and KEEPS newlines for the model.
+  - `expandPastedTexts(input, entries)` replaces each visible token with its stored full
+    text in queue order (unknown/hand-typed tokens left literal);
+    `countPastedImageTokens`, `stripPastedImageTokens` (removes all image tokens and
+    tidies leftover gaps/blank lines), `removeNthPastedImageToken(input, n)` for
+    `/image rm`.
+- **State/types:** `PastedTextEntry { token; text; lines }`; `ClientState.pastedTexts?:
+  PastedTextEntry[]` (default `[]` in `createClientState()`, cleared by every composer
+  reset + `attachSession`). `ClientState.attachments` remains the path queue.
+- **TUI composer (`src/tui.ts`):**
+  - `insertComposerToken(state, token)` inserts at the caret with a separating space when
+    adjacent to non-space text.
+  - `insertPastedText(state, raw)` is shared by bracketed paste and the Ctrl+V text
+    fallback: long blocks insert one `[Pasted text ~N lines]` token and append
+    `{ token, text, lines }` to `state.pastedTexts`; short single-line pastes keep the
+    flattening `sanitizePaste` behaviour.
+  - `queueImageAttachment` keeps existing validation/cap/banner behavior and, for each
+    newly queued (non-duplicate) path, inserts `[Pasted image]` via
+    `insertComposerToken`. So `/image <path>`, `/paste`, Ctrl+V image and a bracketed
+    pasted image path all show the inline token; `/image rm` removes the token at the
+    removed queue index, `/image clear` strips all inline tokens from the input.
+  - `clearComposer` (Ctrl+U) also clears `pastedTexts`; Esc clearing the input clears
+    `pastedTexts`; palette completion clears them; `/models` clears the composer.
+  - `submitInput`: captures/clears `pastedTexts`; slash commands use the raw line; normal
+    prompts compute `surfaceText = attachments.length ? stripPastedImageTokens(text) :
+    text`, `displayText = surfaceText.trim()`, `promptText = expandPastedTexts(
+    surfaceText, pastedEntries).trim()`. `params = { sessionId, text: promptText }` plus
+    `displayText` only when `displayText !== promptText` (i.e. a compressed paste
+    expanded) and `images: [...attachments]` only when images are queued. An image-only
+    token prompt sends `text: ""` + images; normal prompts keep byte-identical
+    `{ sessionId, text }` params.
+  - `daemon.ts` `session.prompt` forwards optional `params.displayText` as the 4th arg of
+    `runtime.prompt(sessionId, text, images, displayText)`. `Runtime.prompt` uses
+    `displayText` (when non-empty) for the title and logged user `LogEntry.text` while
+    queuing `body` (full expanded text) in `pendingUser` for the model.
+- **Render/mapgfx fallback strip (`src/render.ts`, `src/mapgfx.ts`):**
+  - `renderAttachmentsLine` slices off `min(queued.length, countPastedImageTokens(
+    state.input))` leading attachments; if none remain it returns null, so inline-token
+    images render no `📎` strip. Leftover/unrepresented paths still get the strip.
+  - `mapgfx.attachRows` mirrors the same rule (`valid.length > inlineTokens ? 1 : 0`) so
+    the pixel-map geometry matches the text frame.
+- **Softer whole-UI chrome (`src/render.ts`):**
+  - `renderHeader` reuses `composeBorder` as a rounded top bar `╭ ≽^•⩊•^≼ INCEPTION · … ───
+    ● connected ╮`, no `bg(236)` fill; muted slate colors (INCEPTION bold 110, sid 250,
+    title 252, counters muted, connection non-bold 108/167). Fit falls back through
+    drop-title, then (below 76 cols) drop-connection so the left tokens truncate last
+    from the tail.
+  - `renderCommandPalette` restyled as a bordered dialog matching the model picker:
+    `composeBorder` top row `╭─ ◆ COMMANDS ─────╮`, `boxContentRow` item rows with
+    `▸` selection + `bg(236)` highlight, dim-italic empty row, bottom `composeBorder`
+    hints with right-aligned count. `renderFrame` computes `paletteH = min(2 +
+    items.length, max(4, min(12, H - chromeH - inputH - attachH - 2)))`.
+  - Prompt bar/model picker/borders all share the same slate palette (`fg(238)` borders,
+    `fg(242)` hints, `fg(110)` accents, `bg(236)` selection) for a consistent soft look.
+- **Tests:** `test/paste.test.ts` (thresholds, token format, sanitize/expand, image token
+  count/strip/remove), `test/tui.test.ts` `composer paste compression and image tokens`
+  (insertPastedText, submit expansion + displayText, Ctrl+V long text, inline image
+  tokens + caret spacing, image-only prompt, `/image` token sync, clearComposer),
+  `test/render.test.ts` `pasted text and image tokens in the prompt bar` + `softer chrome
+  (rounded header + palette)`, updated header/runtime/ctrlV expectations. README adds
+  "Pasting into the prompt" and documents the soft rounded header + palette; `docs/SPEC.md`
+  contract sections above are updated.

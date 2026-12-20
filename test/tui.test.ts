@@ -17,6 +17,7 @@ import {
 	dispatchSlashCommand,
 	findAgentByName,
 	imageBaseName,
+	insertPastedText,
 	inputCaretIndex,
 	parseKeys,
 	pendingAttachments,
@@ -1812,7 +1813,8 @@ describe("ctrlV paste", () => {
 		expect(state.banner?.level).toBe("info");
 		expect(state.banner?.text).toBe("attached one.png (1/4) — it will be sent with your next message");
 		expect(state.banner?.ts).toBe(5000);
-		expect(state.input).toBe("");
+		// Pasted images are represented inline in the prompt as [Pasted image].
+		expect(state.input).toBe("[Pasted image]");
 	});
 
 	test("the transient 'reading the clipboard…' banner shows while the probe runs", async () => {
@@ -1971,7 +1973,7 @@ describe("ctrlV paste", () => {
 			readText: async () => img.png,
 		});
 		expect(state.attachments).toEqual([img.png]);
-		expect(state.input).toBe("");
+		expect(state.input).toBe("[Pasted image]");
 	});
 
 	test("the composer keeps existing text when the clipboard has text", async () => {
@@ -2537,6 +2539,142 @@ function selectedModelItemForTest(picker: any) {
 	const idx = Math.max(0, Math.min(visible.length - 1, Math.trunc(Number(picker?.selected) || 0)));
 	return visible[idx] ?? null;
 }
+
+// ---------------------------------------------------------------------------
+// Paste compression + [Pasted image] tokens in the prompt composer
+// ---------------------------------------------------------------------------
+
+describe("composer paste compression and image tokens", () => {
+	test("a long pasted text block collapses to [Pasted text ~N lines] and expands on submit", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.prompt", () => ({ ok: true }));
+		const raw = "line one\nline two\nline three\nline four";
+		expect(insertPastedText(state, raw)).toBe(true);
+		expect(state.input).toBe("[Pasted text ~4 lines]");
+		expect(state.pastedTexts).toEqual([
+			{ token: "[Pasted text ~4 lines]", text: raw, lines: 4 },
+		]);
+		// Add typed text around the token; the visible composer stays a single line.
+		state.input = `summarize ${state.input} please`;
+		expect(state.input).not.toContain("line four");
+		await submitInput(ctx, state.input);
+		expect(client.calls).toEqual([
+			{
+				method: "session.prompt",
+				params: {
+					sessionId: "s1",
+					text: `summarize ${raw} please`,
+					displayText: "summarize [Pasted text ~4 lines] please",
+				},
+			},
+		]);
+		expect(state.pastedTexts).toEqual([]);
+		expect(state.input).toBe("");
+	});
+
+	test("short pastes keep the flattened plain-text behaviour and create no token", () => {
+		const { state } = makeCtx();
+		expect(insertPastedText(state, "hello\nworld")).toBe(true);
+		expect(state.input).toBe("hello world");
+		expect(state.pastedTexts ?? []).toEqual([]);
+		// long single-line paste estimates wrapped lines
+		expect(insertPastedText(state, "x".repeat(320))).toBe(true);
+		expect(state.input).toContain("[Pasted text ~");
+	});
+
+	test("Ctrl+V long clipboard text produces a token and submits expanded", async () => {
+		const img = makeImageDir();
+		const { state, ctx, client } = makeImageCtx(img.dir);
+		const long = Array.from({ length: 5 }, (_, i) => `row ${i + 1}`).join("\n");
+		const ok = await pasteClipboard(state, {
+			now: () => 5000,
+			readImage: async () => ({ ok: false as const, error: "no image" }),
+			readText: async () => long,
+		});
+		expect(ok).toBe(true);
+		expect(state.input).toBe("[Pasted text ~5 lines]");
+		expect(state.pastedTexts?.[0]?.text).toBe(long);
+		expect(state.banner ?? null).toBeNull();
+		client.on("session.prompt", () => ({ ok: true }));
+		await submitInput(ctx, state.input);
+		expect(client.calls.at(-1)?.params).toEqual({
+			sessionId: "s1",
+			text: long,
+			displayText: "[Pasted text ~5 lines]",
+		});
+	});
+
+	test("pasted images become inline [Pasted image] tokens and ride as params.images", async () => {
+		const img = makeImageDir();
+		const { state, ctx, client } = makeImageCtx(img.dir);
+		client.on("session.prompt", () => ({ ok: true }));
+		state.input = "look at ";
+		expect(queueImageAttachment(state, img.png, 5000)).toBe(true);
+		expect(state.input).toBe("look at [Pasted image]");
+		expect(state.attachments).toEqual([img.png]);
+		// duplicate path adds no second token
+		expect(queueImageAttachment(state, img.png, 5000)).toBe(true);
+		expect(state.input).toBe("look at [Pasted image]");
+		expect(queueImageAttachment(state, img.jpg, 5000)).toBe(true);
+		expect(state.input).toBe("look at [Pasted image] [Pasted image]");
+		await submitInput(ctx, state.input);
+		expect(client.calls).toEqual([
+			{
+				method: "session.prompt",
+				params: { sessionId: "s1", text: "look at", images: [img.png, img.jpg] },
+			},
+		]);
+		expect(state.input).toBe("");
+		expect(state.attachments ?? []).toEqual([]);
+	});
+
+	test("an inline [Pasted image] token follows the caret insertion rules", () => {
+		const img = makeImageDir();
+		const { state } = makeImageCtx(img.dir);
+		state.input = "describe this";
+		state.inputCursor = 8; // after "describe"
+		queueImageAttachment(state, img.png, 5000);
+		expect(state.input).toBe("describe [Pasted image] this");
+		expect(state.attachments).toEqual([img.png]);
+		expect(inputCaretIndex(state)).toBe(8 + "[Pasted image]".length + 1);
+	});
+
+	test("an image-only token prompt sends empty text plus images", async () => {
+		const img = makeImageDir();
+		const { state, ctx, client } = makeImageCtx(img.dir);
+		client.on("session.prompt", () => ({ ok: true }));
+		queueImageAttachment(state, img.png, 5000);
+		expect(state.input).toBe("[Pasted image]");
+		await submitInput(ctx, state.input);
+		expect(client.calls).toEqual([
+			{ method: "session.prompt", params: { sessionId: "s1", text: "", images: [img.png] } },
+		]);
+	});
+
+	test("/image queues inline tokens; /image clear and rm keep the composer in sync", async () => {
+		const img = makeImageDir();
+		const { state, ctx } = makeImageCtx(img.dir);
+		await dispatchSlashCommand(ctx, `/image ${img.png}`);
+		expect(state.input).toBe("[Pasted image]");
+		await dispatchSlashCommand(ctx, `/image ${img.jpg}`);
+		expect(state.input).toBe("[Pasted image] [Pasted image]");
+		await dispatchSlashCommand(ctx, "/image rm one.png");
+		expect(state.attachments).toEqual([img.jpg]);
+		expect(state.input).toBe("[Pasted image]");
+		await dispatchSlashCommand(ctx, "/image clear");
+		expect(state.attachments ?? []).toEqual([]);
+		expect(state.input).toBe("");
+	});
+
+	test("clearComposer also drops compressed paste entries", () => {
+		const { state } = makeCtx();
+		insertPastedText(state, "a\nb\nc\nd");
+		expect(state.pastedTexts?.length).toBe(1);
+		expect(clearComposer(state)).toBe(true);
+		expect(state.input).toBe("");
+		expect(state.pastedTexts ?? []).toEqual([]);
+	});
+});
 
 // Silence unused import lint in editors (LogEntry used in type annotations above).
 const _typeCheck: LogEntry | null = null;

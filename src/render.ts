@@ -68,6 +68,7 @@ import {
 	type RoundMapNode,
 } from "./mapview";
 import { clampModelPickerSelection, visibleModelItems } from "./modelpick";
+import { countPastedImageTokens } from "./paste";
 
 // ---------------------------------------------------------------------------
 // Palette, layout constants & small helpers
@@ -334,8 +335,13 @@ function titleWithRights(left: string, rights: string[], w: number): string {
 // Header
 // ---------------------------------------------------------------------------
 
+function segsWidth(segs: readonly Seg[]): number {
+	let w = 0;
+	for (const s of segs) w += plainWidth(s?.text ?? "");
+	return w;
+}
+
 function renderHeader(state: ClientState, W: number): string {
-	const base = bg(236);
 	const sid = prune(state.session?.id ?? "?", 14);
 	const title = oneLine(clean(state.session?.title ?? ""), 28);
 	const agentsMap = state.agents ?? {};
@@ -356,60 +362,56 @@ function renderHeader(state: ClientState, W: number): string {
 	// Saturated pool: steady muted red (R4 — no breathing on the header).
 	const slotsColor = full ? 167 : loadColor;
 
-	const segs: Seg[] = [
-		// The brand mark: the ASCII cat face, pulsing through the accent ramp (LOGO_PINK).
-		{ text: " ", codes: [] },
+	// Softer OpenCode-style header: a single rounded border row (`╭─ … ─╮`) with
+	// no heavy full-width background fill, muted slate text, and the connection
+	// state tucked in on the right. Same literal tokens as before.
+	const headSegs: Seg[] = [
+		// The brand mark: the ASCII cat face, walking through LOGO_PINK.
 		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK))] },
 		{ text: " ", codes: [] },
-		{ text: "INCEPTION", codes: [ANSI.bold, fg(231)] },
+		{ text: "INCEPTION", codes: [ANSI.bold, fg(110)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "session ", codes: [fg(245)] },
-		{ text: sid, codes: [ANSI.bold, fg(103)] },
+		{ text: sid, codes: [fg(250)] },
 	];
 	const restSegs: Seg[] = [
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "slots ", codes: [fg(245)] },
-		{ text: `${running}/${max}`, codes: [ANSI.bold, fg(slotsColor)] },
+		{ text: `${running}/${max}`, codes: [fg(slotsColor)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "queued ", codes: [fg(245)] },
-		{ text: `${queued}`, codes: queued > 0 ? [ANSI.bold, fg(180)] : [fg(242)] },
+		{ text: `${queued}`, codes: queued > 0 ? [fg(180)] : [fg(242)] },
 		{ text: " · ", codes: [fg(240)] },
 		{ text: "agents ", codes: [fg(245)] },
-		{ text: `${total}`, codes: [ANSI.bold, fg(110)] },
+		{ text: `${total}`, codes: [fg(110)] },
 		{ text: " ", codes: [] },
 	];
 	const titleSegs: Seg[] = title
-		? [{ text: " · ", codes: [fg(240)] }, { text: title, codes: [ANSI.bold, fg(255)] }]
+		? [{ text: " · ", codes: [fg(240)] }, { text: title, codes: [fg(252)] }]
 		: [];
-
-	// The connection dot is steady (R4): muted green while linked, muted red when
-	// offline. The words stay static so the literal "● connected" assertion holds.
 	const connSegs: Seg[] = state.connected
 		? [
-				{ text: "●", codes: [ANSI.bold, fg(108)] },
-				{ text: " connected ", codes: [ANSI.bold, fg(108)] },
+				{ text: "●", codes: [fg(108)] },
+				{ text: " connected ", codes: [fg(108)] },
 			]
 		: [
-				{ text: "○", codes: [ANSI.bold, fg(167)] },
-				{ text: " offline ", codes: [ANSI.bold, fg(167)] },
+				{ text: "○", codes: [fg(167)] },
+				{ text: " offline ", codes: [fg(167)] },
 			];
-	const right = renderSegs(connSegs, base);
-	const rw = strWidth(right);
-	const leftWith = renderSegs([...segs, ...titleSegs, ...restSegs], base);
-	const leftWithout = renderSegs([...segs, ...restSegs], base);
-	const lwWith = strWidth(leftWith);
-	const lwWithout = strWidth(leftWithout);
-
-	// Keep the connection indicator and the slot counters when they fit; only show
-	// the session title when there is room for it too.
-	if (lwWith + rw + 2 <= W) {
-		return fitLine(leftWith + " ".repeat(W - lwWith - rw) + right, W);
-	}
-	if (lwWithout + rw + 2 <= W) {
-		return fitLine(leftWithout + " ".repeat(W - lwWithout - rw) + right, W);
-	}
-	if (W >= 76) return fitLine(twoSides(leftWithout, right, W, false), W);
-	return fitLine(twoSides(leftWithout, right, W, true), W);
+	const rightSegs: Seg[] = [{ text: " ", codes: [] }, ...connSegs];
+	const leftWith: Seg[] = [{ text: " ", codes: [] }, ...headSegs, ...titleSegs, ...restSegs];
+	const leftWithout: Seg[] = [{ text: " ", codes: [] }, ...headSegs, ...restSegs];
+	const inner = Math.max(0, W - 2);
+	const lwWith = segsWidth(leftWith);
+	const lwWithout = segsWidth(leftWithout);
+	const rw = segsWidth(rightSegs);
+	// Keep the connection indicator and counters when they fit; drop the title
+	// first; on narrow panes (< 76 cols) keep the left information and drop the
+	// connection state rather than truncating INCEPTION away.
+	if (lwWith + rw + 1 <= inner) return composeBorder(leftWith, rightSegs, W, "╭", "╮");
+	if (lwWithout + rw + 1 <= inner) return composeBorder(leftWithout, rightSegs, W, "╭", "╮");
+	if (W >= 76) return composeBorder(leftWithout, rightSegs, W, "╭", "╮");
+	return composeBorder(leftWithout, [], W, "╭", "╮");
 }
 
 // ---------------------------------------------------------------------------
@@ -2260,9 +2262,15 @@ function imageName(p: unknown): string {
  */
 function renderAttachmentsLine(state: ClientState, W: number): string | null {
 	const raw = state.attachments;
-	const list = Array.isArray(raw)
+	const queued = Array.isArray(raw)
 		? raw.filter((p) => typeof p === "string" && p.trim().length > 0)
 		: [];
+	if (queued.length === 0) return null;
+	// Images represented inline in the prompt input as `[Pasted image]` need no
+	// extra strip; any leftover attachments (e.g. after the user deleted a
+	// token, or a direct state fixture) still get this one-line fallback.
+	const inline = countPastedImageTokens(state.input ?? "");
+	const list = queued.slice(Math.min(queued.length, inline));
 	if (list.length === 0) return null;
 	const n = list.length;
 	const head = `${n} attached: `;
@@ -2482,90 +2490,70 @@ function fullWidthLine(segs: Seg[], base: string, W: number): string {
 
 function renderCommandPalette(state: ClientState, W: number, rows: number): string[] {
 	if (W <= 0 || rows <= 0) return [];
-	const tick = tickOf(state);
 	const pal = state.palette;
 	const items = Array.isArray(pal?.items) ? pal!.items : [];
 	const selected = items.length ? Math.max(0, Math.min(items.length - 1, Math.floor(pal?.selected ?? 0))) : 0;
+	const countText = items.length ? `${selected + 1}/${items.length}` : "0";
 	const out: string[] = [];
 
-	// Header bar
-	const countText = items.length ? `${selected + 1}/${items.length}` : "0";
-	const headerLeft: Seg[] = [
-		{ text: " ", codes: [] },
+	// Softer bordered dialog matching the model picker and the prompt bar:
+	//   ╭─ ◆ COMMANDS ───────────────────────────╮
+	//   │ ▸ /maxagents [N]  Show or set …        │
+	//   ╰─ ↑/↓ select · Tab complete · Enter …  N/M ─╯
+	const titleSegs: Seg[] = [
+		{ text: "─ ", codes: [fg(238)] },
 		{ text: "◆", codes: [ANSI.bold, fg(110)] },
-		{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
-		{ text: "↑/↓ select", codes: [ANSI.bold, fg(250)] },
-		{ text: " · ", codes: [fg(240)] },
-		{ text: "Tab", codes: [ANSI.bold, fg(250)] },
-		{ text: " complete", codes: [fg(245)] },
-		{ text: " · ", codes: [fg(240)] },
-		{ text: "Enter", codes: [ANSI.bold, fg(250)] },
-		{ text: " run", codes: [fg(245)] },
-		{ text: " · ", codes: [fg(240)] },
-		{ text: "Esc", codes: [ANSI.bold, fg(250)] },
-		{ text: " close ", codes: [fg(245)] },
+		{ text: " COMMANDS ", codes: [ANSI.bold, fg(110)] },
 	];
-	let headerPlainW = 0;
-	for (const sg of headerLeft) headerPlainW += plainWidth(sg.text);
-	const right = ` ${countText} `;
-	const rightW = plainWidth(right);
-	let header = "";
-	if (headerPlainW + rightW <= W) {
-		const pad = W - headerPlainW - rightW;
-		header = fullWidthLine(
-			[...headerLeft, { text: " ".repeat(pad), codes: [] }, { text: right, codes: [ANSI.bold, fg(110)] }],
-			bg(236),
-			W,
-		);
-	} else {
-		header = fullWidthLine(
-			[
-				{ text: " ", codes: [] },
-				{ text: "◆", codes: [ANSI.bold, fg(110)] },
-				{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
-				{ text: `${countText}`, codes: [ANSI.bold, fg(110)] },
-			],
-			bg(236),
-			W,
-		);
-	}
-	out.push(header);
+	out.push(composeBorder(titleSegs, [], W, "╭", "╮"));
 
-	const avail = rows - 1;
-	if (avail <= 0) return out.slice(0, rows);
-
+	const itemRows = Math.max(1, rows - 2);
 	if (items.length === 0) {
-		out.push(fullWidthLine([{ text: "  No matching commands — press Esc to clear", codes: [fg(244), ANSI.italic] }], "", W));
-		while (out.length < rows) out.push(fitLine("", W));
-		return out.slice(0, rows);
+		out.push(
+			boxContentRow(
+				[{ text: "  No matching commands — press Esc to clear", codes: [fg(242), ANSI.italic] }],
+				"",
+				W,
+			),
+		);
+		for (let i = 1; i < itemRows; i++) out.push(boxContentRow([], "", W));
+	} else {
+		const start =
+			items.length <= itemRows
+				? 0
+				: Math.max(0, Math.min(items.length - itemRows, selected - Math.floor(itemRows / 2)));
+		const end = Math.min(items.length, start + itemRows);
+		const contentW = Math.max(0, W - 6);
+		const usageW = Math.min(28, Math.max(12, Math.floor(contentW * 0.27)));
+		const descW = contentW - usageW - 2;
+		for (let i = start; i < end; i++) {
+			const item = items[i]!;
+			const isSel = i === selected;
+			const base = isSel ? bg(236) : "";
+			const usageText = truncatePlain(clean(item.usage ?? `/${item.name}`), usageW);
+			const segs: Seg[] = [
+				{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 111 : 240)] },
+				{ text: usageText, codes: [ANSI.bold, fg(isSel ? 231 : 110)] },
+			];
+			if (descW >= 8) {
+				const descText = truncatePlain(clean(item.description ?? ""), descW);
+				segs.push({ text: "  ", codes: [] });
+				segs.push({ text: descText, codes: [isSel ? fg(252) : fg(244)] });
+			}
+			out.push(boxContentRow(segs, base, W));
+		}
+		for (let k = end - start; k < itemRows; k++) out.push(boxContentRow([], "", W));
 	}
 
-	const start =
-		items.length <= avail
-			? 0
-			: Math.max(0, Math.min(items.length - avail, selected - Math.floor(avail / 2)));
-	const end = Math.min(items.length, start + avail);
-	for (let i = start; i < end; i++) {
-		const item = items[i]!;
-		const isSel = i === selected;
-		const base = isSel ? bg(236) : "";
-		const usageW = Math.min(28, Math.max(12, Math.floor(W * 0.27)));
-		const descW = W - 4 - usageW;
-		const usageText = truncatePlain(clean(item.usage ?? `/${item.name}`), usageW);
-		const usagePadded = usageText + " ".repeat(Math.max(0, usageW - plainWidth(usageText)));
-		const segs: Seg[] = [
-			{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 111 : 240)] },
-			{ text: usagePadded, codes: [ANSI.bold, fg(isSel ? 231 : 110)] },
-		];
-		if (descW >= 8) {
-			const descText = truncatePlain(clean(item.description ?? ""), descW);
-			const descPadded = descText + " ".repeat(Math.max(0, descW - plainWidth(descText)));
-			segs.push({ text: "  ", codes: [] });
-			segs.push({ text: descPadded, codes: [isSel ? fg(255) : fg(245)] });
-		}
-		out.push(fullWidthLine(segs, base, W));
-	}
-	while (out.length < rows) out.push(fitLine("", W));
+	const hintSegs: Seg[] = [
+		{ text: "─ ", codes: [fg(238)] },
+		{ text: "↑/↓ select · Tab complete · Enter run · Esc close ", codes: [fg(242)] },
+	];
+	const countSegs: Seg[] = [
+		{ text: ` ${countText} `, codes: [ANSI.bold, fg(110)] },
+		{ text: "─", codes: [fg(238)] },
+	];
+	out.push(composeBorder(hintSegs, countSegs, W, "╰", "╯"));
 	return out.slice(0, rows);
 }
 
@@ -2773,9 +2761,9 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	let paletteH = 0;
 	if (state.palette && !state.modelPicker && H >= 10) {
 		const itemCount = Array.isArray(state.palette.items) ? state.palette.items.length : 0;
-		const wanted = 1 + Math.max(1, itemCount);
-		// Show the whole command list when there is room (up to 12 rows); otherwise scroll.
-		const maxPal = Math.max(2, Math.min(12, H - chromeH - inputH - attachH - 2));
+		const wanted = 2 + Math.max(1, itemCount);
+		// Show the whole command list when there is room (up to 12 rows incl. borders); otherwise scroll.
+		const maxPal = Math.max(4, Math.min(12, H - chromeH - inputH - attachH - 2));
 		paletteH = Math.min(wanted, maxPal);
 	}
 	const bodyH = Math.max(0, H - chromeH - inputH - paletteH - modelPickerH - attachH);

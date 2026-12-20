@@ -56,6 +56,7 @@
 import type { AgentDef, ClientState, LinkState } from "./types";
 import { renderRoundMap, type MapLinkLike, type MapOptions, type RoundMapNode } from "./mapview";
 import { charWidth, stripAnsi } from "./format";
+import { countPastedImageTokens } from "./paste";
 import {
 	createCanvas,
 	DEFAULT_CELL,
@@ -292,10 +293,16 @@ function inputLineCount(state: ClientState, W: number): number {
 	return Math.max(1, lines);
 }
 
-/** Rows the attachment strip takes (1 when at least one path is queued). */
+/**
+ * Rows the attachment strip takes: 1 only when at least one queued image is NOT
+ * already represented inline in the prompt input as a `[Pasted image]` token
+ * (mirrors render.ts renderAttachmentsLine).
+ */
 function attachRows(state: ClientState): number {
 	const list = Array.isArray(state?.attachments) ? state.attachments : [];
-	return list.some((p) => typeof p === "string" && p.trim().length > 0) ? 1 : 0;
+	const valid = list.filter((p) => typeof p === "string" && p.trim().length > 0);
+	if (valid.length === 0) return 0;
+	return valid.length > countPastedImageTokens(state?.input ?? "") ? 1 : 0;
 }
 
 /** Rows the slash-command palette takes (mirrors render.ts's paletteH). */

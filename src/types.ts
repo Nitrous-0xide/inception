@@ -397,6 +397,13 @@ export interface ModelPickerState {
 	selected: number;
 }
 
+/** One compressed long paste: the visible token plus the full text it expands to on send. */
+export interface PastedTextEntry {
+	token: string;
+	text: string;
+	lines: number;
+}
+
 /** Active provider/model shown in the prompt bar (from model.get / providers.list). */
 export interface ActiveModelInfo {
 	provider: string;
@@ -452,4 +459,9 @@ export interface ClientState {
 	modelPicker?: ModelPickerState | null;
 	/** Active provider/model displayed in the prompt bar's bottom border. */
 	modelInfo?: ActiveModelInfo | null;
+	/**
+	 * Long pasted text blocks: each visible `[Pasted text ~N lines]` token in
+	 * `state.input` maps to its original text, expanded again on submit.
+	 */
+	pastedTexts?: PastedTextEntry[];
 }

@@ -512,8 +512,9 @@ describe("header, input and footer", () => {
 		expect(header).toContain("queued 2");
 		expect(header).toContain("agents 8");
 		expect(header).toContain("● connected");
-		// The brand mark is the ASCII cat face in the slate accent, not the old ◆ diamond.
-		expect(header.startsWith(` ${CAT_FACE_ONE_LINE} INCEPTION`)).toBe(true);
+		// Soft rounded header: starts with the cat face after the corner, no heavy bg bar.
+		expect(header.startsWith(`╭ ${CAT_FACE_ONE_LINE} INCEPTION`)).toBe(true);
+		expect(header.endsWith("╮")).toBe(true);
 		expect(header).not.toContain("◆");
 		// …and the face is drawn in one of the LOGO_PINK colours.
 		const rawHeader = frame.split("\n")[0]!;
@@ -521,7 +522,8 @@ describe("header, input and footer", () => {
 		expect(faceAt).toBeGreaterThan(-1);
 		const beforeFace = rawHeader.slice(0, faceAt);
 		expect(LOGO_PINK.some((c) => beforeFace.includes(`\x1b[38;5;${c}m`))).toBe(true);
-		expect(frame.split("\n")[0]).toContain("\x1b[48;5;236m");
+		// softer chrome: the header is no longer a full-width bg(236) strip
+		expect(rawHeader).not.toContain("\x1b[48;5;236m");
 	});
 
 	test("input line shows prompt, text and cursor block", () => {
@@ -3239,5 +3241,84 @@ describe("OpenCode-style model picker dialog", () => {
 		const pw = plainText(win);
 		expect(pw).toContain("openai/model-10");
 		expect(pw).toContain("11/14");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Composer paste tokens + softer chrome
+// ---------------------------------------------------------------------------
+
+describe("pasted text and image tokens in the prompt bar", () => {
+	test("the input shows [Pasted text ~N lines] and [Pasted image] inline as one row", () => {
+		const state = mkState({
+			logs: { a0: [] },
+			pending: {},
+			input: "summarize [Pasted text ~12 lines] and [Pasted image]",
+			attachments: ["/shots/a.png"],
+		});
+		const f = renderFrame(state, 100, 20);
+		assertDims(f, 100, 20);
+		const plain = plainText(f);
+		expect(plain).toContain("[Pasted text ~12 lines]");
+		expect(plain).toContain("[Pasted image]");
+		// images represented inline no longer need the separate 📎 strip
+		expect(plain).not.toContain("📎");
+		expect(plainLines(f).find((r) => r.includes("[Pasted text ~12 lines]"))).toBeDefined();
+	});
+
+	test("leftover queued images still show the fallback strip (unrepresented only)", () => {
+		const state = mkState({
+			logs: { a0: [] },
+			pending: {},
+			input: "describe [Pasted image]",
+			attachments: ["/shots/a.png", "/shots/b.jpg"],
+		});
+		const f = renderFrame(state, 100, 20);
+		assertDims(f, 100, 20);
+		const p = plainText(f);
+		expect(p).toContain("describe [Pasted image]");
+		expect(p).toContain("📎 1 attached: b.jpg  (Ctrl+U clears)");
+		expect(p).not.toContain("a.png");
+	});
+});
+
+describe("softer chrome (rounded header + palette)", () => {
+	test("the header is a rounded soft border row without a filled background bar", () => {
+		const f = renderFrame(STATE, 120, 40);
+		const rawHeader = f.split("\n")[0]!;
+		const header = plainLines(f)[0]!;
+		expect(header.startsWith(`╭ ${CAT_FACE_ONE_LINE} INCEPTION`)).toBe(true);
+		expect(header.endsWith("╮")).toBe(true);
+		expect(header).toContain("● connected");
+		expect(rawHeader).not.toContain("\x1b[48;5;236m");
+		// the connection state sits on the soft right side
+		expect(header.indexOf("● connected")).toBeGreaterThan(header.indexOf("agents 8"));
+	});
+
+	test("the command palette uses the same bordered dialog rows as the model picker", () => {
+		const state = mkState({
+			logs: { a0: [] },
+			pending: {},
+			input: "/",
+			palette: {
+				items: [
+					{ name: "maxagents", usage: "/maxagents [N]", description: "Show or set the global cap", takesArgs: true },
+					{ name: "model", usage: "/model [id|auto]", description: "Show or switch model", takesArgs: true },
+				],
+				selected: 0,
+			},
+		});
+		const f = renderFrame(state, 100, 24);
+		assertDims(f, 100, 24);
+		const rows = plainLines(f);
+		const top = rows.find((r) => r.includes("COMMANDS"))!;
+		expect(top).toMatch(/^╭─ ◆ COMMANDS ─+╮$/);
+		expect(top).not.toContain("\x1b[48;5;236m");
+		const sel = rows.find((r) => r.includes("▸ /maxagents [N]"))!;
+		expect(sel).toMatch(/^│ ▸ \/maxagents \[N\].*│$/);
+		const bottom = rows.find((r) => r.includes("↑/↓ select"))!;
+		expect(bottom.startsWith("╰─")).toBe(true);
+		expect(bottom.endsWith("─╯")).toBe(true);
+		expect(f).toContain("\x1b[48;5;236m"); // selected row highlight stays
 	});
 });

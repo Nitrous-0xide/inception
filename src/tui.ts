@@ -50,6 +50,16 @@ import {
 	selectedModelItem,
 	setModelPickerQuery,
 } from "./modelpick";
+import {
+	PASTED_IMAGE_TOKEN,
+	expandPastedTexts,
+	formatPastedTextToken,
+	pastedTextLineCount,
+	removeNthPastedImageToken,
+	sanitizePastedBlock,
+	shouldCompressPastedText,
+	stripPastedImageTokens,
+} from "./paste";
 import { cleanInput, renderFrame } from "./render";
 import type { RpcClient } from "./protocol";
 import { renderTreeRows } from "./tree";
@@ -792,6 +802,7 @@ export function createClientState(snapshot: SessionSnapshot): ClientState {
 		sessionPicker: null,
 		modelPicker: null,
 		modelInfo: null,
+		pastedTexts: [],
 	};
 
 	// Reconstruct active links from recent wire history.
@@ -1071,11 +1082,13 @@ export function clearComposer(state: ClientState): boolean {
 	const hadInput = state.input.length > 0;
 	const hadPalette = Boolean(state.palette);
 	const hadImages = pendingAttachments(state).length > 0;
+	const hadPasted = Array.isArray(state.pastedTexts) && state.pastedTexts.length > 0;
 	state.input = "";
 	state.inputCursor = undefined;
 	state.palette = null;
+	state.pastedTexts = [];
 	if (hadImages) state.attachments = [];
-	return hadInput || hadPalette || hadImages;
+	return hadInput || hadPalette || hadImages || hadPasted;
 }
 
 
@@ -1395,12 +1408,9 @@ export async function pasteClipboard(
 		text = null;
 	}
 	if (typeof text === "string" && text.length > 0) {
-		const clean = sanitizePaste(text);
-		if (clean.length > 0) {
-			// Text from the clipboard lands AT the caret, exactly like a bracketed
-			// paste or a keystroke; the caret ends up after it.
-			insertIntoInput(state, clean);
-			syncCommandPalette(state);
+		// Text from the clipboard lands AT the caret, exactly like a bracketed
+		// paste or a keystroke. Long blocks collapse into `[Pasted text ~N lines]`.
+		if (insertPastedText(state, text)) {
 			// No banner: the text landing in the composer is its own feedback,
 			// exactly like a bracketed paste that carries no image.
 			state.banner = null;
@@ -1596,6 +1606,10 @@ export function queueImageAttachment(state: ClientState, imgPath: string, now: n
 		return false;
 	}
 	state.attachments = [...queued, checked.path];
+	// OpenCode-style composer: every queued image is represented inline in the
+	// prompt input as `[Pasted image]` (at the caret). On submit the token is
+	// stripped from the text and the path rides in params.images.
+	insertComposerToken(state, PASTED_IMAGE_TOKEN);
 	setBanner(
 		state,
 		"info",
@@ -1934,6 +1948,7 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 				state.palette = null;
 				state.input = "";
 				state.inputCursor = undefined;
+				state.pastedTexts = [];
 				const warning = (listRes as any)?.warning;
 				if (typeof warning === "string" && warning.trim()) {
 					setBanner(state, "info", `models: ${warning}`, now());
@@ -1984,9 +1999,14 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 				return true;
 			}
 
-			// clear / remove / detach / "-": drop every queued image.
+			// clear / remove / detach / "-": drop every queued image (and its inline tokens).
 			if (sub === "clear" || sub === "-" || sub === "remove" || sub === "detach") {
 				state.attachments = [];
+				const stripped = stripPastedImageTokens(state.input);
+				if (stripped !== state.input) {
+					state.input = stripped;
+					state.inputCursor = undefined;
+				}
 				setBanner(state, "info", "cleared attachments", now());
 				return true;
 			}
@@ -2008,6 +2028,11 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 				const dropped = queued[idx]!;
 				queued.splice(idx, 1);
 				state.attachments = queued;
+				const nextInput = removeNthPastedImageToken(state.input, idx);
+				if (nextInput !== state.input) {
+					state.input = nextInput;
+					state.inputCursor = undefined;
+				}
 				setBanner(
 					state,
 					"info",
@@ -2098,9 +2123,12 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 export async function submitInput(ctx: DispatchContext, raw: string): Promise<boolean> {
 	const state = ctx.state;
 	const text = raw.replace(/\r\n?/g, "\n").trim();
+	// Capture compressed paste entries before the composer reset below clears them.
+	const pastedEntries = Array.isArray(state.pastedTexts) ? state.pastedTexts.slice() : [];
 	state.input = "";
 	state.inputCursor = undefined;
 	state.palette = null;
+	state.pastedTexts = [];
 	// Images queued with /image ride along with the next prompt, and an
 	// image-only prompt (no text) is allowed — so send when either is present.
 	const attachments = pendingAttachments(state);
@@ -2141,9 +2169,19 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	}
 	state.scrollOffset = 0;
 
+	// Expand compressed `[Pasted text ~N lines]` tokens back to their full text.
+	// Inline `[Pasted image]` placeholders are stripped from the text (the actual
+	// image paths travel in params.images); if the prompt was image-only the
+	// runtime accepts empty text alongside the images.
+	const surfaceText = attachments.length > 0 ? stripPastedImageTokens(text) : text;
+	const displayText = surfaceText.replace(/\r\n?/g, "\n").trim();
+	const promptText = expandPastedTexts(surfaceText, pastedEntries).replace(/\r\n?/g, "\n").trim();
 	// Only include `images` when something is attached, so the no-attachment
-	// RPC params stay byte-identical: { sessionId, text }.
-	const params: any = { sessionId: ctx.sessionId, text };
+	// RPC params stay byte-identical: { sessionId, text }. When a compressed
+	// `[Pasted text ~N lines]` token expanded into a longer model prompt, pass
+	// the compact display form too so the transcript logs the placeholder.
+	const params: any = { sessionId: ctx.sessionId, text: promptText };
+	if (displayText !== promptText) params.displayText = displayText;
 	if (attachments.length > 0) params.images = [...attachments];
 
 	try {
@@ -2299,6 +2337,46 @@ export function sanitizePaste(text: string): string {
 	return stripAnsi(text)
 		.replace(/\r\n?|\n/g, " ")
 		.replace(/[\x00-\x1f\x7f]/g, (ch) => (ch === "\t" ? " " : ""));
+}
+
+/**
+ * Insert a visible composer token (`[Pasted image]`, `[Pasted text ~N lines]`)
+ * at the caret, adding a separating space when it lands next to non-space text
+ * so tokens never glue onto words or onto each other.
+ */
+function insertComposerToken(state: ClientState, token: string): boolean {
+	const chars = caretChars(state);
+	const at = inputCaretIndex(state);
+	const before = chars[at - 1];
+	const after = chars[at];
+	const prefix = before !== undefined && before !== " " && before !== "\n" ? " " : "";
+	const suffix = after !== undefined && after !== " " && after !== "\n" ? " " : "";
+	return insertIntoInput(state, prefix + token + suffix);
+}
+
+/**
+ * OpenCode-style paste into the composer (shared by bracketed paste and the
+ * Ctrl+V text fallback):
+ *   - a LONG pasted block (>= PASTED_TEXT_MIN_LINES lines or >= PASTED_TEXT_MIN_CHARS
+ *     chars) collapses to ONE inline `[Pasted text ~N lines]` token at the caret;
+ *     the full text is kept in `state.pastedTexts` and expanded again on submit;
+ *   - a short single-line paste keeps the old flattened sanitizePaste behaviour.
+ * Returns true when the composer changed.
+ */
+export function insertPastedText(state: ClientState, raw: string): boolean {
+	if (typeof raw !== "string" || raw.length === 0) return false;
+	if (shouldCompressPastedText(raw)) {
+		const lines = pastedTextLineCount(raw);
+		const token = formatPastedTextToken(lines);
+		const text = sanitizePastedBlock(raw);
+		if (!insertComposerToken(state, token)) return false;
+		const entries = Array.isArray(state.pastedTexts) ? state.pastedTexts : [];
+		state.pastedTexts = [...entries, { token, text, lines }];
+		return true;
+	}
+	const clean = sanitizePaste(raw);
+	if (!clean) return false;
+	return insertIntoInput(state, clean);
 }
 
 function fallbackFrame(err: unknown, width: number, height: number): string {
@@ -2947,8 +3025,10 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
-					// A pasted chunk lands at the caret too (it may be mid-line).
-					if (insertIntoInput(state, clean)) needsRedraw = true;
+					// A pasted chunk lands at the caret too (it may be mid-line). Short
+					// single-line pastes insert as text; long blocks collapse to a
+					// `[Pasted text ~N lines]` token.
+					if (insertPastedText(state, key.text)) needsRedraw = true;
 					break;
 				}
 				case "backspace": {
@@ -2999,6 +3079,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 							// Autocomplete the partial command; a second Enter runs it.
 							state.input = completePaletteSelection(state.input, pal);
 							state.inputCursor = undefined;
+							state.pastedTexts = [];
 							syncCommandPalette(state);
 							needsRedraw = true;
 						}
@@ -3035,10 +3116,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
-					if (state.input.length > 0 || state.palette) {
+					if (state.input.length > 0 || state.palette || (state.pastedTexts?.length ?? 0) > 0) {
 						state.input = "";
 						state.inputCursor = undefined;
 						state.palette = null;
+						state.pastedTexts = [];
 						escState = { lastEscAt: null };
 						needsRedraw = true;
 						break;
@@ -3060,6 +3142,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						if (pal.items.length > 0) {
 							state.input = completePaletteSelection(state.input, pal);
 							state.inputCursor = undefined;
+							state.pastedTexts = [];
 							syncCommandPalette(state);
 							needsRedraw = true;
 						}

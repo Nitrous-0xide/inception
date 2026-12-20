@@ -165,7 +165,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 				if (text === null) {
 					throw new Error("session.prompt requires a string 'text' parameter");
 				}
-				return await runtime.prompt(sessionId, text, params.images);
+				const displayText = typeof params.displayText === "string" ? params.displayText : undefined;
+				return await runtime.prompt(sessionId, text, params.images, displayText);
 			}
 
 			case "agent.cancel": {

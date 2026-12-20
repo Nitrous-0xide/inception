@@ -329,9 +329,10 @@ describe("session creation", () => {
 		expect(root.completedAt).toBeNull();
 		expect(root.inboxCount).toBe(0);
 
+		// Sessions start clean: no placeholder "Session ready in …" info bar is logged.
 		expect(Array.isArray(s.logs[root.id])).toBe(true);
-		expect(s.logs[root.id].length).toBeGreaterThan(0);
-		expect(s.logs[root.id].some((l) => l.type === "info")).toBe(true);
+		expect(s.logs[root.id].length).toBe(0);
+		expect(s.logs[root.id].some((l) => l.type === "info")).toBe(false);
 		expect(s.wire).toEqual([]);
 		expect(s.maxAgents).toBe(20);
 		expect(s.slots).toEqual({

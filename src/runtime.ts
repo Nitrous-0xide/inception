@@ -1418,10 +1418,6 @@ export class InceptionRuntime {
 		const session: SessionState = { def: sessionDef, agentIds: new Set([rootId]), wire: [] };
 		this.sessions.set(sessionId, session);
 		this.agents.set(rootId, root);
-		this.logAgent(root, {
-			type: "info",
-			text: `Session ready in ${cwd}. Talk to TO; TO delegates to layer 1 agents.`,
-		});
 		this.persistNow(sessionId);
 		this.emitSlots();
 		return this.attachSnapshot(sessionId)!;
@@ -1577,11 +1573,16 @@ export class InceptionRuntime {
 		sessionId: string,
 		text: string,
 		images?: string[],
+		displayText?: string,
 	): Promise<{ ok: boolean; error?: string }> {
 		if (this.shuttingDown) return { ok: false, error: "Daemon is shutting down" };
 		const session = this.sessions.get(sessionId);
 		if (!session) return { ok: false, error: "Session not found" };
 		const body = typeof text === "string" ? text : "";
+		// The transcript/user log may show a compact display form (e.g.
+		// `[Pasted text ~12 lines]`) while the model receives the full expanded body.
+		const surface =
+			typeof displayText === "string" && displayText.trim().length > 0 ? displayText : body;
 		const checked = this.validateImages(images, session.def.cwd);
 		if (!checked.ok) return { ok: false, error: checked.error };
 		const imagePaths = checked.images;
@@ -1595,13 +1596,13 @@ export class InceptionRuntime {
 		const ts = now();
 		const isFirstUserMessage = !root.log.some((l) => l.type === "user");
 		if (isFirstUserMessage && (session.def.title === "New session" || !session.def.title)) {
-			session.def.title = oneLine(body, 64) || (imagePaths.length ? `Image: ${baseName(imagePaths[0])}` : "Session");
+			session.def.title = oneLine(surface, 64) || (imagePaths.length ? `Image: ${baseName(imagePaths[0])}` : "Session");
 			this.emitSessionUpdate(sessionId);
 		}
 		session.def.updatedAt = ts;
 		this.logAgent(root, {
 			type: "user",
-			text: body,
+			text: surface,
 			name: "user",
 			...(imagePaths.length ? { images: imagePaths } : {}),
 		});

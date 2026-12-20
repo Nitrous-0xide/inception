@@ -930,10 +930,10 @@ describe("rag: runtime seam", () => {
 	test("ragFlush() is safe to await repeatedly and after shutdown", async () => {
 		const rt = ragRuntime(new RagChat());
 		const s = await rt.createSession({ cwd: home, title: "Flush" });
-		// createSession logs a session-start entry, so the FIRST flush has
-		// exactly that one chunk to write.
-		expect(await rt.ragFlush()).toBe(1);
-		// Nothing new was buffered, so a second flush writes nothing.
+		// createSession no longer logs a placeholder "Session ready…" entry, so
+		// nothing is buffered yet and the first flush writes nothing.
+		expect(await rt.ragFlush()).toBe(0);
+		// Repeating the flush is a safe no-op.
 		expect(await rt.ragFlush()).toBe(0);
 		await rt.shutdown();
 		// shutdown disposed the indexer; ragFlush must still resolve.
