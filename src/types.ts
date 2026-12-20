@@ -243,6 +243,12 @@ export interface InceptionConfig {
 	provider?: string;
 	/** Custom providers and overrides of built-in presets. */
 	providers?: Record<string, CustomProviderConfig>;
+	/**
+	 * Active TUI colour theme id (e.g. "midnight", "sunset"), as listed by
+	 * `themeIds()` in ./theme. Absent / unknown means the default theme
+	 * (`DEFAULT_THEME_ID`). Plain string key: this file does not import ./theme.
+	 */
+	theme?: string;
 }
 
 export interface ProviderConfig {
@@ -397,6 +403,25 @@ export interface ModelPickerState {
 	selected: number;
 }
 
+/** One selectable row in the /theme picker overlay. */
+export interface ThemePickerItem {
+	/** Theme id (e.g. "midnight"). */
+	id: string;
+	/** Display name. */
+	name: string;
+	/** One-line description. */
+	description: string;
+	/** True for the currently active theme. */
+	active?: boolean;
+}
+
+/** The /theme picker overlay: every theme, and the selected visible row. */
+export interface ThemePickerState {
+	items: ThemePickerItem[];
+	query: string;
+	selected: number;
+}
+
 /** One compressed long paste: the visible token plus the full text it expands to on send. */
 export interface PastedTextEntry {
 	token: string;
@@ -457,6 +482,13 @@ export interface ClientState {
 	sessionPicker?: SessionPickerState | null;
 	/** Model picker overlay opened by /models (null when closed). */
 	modelPicker?: ModelPickerState | null;
+	/**
+	 * Active TUI colour theme id. Absent (or unknown) == DEFAULT_THEME_ID from
+	 * ./theme — the caller resolves it with `getTheme(state.theme)`.
+	 */
+	theme?: string;
+	/** Theme picker overlay opened by /theme (null when closed). */
+	themePicker?: ThemePickerState | null;
 	/** Active provider/model displayed in the prompt bar's bottom border. */
 	modelInfo?: ActiveModelInfo | null;
 	/**

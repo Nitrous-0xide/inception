@@ -153,6 +153,17 @@ export function defaultMaxAgents(): number {
 	return DEFAULT_MAX_AGENTS;
 }
 
+/**
+ * Load config.json, filling in defaults for the keys we interpret (`maxAgents`).
+ *
+ * Every other key is passed through UNTOUCHED by the `{ ...raw, maxAgents }`
+ * spread below, so scalar keys we do not interpret — including `theme` (the
+ * active TUI colour theme id, declared on InceptionConfig in ./types as a plain
+ * `string`) — round-trip loadConfig -> saveConfig (also a spread) with no code
+ * here. `theme` is deliberately NOT imported/validated from ./theme: a bad id is
+ * harmless because `getTheme(id)` already falls back to the default, and
+ * importing ./theme here would risk a config <-> theme cycle for no gain.
+ */
 export function loadConfig(): InceptionConfig {
 	const paths = getPaths();
 	let raw: Partial<InceptionConfig> = {};

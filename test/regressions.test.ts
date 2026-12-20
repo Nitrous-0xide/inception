@@ -655,11 +655,11 @@ describe("renderFrame sanity", () => {
 		};
 		const state = createClientState(snapshot);
 
-		// The AGENT MAP has two renderers. A wide frame gets the ROUND-MAP CANVAS
-		// (a ring of robot faces, dotted `·` paths, an animated `●` per link, no
-		// layer chips and no `⇄`); a narrow frame falls back to the ROW view, which
-		// carries the `[Lx]` chips and an inline `═` connector with `⇄`. Both must
-		// surface the active TO -> Scout link, so assert each where it is drawn.
+		// The AGENT MAP is a plain-CLI top-down family tree and it is the ONLY map
+		// renderer — in the split layout (any size) and in full screen alike. The
+		// old graphical canvas (robot faces `│o_o│`, a `╭╮╰╯` ring, dotted `·`
+		// paths with a travelling `●`, and a `═` wire under the sender) is gone
+		// for good, so the map band must show the tree at every size.
 		const mapBody = (frame: string): string[] => {
 			const lines = stripAnsi(frame).split("\n");
 			const header = lines.findIndex((line) => line.includes("AGENT MAP"));
@@ -669,62 +669,55 @@ describe("renderFrame sanity", () => {
 			expect(round).toBeGreaterThan(header);
 			return lines.slice(header + 1, round).map((line) => line.slice(col + 1));
 		};
+		const noGraphics = (band: string): void => {
+			for (const glyph of ["o_o", "╭", "╮", "╰", "╯", "●", "═", "·"]) {
+				expect(band).not.toContain(glyph);
+			}
+		};
 
-		// ---- 1. default size (120x40): the round-map canvas ----------------
-		const canvasFrame = stripAnsi(renderFrame(state, 120, 40));
-		expect(canvasFrame).toContain("[L0]");
-		expect(canvasFrame).toContain("[L1]");
-		const body = mapBody(renderFrame(state, 120, 40));
-		const canvas = body.join("\n");
-		// A robot face per agent, inside a drawn ring.
-		expect(canvas).toContain("│o_o│");
-		expect(canvas).toContain("╭");
-		expect(canvas).toContain("╰");
-		expect(canvas).toContain("─");
-		expect(canvas).toContain("│");
-		// The dotted path of the TO -> Scout link…
-		expect(canvas).toContain("·");
-		// …and its ONE animated dot sitting on (i.e. adjacent to) that path: the
-		// dot must never land on a robot face, a label or the TO block, so a dot
-		// with no path neighbour anywhere around it means the link is not drawn.
-		const dots: Array<{ row: number; col: number }> = [];
-		body.forEach((line, row) => {
-			for (let col = 0; col < line.length; col++) if (line[col] === "●") dots.push({ row, col });
-		});
-		expect(dots.length).toBe(1);
-		const cell = (row: number, col: number): string => body[row]?.[col] ?? " ";
-		const onPath = dots.some(
-			({ row, col }) =>
-				cell(row, col - 1) === "·" ||
-				cell(row, col + 1) === "·" ||
-				cell(row - 1, col) === "·" ||
-				cell(row + 1, col) === "·",
-		);
-		expect(onPath).toBe(true);
-		// The canvas is the primary renderer at this size: no row-view connector.
-		expect(canvas).not.toContain("⇄");
+		// ---- 1. default size (120x40): the tree in the right pane ----------
+		const frame120 = renderFrame(state, 120, 40);
+		const chips = stripAnsi(frame120);
+		expect(chips).toContain("[L0]");
+		expect(chips).toContain("[L1]");
+		const band120 = mapBody(frame120).join("\n");
+		noGraphics(band120);
+		// the root row, the child row and the tree connectors
+		expect(band120).toContain("▸ [L0] TO");
+		expect(band120).toContain("└─ [L1] Scout");
+		expect(chips).toContain("◆ AGENT MAP");
+		// the active TO -> Scout link is the `⇄ <peer>` marker on the SENDER's row
+		// (lastFrom "a" -> TO), followed by TO's own task snippet
+		expect(band120).toMatch(/▸ \[L0\] TO[^\n]*⇄ Scout/);
+		expect(band120).toMatch(/⇄ Scout[^\n]*— Orches/);
+		// the child row carries no marker — it is not the sender
+		expect(band120.split("\n").find((l) => l.includes("[L1] Scout"))).not.toContain("⇄");
 
-		// ---- 2. narrow frame: the row fallback with chips and ⇄ ------------
-		const rowFrame = stripAnsi(renderFrame(state, 80, 24));
-		expect(rowFrame).toContain("[L0]");
-		expect(rowFrame).toContain("[L1]");
-		expect(rowFrame).toContain("⇄");
-		// The active link is drawn INLINE on the sender's (TO) row: a connector of
-		// `═` runs holding exactly one animated `●` and one `⇄`, then a space, then
-		// the peer's name. The dot walks the wire with `state.tick`, so only
-		// `●`/`⇄`/the peer label are stable.
-		expect(rowFrame).toMatch(/[●⇄][═●⇄]* +Scout\b/);
-		// The connector hangs under its SENDER's node row (at 80x24 the node row
-		// has no columns left for the wire, so the link gets its own row directly
-		// below TO); the peer name follows the `⇄` on the connector row.
-		const rowPane = mapBody(renderFrame(state, 80, 24));
-		const linkRow = rowPane.findIndex((line) => line.includes("═"));
-		expect(linkRow).toBeGreaterThan(0);
-		expect(rowPane[linkRow - 1]).toContain("[L0] TO");
-		const linkLine = rowPane[linkRow]!;
-		expect(linkLine).toContain("●");
-		expect(linkLine).toContain("⇄");
-		expect(linkLine).toContain("Scout");
-		expect(linkLine.indexOf("Scout")).toBeGreaterThan(linkLine.indexOf("⇄"));
+		// ---- 2. narrow frame (80x24): the same tree, still no graphics -----
+		const frame80 = renderFrame(state, 80, 24);
+		const narrowChips = stripAnsi(frame80);
+		expect(narrowChips).toContain("[L0]");
+		expect(narrowChips).toContain("[L1]");
+		const band80 = mapBody(frame80).join("\n");
+		noGraphics(band80);
+		expect(band80).toContain("[L0] TO");
+		expect(band80).toContain("└─ [L1] Scout");
+		// 27 columns of pane is too narrow for the full peer name — the marker and
+		// the start of the name are what survive the truncation
+		expect(band80).toMatch(/\[L0\] TO[^\n]*⇄ Sc/);
+
+		// ---- 3. full screen (120x30): the same tree across the whole frame -
+		const fsFrame = renderFrame({ ...state, mapFullscreen: true }, 120, 30);
+		const fsLines = stripAnsi(fsFrame).split("\n");
+		expect(fsLines.some((l) => l.includes("◆ AGENT MAP"))).toBe(true);
+		const fsBand = fsLines.slice(
+			fsLines.findIndex((l) => l.includes("AGENT MAP")) + 1,
+			fsLines.findIndex((l) => l.includes("ROUND TABLE")),
+		).join("\n");
+		noGraphics(fsBand);
+		expect(fsBand).toContain("▸ [L0] TO");
+		expect(fsBand).toContain("└─ [L1] Scout");
+		expect(fsBand).toMatch(/▸ \[L0\] TO[^\n]*⇄ Scout/);
+		expect(fsBand).toContain("— Scout the repo");
 	});
 });

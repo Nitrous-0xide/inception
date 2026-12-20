@@ -557,18 +557,12 @@ describe("markdown degenerate input", () => {
 // ---------------------------------------------------------------------------
 
 describe("markdown passthrough blocks", () => {
-	test("tables render as plain text on separate lines", () => {
-		const src = ["| a | b |", "| --- | --- |", "| 1 | 2 |"].join("\n");
-		const lines = textOf(markdownLines(src, 60));
-		expect(lines).toEqual(["| a | b |", "| --- | --- |", "| 1 | 2 |"]);
-	});
-
 	test("html renders as plain text", () => {
 		const lines = textOf(markdownLines("<div class=\"x\">hi</div>", 60));
 		expect(lines).toEqual(["<div class=\"x\">hi</div>"]);
 	});
 
-	test("table rows are wrapped when the width is too small", () => {
+	test("a lone pipe line is wrapped when the width is too small", () => {
 		const src = "| aaaa | bbbb | cccc |";
 		for (const width of [4, 9, 20]) expectWidthInvariant(src, width);
 	});
@@ -578,6 +572,332 @@ describe("markdown passthrough blocks", () => {
 		const codes = lineCodes(lines[0]);
 		expect(lineText(lines[0])).toBe("Title =====");
 		expect(codes).not.toContain(fg(111));
+	});
+});
+
+// ---------------------------------------------------------------------------
+// GFM pipe tables
+// ---------------------------------------------------------------------------
+
+describe("markdown pipe tables", () => {
+	const BASIC = [
+		"| Name | Role | Score |",
+		"| --- | --- | --- |",
+		"| Alice | admin | 10 |",
+		"| Bob | dev | 3 |",
+	].join("\n");
+
+	test("a basic 3-column table renders as an aligned box", () => {
+		expect(textOf(markdownLines(BASIC, 40))).toEqual([
+			"╭───────┬───────┬───────╮",
+			"│ Name  │ Role  │ Score │",
+			"├───────┼───────┼───────┤",
+			"│ Alice │ admin │ 10    │",
+			"│ Bob   │ dev   │ 3     │",
+			"╰───────┴───────┴───────╯",
+		]);
+	});
+
+	test("every rendered table line has the same display width", () => {
+		const lines = markdownToPlain(BASIC, 40);
+		const widths = new Set(lines.map((l) => plainWidth(l)));
+		expect(widths.size).toBe(1);
+		expect(lines.length).toBe(6);
+	});
+
+	test("the header row is bold and borders use the box-drawing chrome", () => {
+		const lines = markdownLines(BASIC, 40);
+		const header = lines[1];
+		expect(lineText(header)).toContain("Name");
+		expect(lineCodes(header)).toContain(ANSI.bold);
+		// Body rows are not bold, so the header stays visually distinct.
+		expect(lineCodes(lines[3])).not.toContain(ANSI.bold);
+		// Top/bottom borders are drawn with single-weight box characters.
+		expect(lineText(lines[0]).startsWith("╭"));
+		expect(lineText(lines[5]).startsWith("╰"));
+	});
+
+	test("no ANSI escape ever reaches segment text", () => {
+		for (const line of markdownLines(BASIC, 40)) {
+			for (const seg of line) {
+				expect(seg.text).not.toContain("\x1b");
+				expect(seg.text.length).toBeGreaterThan(0);
+			}
+		}
+	});
+
+	test("colon placement sets per-column alignment", () => {
+		const src = [
+			"| left | center | right |",
+			"| :--- | :---: | ---: |",
+			"| a | b | c |",
+		].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭──────┬────────┬───────╮",
+			"│ left │ center │ right │",
+			"├──────┼────────┼───────┤",
+			"│ a    │   b    │     c │",
+			"╰──────┴────────┴───────╯",
+		]);
+	});
+
+	test("alignment defaults to left when the delimiter has no colon", () => {
+		const src = ["| h |", "| --- |", "| x |"].join("\n");
+		expect(textOf(markdownLines(src, 20))).toEqual([
+			"╭───╮",
+			"│ h │",
+			"├───┤",
+			"│ x │",
+			"╰───╯",
+		]);
+	});
+
+	test("left and right alignment move the padding, not the text", () => {
+		// One wide row sets both columns to 5; the short row shows the padding move.
+		const src = ["| h | h |", "| :--- | ---: |", "| xxxxx | xxxxx |", "| x | x |"].join("\n");
+		const lines = markdownToPlain(src, 40);
+		expect(lines[3]).toBe("│ xxxxx │ xxxxx │");
+		expect(lines[4]).toBe("│ x     │     x │");
+	});
+
+	test("inline markdown inside cells is still styled", () => {
+		const src = [
+			"| **bold** | `code` | [link](http://x.test) |",
+			"| --- | --- | --- |",
+			"| ~~gone~~ | plain | *it* |",
+		].join("\n");
+		const lines = markdownLines(src, 80);
+		const header = lineCodes(lines[1]);
+		expect(lineText(lines[1])).toContain("bold");
+		expect(lineText(lines[1])).toContain("code");
+		expect(lineText(lines[1])).toContain("link (http://x.test)");
+		expect(header).toContain(ANSI.bold);
+		expect(header).toContain(fg(109)); // inline code colour
+		expect(header).toContain(fg(110)); // link colour
+		const body = lineCodes(lines[3]);
+		expect(body).toContain(ANSI.strikethrough);
+		expect(body).toContain(ANSI.italic);
+		expect(lineText(lines[3])).toContain("gone");
+	});
+
+	test("an escaped pipe does not split the cell", () => {
+		const src = ["| a \\| b | c |", "| --- | --- |", "| 1 | 2 |"].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭───────┬───╮",
+			"│ a | b │ c │",
+			"├───────┼───┤",
+			"│ 1     │ 2 │",
+			"╰───────┴───╯",
+		]);
+	});
+
+	test("a pipe inside an inline code span does not split the cell", () => {
+		const src = ["| a | b |", "| --- | --- |", "| `x|y` | z |"].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭─────┬───╮",
+			"│ a   │ b │",
+			"├─────┼───┤",
+			"│ x|y │ z │",
+			"╰─────┴───╯",
+		]);
+		// The code span keeps its styling even though it contained a pipe.
+		const body = markdownLines(src, 40)[3];
+		expect(lineCodes(body)).toContain(fg(109));
+	});
+
+	test("cells are trimmed", () => {
+		const src = ["|   a   |  b  |", "|  ---  |  ---  |", "|   1   |  2  |"].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭───┬───╮",
+			"│ a │ b │",
+			"├───┼───┤",
+			"│ 1 │ 2 │",
+			"╰───┴───╯",
+		]);
+	});
+
+	test("a header-only table (no body rows) still renders", () => {
+		const src = ["| only | header |", "| --- | --- |"].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭──────┬────────╮",
+			"│ only │ header │",
+			"╰──────┴────────╯",
+		]);
+	});
+
+	test("rows without outer pipes render the same", () => {
+		const src = ["Name | Role", "--- | ---:", "Alice | admin"].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭───────┬───────╮",
+			"│ Name  │  Role │",
+			"├───────┼───────┤",
+			"│ Alice │ admin │",
+			"╰───────┴───────╯",
+		]);
+	});
+
+	test("short rows are padded out and long rows truncated to the header width", () => {
+		const src = ["| a | b |", "| --- | --- |", "| 1 |", "| 1 | 2 | 3 | 4 |"].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭───┬───╮",
+			"│ a │ b │",
+			"├───┼───┤",
+			"│ 1 │   │",
+			"│ 1 │ 2 │",
+			"╰───┴───╯",
+		]);
+	});
+
+	test("CJK and emoji cells keep the columns aligned", () => {
+		const src = ["| 名前 | emoji |", "| --- | :---: |", "| 日本語テキスト | 🎉🎉 |"].join("\n");
+		const lines = markdownToPlain(src, 40);
+		expect(lines).toEqual([
+			"╭────────────────┬───────╮",
+			"│ 名前           │ emoji │",
+			"├────────────────┼───────┤",
+			"│ 日本語テキスト │ 🎉🎉  │",
+			"╰────────────────┴───────╯",
+		]);
+		// One shared display width, measured with charWidth (never .length).
+		expect(new Set(lines.map((l) => plainWidth(l)))).toEqual(new Set([26]));
+	});
+
+	test("wide glyphs are truncated on a display-width boundary", () => {
+		const src = ["| 日本語テキスト |", "| --- |"].join("\n");
+		const lines = markdownToPlain(src, 12);
+		expectWidthInvariant(src, 12);
+		for (const l of lines) expect(plainWidth(l)).toBeLessThanOrEqual(12);
+		// Whatever it becomes, it is either a box or the plain pipe row.
+		expect(lines[0].startsWith("╭") || lines[0].startsWith("|")).toBe(true);
+	});
+
+	test("a wide table shrinks its widest columns to fit the width", () => {
+		const src = [
+			"| col | description | n |",
+			"| --- | --- | ---: |",
+			"| a | a very long description that will not fit | 1234567890 |",
+		].join("\n");
+		const lines = markdownToPlain(src, 30);
+		expect(new Set(lines.map((l) => plainWidth(l)))).toEqual(new Set([30]));
+		expect(lines[0].startsWith("╭")).toBe(true);
+		expect(lines[lines.length - 1].startsWith("╰")).toBe(true);
+		// The squeezed widest column is truncated with an ellipsis.
+		expect(lines.join("\n")).toContain("…");
+	});
+
+	test("a too-narrow width degrades to plain pipe rows and keeps the invariant", () => {
+		// 3 columns need at least 3 * (4 + 2) + 4 = 22 columns to stay legible.
+		const lines = expectWidthInvariant(BASIC, 20);
+		expect(lines.join("\n")).toContain("Name");
+		expect(lines.join("\n")).not.toContain("╭");
+		expect(lines[0]).toBe("| Name | Role |");
+	});
+
+	test("the degradation floor for 3 columns is 22 display columns", () => {
+		// Just wide enough: a real box, exactly `width` columns wide.
+		const fitted = markdownToPlain(BASIC, 22);
+		expect(fitted[0].startsWith("╭")).toBe(true);
+		expect(new Set(fitted.map((l) => plainWidth(l)))).toEqual(new Set([22]));
+		// One column narrower: it degrades instead of mangling the box.
+		const degraded = markdownToPlain(BASIC, 21);
+		expect(degraded.join("\n")).not.toContain("╭");
+	});
+
+	test("the width invariant holds for the table at every width", () => {
+		const doc = [
+			"# Report",
+			"",
+			BASIC,
+			"",
+			"| a \\| b | `x|y` | 日本語 | 🎉 |",
+			"| :--- | :---: | ---: | --- |",
+			"| 1 | 2 | 3 | 4 |",
+			"",
+			"trailing paragraph",
+		].join("\n");
+		for (let width = 1; width <= 60; width++) {
+			const lines = expectWidthInvariant(doc, width);
+			for (const l of lines) expect(plainWidth(l)).toBeLessThanOrEqual(Math.max(1, width));
+		}
+	});
+
+	test("malformed delimiter rows are not tables and stay plain text", () => {
+		const noDashes = ["| a | b |", "| --- | nope |", "| 1 | 2 |"].join("\n");
+		expect(textOf(markdownLines(noDashes, 40))).toEqual([
+			"| a | b |",
+			"| --- | nope |",
+			"| 1 | 2 |",
+		]);
+
+		const countMismatch = ["| a | b |", "| --- |", "| 1 | 2 |"].join("\n");
+		expect(textOf(markdownLines(countMismatch, 40))).toEqual([
+			"| a | b |",
+			"| --- |",
+			"| 1 | 2 |",
+		]);
+
+		const colonOnly = ["| a |", "| : |", "| 1 |"].join("\n");
+		expect(textOf(markdownLines(colonOnly, 40))).toEqual(["| a |", "| : |", "| 1 |"]);
+
+		const delimiterFirst = ["| --- | --- |", "| 1 | 2 |"].join("\n");
+		expect(textOf(markdownLines(delimiterFirst, 40))).toEqual([
+			"| --- | --- |",
+			"| 1 | 2 |",
+		]);
+	});
+
+	test("a table that is not at the start of the document renders in place", () => {
+		const doc = [
+			"Some prose before.",
+			"",
+			"| k | v |",
+			"| --- | --- |",
+			"| x | 1 |",
+			"",
+			"Some prose after.",
+		].join("\n");
+		expect(textOf(markdownLines(doc, 40))).toEqual([
+			"Some prose before.",
+			"",
+			"╭───┬───╮",
+			"│ k │ v │",
+			"├───┼───┤",
+			"│ x │ 1 │",
+			"╰───┴───╯",
+			"",
+			"Some prose after.",
+		]);
+	});
+
+	test("a table inside a list item or quote is still rendered", () => {
+		const inQuote = ["> | k | v |", "> | --- | --- |", "> | x | 1 |"].join("\n");
+		const lines = markdownToPlain(inQuote, 40).map((l) => l);
+		expect(lines.join("\n")).toContain("│ k │ v │");
+		for (const l of markdownToPlain(inQuote, 40)) {
+			expect(plainWidth(l)).toBeLessThanOrEqual(40);
+		}
+	});
+
+	test("a body row list stops at a non-pipe block construct", () => {
+		const src = ["| a | b |", "| --- | --- |", "| 1 | 2 |", "> not a row"].join("\n");
+		expect(textOf(markdownLines(src, 40))).toEqual([
+			"╭───┬───╮",
+			"│ a │ b │",
+			"├───┼───┤",
+			"│ 1 │ 2 │",
+			"╰───┴───╯",
+			"▏ not a row",
+		]);
+	});
+
+	test("rendering a table is deterministic and never throws", () => {
+		const a = markdownLines(BASIC, 33);
+		const b = markdownLines(BASIC, 33);
+		expect(JSON.stringify(a)).toBe(JSON.stringify(b));
+		for (const width of [1, 2, 3, 7, 11, 22, 23, 40, 200]) {
+			expect(() => markdownLines(BASIC, width)).not.toThrow();
+			expectWidthInvariant(BASIC, width);
+		}
 	});
 });
 

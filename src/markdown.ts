@@ -8,12 +8,16 @@
  * Supported:
  *   block:   ATX headings `#`..`######`, fenced code blocks (``` / ~~~),
  *            bullet lists (`-`, `*`, `+`), ordered lists (`1.` / `1)`),
- *            blockquotes, horizontal rules, blank lines
+ *            blockquotes, horizontal rules, GFM pipe tables, blank lines
  *   inline:  **bold** / __bold__, *italic* / _italic_, `inline code`,
  *            [label](url), ~~strike~~, backslash escapes
  *
- * Everything else (tables, HTML, images, setext headings, reference links)
- * degrades to plain text. Unmatched inline markers stay literal.
+ * Pipe tables render as a box-drawn grid that always fits the requested
+ * width; when the width is too small to keep every column legible the table
+ * degrades to its plain pipe rows.
+ *
+ * Everything else (HTML, images, setext headings, reference links) degrades
+ * to plain text. Unmatched inline markers stay literal.
  */
 
 import { ANSI, charWidth, fg, plainWidth } from "./format";
@@ -54,11 +58,16 @@ const C_ORDER = fg(245);
 const C_QUOTE = fg(245);
 const C_RULE = fg(240);
 const C_GUTTER = fg(240);
+/** Table box-drawing chrome (same tone as the rule/gutter grey). */
+const C_BOX = C_RULE;
 
 const BULLET = "•";
 const GUTTER = "│";
 const QUOTE_BAR = "▏";
 const RULE_CHAR = "─";
+
+/** Column alignment for a GFM pipe table. */
+type Align = "left" | "center" | "right";
 
 // ---------------------------------------------------------------------------
 // Small segment helpers
@@ -531,7 +540,23 @@ type Block =
 	| { kind: "heading"; level: number; text: string }
 	| { kind: "code"; lines: string[] }
 	| { kind: "quote"; lines: string[] }
-	| { kind: "item"; marker: string; ordered: boolean; lines: string[] };
+	| { kind: "item"; marker: string; ordered: boolean; lines: string[] }
+	| {
+			kind: "table";
+			align: Align[];
+			header: string[];
+			rows: string[][];
+			/** Source lines, kept so a too-narrow table degrades to plain pipes. */
+			source: string[];
+	  };
+
+/** A parsed GFM pipe table: header, delimiter-driven alignment and body rows. */
+interface TableBlock {
+	align: Align[];
+	header: string[];
+	rows: string[][];
+	source: string[];
+}
 
 /** Normalize line endings and expand tabs (2 columns, like format.wrapText). */
 function normalize(text: string): string {
@@ -643,6 +668,112 @@ function dedentCode(lines: string[]): string[] {
 	return lines.map((l) => l.slice(Math.min(min, leadingSpaces(l))));
 }
 
+// ---------------------------------------------------------------------------
+// GFM pipe tables
+// ---------------------------------------------------------------------------
+
+/**
+ * Split one pipe-table row into raw cell strings. Returns null when the line
+ * holds no cell-separating pipe at all (so it cannot be a table row).
+ *
+ * `\|` becomes a literal pipe inside the cell, and pipes inside an inline
+ * code span never split. Optional leading / trailing pipes are dropped and
+ * every cell is trimmed.
+ */
+function splitTableRow(line: string): string[] | null {
+	const s = line;
+	const cells: string[] = [];
+	let buf = "";
+	let sawDelim = false;
+	let i = 0;
+	while (i < s.length) {
+		const ch = s[i];
+		if (ch === "\\" && s[i + 1] === "|") {
+			buf += "|";
+			i += 2;
+			continue;
+		}
+		// An escaped backslash is kept verbatim so `\\|` still ends the cell
+		// (the inline parser collapses `\\` to one backslash later).
+		if (ch === "\\" && s[i + 1] === "\\") {
+			buf += "\\\\";
+			i += 2;
+			continue;
+		}
+		if (ch === "`") {
+			const ticks = runLen(s, i, "`");
+			const close = findCodeClose(s, i + ticks, ticks);
+			if (close > i + ticks) {
+				buf += s.slice(i, close + ticks);
+				i = close + ticks;
+				continue;
+			}
+			buf += s.slice(i, i + ticks);
+			i += ticks;
+			continue;
+		}
+		if (ch === "|") {
+			sawDelim = true;
+			cells.push(buf);
+			buf = "";
+			i++;
+			continue;
+		}
+		buf += ch;
+		i++;
+	}
+	if (!sawDelim) return null;
+	cells.push(buf);
+	if (cells.length > 1 && cells[0].trim() === "") cells.shift();
+	if (cells.length > 1 && cells[cells.length - 1].trim() === "") cells.pop();
+	return cells.map((c) => c.trim());
+}
+
+/** Per-column alignment of a delimiter row, or null when the line is not one. */
+function parseTableDelimiter(line: string): Align[] | null {
+	const cells = splitTableRow(line);
+	if (!cells || !cells.length) return null;
+	const align: Align[] = [];
+	for (const cell of cells) {
+		// Each cell needs at least one `-`, optionally flanked by `:`.
+		if (!/^:?-+:?$/.test(cell)) return null;
+		const left = cell.startsWith(":");
+		const right = cell.endsWith(":");
+		align.push(left && right ? "center" : right ? "right" : "left");
+	}
+	return align;
+}
+
+/**
+ * Match a GFM pipe table starting at `lines[i]`: a header row, a delimiter
+ * row with the same cell count, then zero or more body rows. Body rows stop at
+ * a blank line, at any other block construct, or at a line with no pipe.
+ */
+function matchTable(lines: string[], i: number): TableBlock | null {
+	if (i + 1 >= lines.length) return null;
+	const header = splitTableRow(lines[i]);
+	if (!header || !header.length) return null;
+	const align = parseTableDelimiter(lines[i + 1]);
+	if (!align || align.length !== header.length) return null;
+
+	const rows: string[][] = [];
+	const source: string[] = [lines[i].trim(), lines[i + 1].trim()];
+	let k = i + 2;
+	while (k < lines.length) {
+		const l = lines[k];
+		if (isBlank(l)) break;
+		if (matchFenceOpen(l) || matchHeading(l) || isRule(l) || isQuote(l) || matchListItem(l)) break;
+		const cells = splitTableRow(l);
+		if (!cells) break;
+		const row: string[] = [];
+		for (let c = 0; c < header.length; c++) row.push(cells[c] ?? "");
+		rows.push(row);
+		source.push(l.trim());
+		k++;
+	}
+	return { align, header, rows, source };
+}
+
 function parseBlocks(lines: string[]): Block[] {
 	const blocks: Block[] = [];
 	const para: string[] = [];
@@ -729,7 +860,22 @@ function parseBlocks(lines: string[]): Block[] {
 			continue;
 		}
 
-		// Table rows and similar pipe-delimited text: keep one source line per
+		// GFM pipe table: header + delimiter row (+ optional body rows).
+		const table = matchTable(lines, i);
+		if (table) {
+			flushPara();
+			blocks.push({
+				kind: "table",
+				align: table.align,
+				header: table.header,
+				rows: table.rows,
+				source: table.source,
+			});
+			i += table.source.length;
+			continue;
+		}
+
+		// Pipe-delimited text that is not a table: keep one source line per
 		// paragraph so the shape survives.
 		if (line.trimStart().startsWith("|")) {
 			flushPara();
@@ -749,6 +895,117 @@ function parseBlocks(lines: string[]): Block[] {
 // ---------------------------------------------------------------------------
 // Block rendering
 // ---------------------------------------------------------------------------
+
+/** Narrowest a table column may be squeezed before the table degrades. */
+const TABLE_MIN_COL = 4;
+/** Horizontal padding inside every cell. */
+const TABLE_PAD = 1;
+
+/**
+ * Cut styled runs to `cols` display columns, adding `…` when text is lost.
+ * The ellipsis inherits the style of the last surviving run.
+ */
+function ellipsizeRuns(runs: Run[], cols: number): Run[] {
+	if (runsWidth(runs) <= cols) return runs;
+	if (cols <= 0) return [];
+	if (cols === 1) return [{ text: "…", codes: [] }];
+	const head = trimRuns(truncateRuns(runs, cols - 1));
+	const last = head[head.length - 1];
+	appendRun(head, "…", last ? last.codes : []);
+	return head;
+}
+
+/**
+ * Column widths that fit `avail` columns: natural widths when they fit,
+ * otherwise every column is capped at a common ceiling (water-filling, so the
+ * widest columns give up the most) with a floor of TABLE_MIN_COL. Returns null
+ * when even that leaves nothing legible.
+ */
+function fitTableColumns(natural: number[], avail: number): number[] | null {
+	const n = natural.length;
+	if (n === 0) return null;
+	if (avail < n * TABLE_MIN_COL) return null;
+	const widths = natural.map((w) => Math.max(1, w));
+	let sum = 0;
+	for (const w of widths) sum += w;
+	if (sum <= avail) return widths;
+
+	let lo = TABLE_MIN_COL;
+	let hi = Math.max(lo, ...widths);
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		let s = 0;
+		for (const w of widths) s += Math.max(TABLE_MIN_COL, Math.min(w, mid));
+		if (s <= avail) lo = mid;
+		else hi = mid - 1;
+	}
+	const cap = lo;
+	const out = widths.map((w) => Math.max(TABLE_MIN_COL, Math.min(w, cap)));
+	let used = 0;
+	for (const w of out) used += w;
+	// Hand any leftover columns back, widest first, one column at a time.
+	for (let i = 0; i < n && used < avail; i++) {
+		if (out[i] < widths[i] && out[i] === cap) {
+			out[i]++;
+			used++;
+		}
+	}
+	return out;
+}
+
+/**
+ * Render a GFM pipe table as a box-drawn grid no wider than `W`, or null when
+ * it cannot be made legible (the caller then degrades to plain pipe rows).
+ */
+function renderTable(b: TableBlock, W: number): Run[][] | null {
+	const n = b.header.length;
+	if (n === 0) return null;
+
+	const measure = (text: string) => runsWidth(parseInline(text, []));
+	const natural: number[] = new Array(n).fill(1);
+	for (let c = 0; c < n; c++) {
+		natural[c] = Math.max(natural[c], measure(b.header[c] ?? ""));
+		for (const row of b.rows) natural[c] = Math.max(natural[c], measure(row[c] ?? ""));
+	}
+
+	const widths = fitTableColumns(natural, W - (3 * n + 1));
+	if (!widths) return null;
+
+	const box: string[] = [C_BOX];
+	const border = (l: string, m: string, r: string): Run[] => [
+		{
+			text: l + widths.map((w) => "─".repeat(w + 2 * TABLE_PAD)).join(m) + r,
+			codes: box,
+		},
+	];
+
+	const rowLine = (cells: string[], base: string[]): Run[] => {
+		const line: Run[] = [];
+		for (let c = 0; c < n; c++) {
+			const w = widths[c];
+			const runs = ellipsizeRuns(parseInline(cells[c] ?? "", base), w);
+			const pad = Math.max(0, w - runsWidth(runs));
+			const a = b.align[c] ?? "left";
+			const left = a === "right" ? pad : a === "center" ? Math.floor(pad / 2) : 0;
+			const right = pad - left;
+			appendRun(line, "│", box);
+			appendRun(line, " ".repeat(TABLE_PAD + left), []);
+			appendRuns(line, runs);
+			appendRun(line, " ".repeat(right + TABLE_PAD), []);
+		}
+		appendRun(line, "│", box);
+		return line;
+	};
+
+	const out: Run[][] = [border("╭", "┬", "╮")];
+	out.push(rowLine(b.header, [BOLD]));
+	if (b.rows.length) {
+		out.push(border("├", "┼", "┤"));
+		for (const row of b.rows) out.push(rowLine(row, []));
+	}
+	out.push(border("╰", "┴", "╯"));
+	return out;
+}
 
 function headingColor(level: number): string {
 	if (level <= 1) return C_H1;
@@ -815,6 +1072,22 @@ function renderBlocks(blocks: Block[], width: number): Run[][] {
 				const inner = renderBlocks(parseBlocks(b.lines), fit.innerWidth);
 				if (!inner.length) inner.push([]);
 				for (const line of inner) out.push(combineRuns(fit.first, line, W));
+				break;
+			}
+
+			case "table": {
+				const rendered = renderTable(b, W);
+				if (rendered) {
+					for (const line of rendered) out.push(combineRuns([], line, W));
+					break;
+				}
+				// Too narrow to stay legible: degrade to the plain pipe rows,
+				// still wrapped so the width invariant holds.
+				for (const src of b.source) {
+					for (const l of wrapRuns(parseInline(src, []), W)) {
+						out.push(combineRuns([], l, W));
+					}
+				}
 				break;
 			}
 

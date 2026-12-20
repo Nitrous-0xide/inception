@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	autoCompactThreshold,
+	COMPACT_MARKER_PREFIX,
+	COMPACT_MARKER_SUFFIX,
 	compactKeepCount,
 	contextLimitFor,
 	DEFAULT_AUTOCOMPACT_THRESHOLD,
@@ -3264,6 +3266,90 @@ describe("context usage and auto-compaction", () => {
 		const after = rt.contextInfo(sid);
 		expect(after.messages).toBe(r.messagesAfter);
 		expect(after.tokens).toBe(r.after);
+	});
+
+	// -----------------------------------------------------------------------
+	// The marker advertises the R6 recall archive
+	// -----------------------------------------------------------------------
+
+	test("the compacted-history marker line advertises the /recall archive", async () => {
+		const fake = new CtxChat(() => res("ack"), () => res("SUMMARY_FOR_RECALL_POINTER"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "MarkerRecall" });
+		const sid = s.session.id;
+		seedPairs(rt, sid, 8); // 16 messages
+
+		const r = await rt.compactAgent(sid);
+		expect(r.ok).toBe(true);
+
+		const content = String((ctxMessages(rt, sid)[0] as any).content);
+		const markerLine = content.split("\n")[0];
+
+		// (a) the marker line names the /recall command and carries the suffix.
+		expect(markerLine).toContain("/recall");
+		expect(markerLine.endsWith(COMPACT_MARKER_SUFFIX)).toBe(true);
+		expect(COMPACT_MARKER_SUFFIX).toContain("/recall");
+		// ... and the suffix is a single line (no newline smuggled into the marker line).
+		expect(COMPACT_MARKER_SUFFIX.includes("\n")).toBe(false);
+		expect(markerLine.split("\n").length).toBe(1);
+
+		// (b) the byte-identical startsWith contract is intact.
+		expect(COMPACT_MARKER_PREFIX).toBe("[compacted history");
+		expect(content.startsWith(COMPACT_MARKER_PREFIX)).toBe(true);
+		expect(content.startsWith("[compacted history — 8 earlier messages summarised]")).toBe(true);
+		// The suffix comes AFTER the closing bracket, never before the count.
+		expect(markerLine.startsWith("[compacted history — 8 earlier messages summarised] ")).toBe(true);
+
+		// The summary still lives on the following line.
+		expect(content).toContain("SUMMARY_FOR_RECALL_POINTER");
+		expect(content.split("\n").length).toBeGreaterThan(1);
+	});
+
+	test("the mechanical-truncation fallback marker also advertises /recall", async () => {
+		const fake = new CtxChat(
+			() => res("ack"),
+			() => {
+				throw new Error("no-summariser");
+			},
+		);
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "FallbackRecall" });
+		const sid = s.session.id;
+		seedPairs(rt, sid, 8);
+
+		const r = await rt.compactAgent(sid);
+		expect(r.ok).toBe(true);
+
+		const content = String((ctxMessages(rt, sid)[0] as any).content);
+		const markerLine = content.split("\n")[0];
+		expect(markerLine).toContain("/recall");
+		expect(markerLine.endsWith(COMPACT_MARKER_SUFFIX)).toBe(true);
+		expect(content.startsWith("[compacted history — 8 earlier messages summarised]")).toBe(true);
+		// The fallback body is still tagged as a mechanical truncation.
+		expect(content).toContain("mechanical truncation");
+	});
+
+	test("a second compaction never duplicates the /recall suffix in the marker", async () => {
+		const fake = new CtxChat(() => res("ack"), () => res("SUMMARY_ONCE"));
+		const rt = ctxRuntime(fake);
+		const s = await rt.createSession({ cwd: testHome, title: "MarkerOnce" });
+		const sid = s.session.id;
+		seedPairs(rt, sid, 8);
+
+		const first = await rt.compactAgent(sid);
+		expect(first.ok).toBe(true);
+		const lenAfterFirst = ctxMessages(rt, sid).length;
+
+		const second = await rt.compactAgent(sid);
+		expect(second.ok).toBe(true);
+		expect(second.messagesBefore).toBe(lenAfterFirst);
+		expect(second.messagesAfter).toBe(lenAfterFirst); // a no-op
+		expect(ctxMessages(rt, sid).length).toBe(lenAfterFirst);
+
+		const content = String((ctxMessages(rt, sid)[0] as any).content);
+		expect(content.split("/recall").length - 1).toBe(1); // exactly one occurrence
+		expect(content.split(COMPACT_MARKER_SUFFIX).length - 1).toBe(1);
+		expect(content.split("\n")[0].endsWith(COMPACT_MARKER_SUFFIX)).toBe(true);
 	});
 
 	test("compactAgent on a tiny history is a no-op and never calls the summariser", async () => {

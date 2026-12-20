@@ -364,12 +364,13 @@ format.ts). Layout:
   `state.pending[id]` (reasoning shown dim italic as `… thinking: ...`, content
   appended with a steady cursor `▍`). When `state.collapsed` is true (Ctrl+T), reasoning folds
   to a single `… thinking (N chars)` line and tool_call / tool_result rows are capped at
-  one line each (their `⚙`/`↳` prefixes stay). **R1:** in collapsed mode a run of
-  consecutive tool-bucket entries containing **≥ 2 `tool_call` entries** folds into ONE
-  pure summary row — `⚙ N tool calls · <name> ×<n> · …` (first-seen tool order, counts of
-  `tool_call` entries, names clamped like a single tool row, middle-dot separators) — and
-  if any `tool_result` in the run has `ok === false` the row appends ` · M failed` in bold
-  red (the run stays folded). Runs with fewer than 2 calls render per-entry as before; the
+  one line each (their `⚙`/`↳` prefixes stay — unless the run folds, below). **R1:** in
+  collapsed mode a run of consecutive tool-bucket entries containing **≥ 1 `tool_call`
+  entry** folds into ONE pure summary row — `⚙ N tool calls · <name> ×<n> · …` (singular
+  `⚙ 1 tool call · read ×1`; first-seen tool order, counts of `tool_call` entries, names
+  clamped like a single tool row, middle-dot separators) — and if any `tool_result` in the
+  run has `ok === false` the row appends ` · M failed` in bold red (the run stays folded).
+  A run with no `tool_call` at all (an orphan `tool_result`) renders per-entry as before; the
   expanded view is byte-identical to the pre-R1 renderer. The summary is built directly
   with `blockLines()` (never through the per-entry memo) and reads only entry fields (no
   `state.tick`). A `user` entry carrying `images` (file
@@ -587,7 +588,7 @@ the prompt caret one codepoint (`moveInputCaret`), Home/End jump the caret
 Ctrl+A toggles
 `state.mapFullscreen` (full-screen map; see the render.ts contract above), Ctrl+T toggles
 `state.collapsed` (folds reasoning and tool_call / tool_result rows to single lines; in
-collapsed mode a run of ≥2 consecutive tool calls folds into one counted summary row via
+collapsed mode a run of ≥1 consecutive tool calls folds into one counted summary row via
 `toolRunSummary`), Ctrl+G starts dictation (`launchDictation`; on by default on Windows,
 disabled only by `INCEPTION_DICTATION=off`, custom backend via `INCEPTION_DICTATION_CMD`
 on any platform; the two Ctrl+Tab CSI aliases map to the same key
@@ -751,8 +752,11 @@ default `DEFAULT_AUTOCOMPACT_THRESHOLD` 0.8; `0`/`off` disables). It keeps the l
 `DEFAULT_COMPACT_KEEP` 8, floor 2; `computeTailStart` never orphans a `tool` message from
 its assistant `tool_call`) and replaces the older prefix with ONE summariser chat call as a
 single `user` message:
-`[compacted history — <n> earlier messages summarised]\n<summary>`
-(`COMPACT_MARKER_PREFIX`). If the summariser throws or returns nothing it logs
+`[compacted history — <n> earlier messages summarised] — archived verbatim; use /recall <query>\n<summary>`
+(`COMPACT_MARKER_PREFIX` = `[compacted history`, then the marker line closes with
+`COMPACT_MARKER_SUFFIX`, which points the model and the user at the R6 recall archive: the
+dropped messages are archived verbatim and `/recall <query>` retrieves them). If the
+summariser throws or returns nothing it logs
 `Context compaction warning: …` and falls back to `mechanicalSummary()` (a mechanical
 truncation tagged with the original count); if even that would not shrink the history it
 returns a no-op instead of making things worse. On success it logs
@@ -1185,12 +1189,14 @@ This section records the shipped design of the pending-request batches (`PENDING
 ### R1 — collapsed tool-call runs (`src/render.ts`)
 
 - `toolRunSummary(entries, w, showTs)` builds ONE `blockLines()` row per collapsed run of
-  consecutive `"tool"`-bucket entries containing **≥ 2 `tool_call` entries**:
-  `⚙ N tool calls · <name> ×<n> · …` (first-seen order; `×` count per raw tool name,
+  consecutive `"tool"`-bucket entries containing **≥ 1 `tool_call` entry**:
+  `⚙ N tool calls · <name> ×<n> · …` (singular `⚙ 1 tool call · read ×1`; first-seen order;
+  `×` count per raw tool name,
   clamped like a single call row; `· M failed` suffix in bold fg 167 when any
   `tool_result` in the run has `ok === false`; the run stays folded).
 - The run scanner lives in `renderConversationPane` and is gated on `collapsed === true`; a
-  run with fewer than 2 calls renders its entries exactly as before, and `entryLines`
+  run with no `tool_call` (an orphan `tool_result`) renders its entries exactly as before,
+  and `entryLines`
   (expanded mode) is untouched. The summary never enters `ENTRY_LINES_CACHE`, never reads
   `state.tick`, and is deterministic for a deep-cloned state. Tests: `test/render.test.ts`
   `R1 collapsed tool-call runs …`.

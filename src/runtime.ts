@@ -235,6 +235,15 @@ export const DEFAULT_COMPACT_KEEP = 8;
 export const MIN_COMPACT_MESSAGES = 12;
 /** First line of the marker message a compacted prefix becomes. */
 export const COMPACT_MARKER_PREFIX = "[compacted history";
+/**
+ * Tail of that same first line (after the closing `]`). It tells the model and
+ * the user that the dropped messages are NOT gone: R6 archived them verbatim in
+ * the recall index, so `/recall <query>` can bring any of them back.
+ * Single line on purpose — the marker line must stay one line.
+ * KEEP IT SHORT: the mechanical-truncation fallback only wins if the marker
+ * still shrinks a tiny history, and that leaves ~40 chars of headroom here.
+ */
+export const COMPACT_MARKER_SUFFIX = "— archived verbatim; use /recall <query>";
 
 /** Chars per estimated token for text. */
 const CHARS_PER_TOKEN = 4;
@@ -832,8 +841,10 @@ export class InceptionRuntime {
 	 * verbatim (never orphaning a `tool` message from its assistant tool_call),
 	 * summarises the older prefix with ONE chatFn call, and replaces the prefix
 	 * with a single user message:
-	 *   `[compacted history — <n> earlier messages summarised]\n<summary>`
-	 * On summariser failure it falls back to a mechanical truncation.
+	 *   `[compacted history — <n> earlier messages summarised] <suffix>\n<summary>`
+	 * where `<suffix>` (`COMPACT_MARKER_SUFFIX`) points the model and the user at
+	 * the R6 recall archive (`/recall <query>`), which holds the dropped messages
+	 * verbatim. On summariser failure it falls back to a mechanical truncation.
 	 */
 	private async compact(agent: AgentState): Promise<{
 		ok: boolean;
@@ -900,7 +911,9 @@ export class InceptionRuntime {
 				{
 					role: "user",
 					content:
-						`[compacted history — ${tailStart} earlier messages summarised]\n` +
+						`[compacted history — ${tailStart} earlier messages summarised] ` +
+						COMPACT_MARKER_SUFFIX +
+						`\n` +
 						String(text).trim(),
 				},
 				...tail,

@@ -22,7 +22,7 @@ import {
 	movePaletteSelection,
 	SLASH_COMMANDS,
 } from "./commands";
-import { configGraphicsMode, readGraphicsConfig } from "./config";
+import { configGraphicsMode, loadConfig, readGraphicsConfig, saveConfig } from "./config";
 import { ANSI, oneLine, padAnsi, stripAnsi } from "./format";
 import {
 	DEFAULT_CELL,
@@ -39,7 +39,6 @@ import {
 	type DictationStateLike,
 } from "./dictation";
 import { acquireKeepAwake, releaseKeepAwake } from "./keepawake";
-import { renderMapOverlay } from "./mapgfx";
 import {
 	appendModelPickerQuery,
 	backspaceModelPickerQuery,
@@ -62,6 +61,7 @@ import {
 } from "./paste";
 import { cleanInput, renderFrame } from "./render";
 import type { RpcClient } from "./protocol";
+import { THEMES, isValidThemeId, resolveThemeId, themeIds } from "./theme";
 import { renderTreeRows } from "./tree";
 import { compareSemver, parseSemver } from "./update";
 import { VERSION } from "./version";
@@ -74,6 +74,8 @@ import type {
 	ModelPickerItem,
 	SessionPickerState,
 	SessionSnapshot,
+	ThemePickerItem,
+	ThemePickerState,
 	SessionTab,
 	SlotsInfo,
 	WireMessage,
@@ -115,7 +117,7 @@ const MAX_SCROLL = 50_000;
 const WHEEL_STEP_LINES = 3;
 
 export const HELP_TEXT =
-	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version /recall /dictate · " +
+	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /theme /sessions /select /help /quit /paste /compact /new /version /recall /dictate · " +
 	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate";
 
 // ---------------------------------------------------------------------------
@@ -147,10 +149,16 @@ export interface DispatchContext {
 // Key parsing
 // ---------------------------------------------------------------------------
 
+/**
+ * Shift+Enter: the SOFT NEWLINE key. It inserts a `\n` at the caret and never
+ * submits. It is a separate variant (not `{type:"enter",shift:true}`) so every
+ * existing `enter` switch arm keeps its meaning untouched.
+ */
 export type Key =
 	| { type: "text"; text: string }
 	| { type: "paste"; text: string }
 	| { type: "enter" }
+	| { type: "newline" }
 	| { type: "backspace" }
 	| { type: "tab"; shift: boolean }
 	| { type: "up" }
@@ -165,8 +173,183 @@ export type Key =
 	| { type: "esc" }
 	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" | "v" | "n" | "g" };
 
+// ---------------------------------------------------------------------------
+// Shift+Enter — the keyboard-protocol negotiation
+// ---------------------------------------------------------------------------
+//
+// WHY THIS IS NEEDED AT ALL: a legacy terminal cannot express Shift+Enter. The
+// Enter key is the single byte 0x0d, and Shift is not reported for it, so the
+// application sees a plain Enter and submits. The two protocols below are the
+// only ways a terminal can say "this was SHIFT+Enter":
+//
+//   1. kitty keyboard protocol, flag 1 = "disambiguate escape codes".
+//        enable:  CSI > 1 u        (push flags 1 onto the terminal's stack)
+//        disable: CSI < u          (pop one entry; flags reset when empty)
+//      With flag 1 on, Shift+Enter is `CSI 13 ; 2 u` — 13 is Enter's key code,
+//      2 is the modifier parameter (1 + shift). kitty deliberately keeps
+//      Enter/Tab/Backspace legacy ONLY when unmodified; the modified forms are
+//      reported as CSI u (kitty key_encoding.c: `case GLFW_FKEY_ENTER: S(13,'u')`),
+//      which is exactly what we need. It also makes Ctrl+<key> and Esc arrive
+//      as CSI u — see the reverse translations in mapCsi below.
+//
+//   2. xterm modifyOtherKeys, level 2.
+//        enable:  CSI > 4 ; 2 m
+//        disable: CSI > 4 ; 0 m
+//      With level 2, Shift+Enter is `CSI 27 ; 2 ; 13 ~` (27 = "other key"
+//      prefix, 2 = shift, 13 = CR). Note that level 2 is the PROGRAM-FRIENDLY
+//      mode: it also re-encodes Shift+<printable> as `CSI 27 ; 2 ; <code> ~`
+//      (xterm input.c ModifyOtherKeys, case 2) — so the reverse translations
+//      below are REQUIRED for typing to keep working, not an optional nicety.
+//
+// Both are emitted defensively: a terminal that does not understand a sequence
+// ignores it, and the parser below still accepts the legacy bytes, so this can
+// only add capability. Both are undone on EVERY restore path (cleanup and the
+// SIGINT/SIGTERM/SIGBREAK last-resort handler).
+
+/** kitty keyboard protocol: push flag 1 (disambiguate escape codes). */
+export const KBD_PROTOCOL_ENABLE = "\x1b[>1u";
+/** kitty keyboard protocol: pop one stack entry, restoring the host's flags. */
+export const KBD_PROTOCOL_DISABLE = "\x1b[<u";
+/** xterm modifyOtherKeys: level 2 (program-friendly modified keys). */
+export const MODIFY_OTHER_KEYS_ENABLE = "\x1b[>4;2m";
+/** xterm modifyOtherKeys: back to level 0 (feature off). */
+export const MODIFY_OTHER_KEYS_DISABLE = "\x1b[>4;0m";
+
+/**
+ * Everything written once, at the same moment, when the TUI takes over the
+ * screen. Exported so the test suite can assert the exact bytes without
+ * duplicating them (and so a teardown path cannot silently forget one half).
+ */
+export const TUI_INIT_SEQUENCE =
+	KBD_PROTOCOL_ENABLE + MODIFY_OTHER_KEYS_ENABLE;
+
+/** The matching undo bytes. Must be written on every restore path. */
+export const TUI_RESTORE_KEYBOARD_SEQUENCE =
+	MODIFY_OTHER_KEYS_DISABLE + KBD_PROTOCOL_DISABLE;
+
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
+
+/** The Ctrl+<letter> keys the TUI actually binds (see the `ctrl` case). */
+const BOUND_CTRL_LETTERS = ["c", "u", "l", "t", "a", "v", "n", "g"] as const;
+type BoundCtrlLetter = (typeof BOUND_CTRL_LETTERS)[number];
+
+/**
+ * Reverse translations for the two keyboard protocols enabled above.
+ *
+ * THIS IS NOT OPTIONAL POLISH. Turning the protocols on CHANGES how the
+ * terminal encodes keys that already work today, so anything we do not
+ * translate back would silently stop working:
+ *
+ *   kitty flag 1 (disambiguate):
+ *     Esc            -> `CSI 27 u`        (was 0x1b)
+ *     Ctrl+C         -> `CSI 99 ; 5 u`    (was 0x03)  — Ctrl+C is our quit key
+ *     Ctrl+U/L/T/A/V/N/G -> `CSI <code> ; 5 u`
+ *     Shift+Enter    -> `CSI 13 ; 2 u`    (the new key)
+ *     Alt+<key>      -> `CSI <code> ; 3 u` (was ESC+key, which we DROP: kept)
+ *   xterm modifyOtherKeys=2:
+ *     Shift+Enter    -> `CSI 27 ; 2 ; 13 ~` (the new key)
+ *     Ctrl+<letter>  -> `CSI 27 ; 5 ; <code> ~`
+ *     Shift+Tab      -> `CSI 27 ; 2 ; 9 ~`
+ *     Alt+<key>      -> `CSI 27 ; 3 ; <code> ~`
+ *
+ * Parity rule: where the legacy byte was DROPPED (Alt+key) we still return
+ * null, and where it meant a specific action (Ctrl+C, Ctrl+I == Tab, Ctrl+M ==
+ * Enter, Ctrl+H == Backspace) we reproduce that action.
+ *
+ * @param seq a complete CSI sequence, e.g. "\x1b[13;2u" or "\x1b[27;2;13~"
+ */
+function mapProtocolKey(seq: string): Key | null {
+	if (!seq.startsWith("\x1b[") || seq.length < 4) return null;
+	const final = seq[seq.length - 1];
+	if (final !== "u" && final !== "~") return null;
+	const body = seq.slice(2, -1);
+	if (!/^[0-9:;]+$/.test(body)) return null;
+
+	let code = -1;
+	let modParam = 1;
+
+	if (final === "u") {
+		// kitty: <key>[:<shifted>[:<base>]] [ ; <mods>[:<event>] [ ; <text>… ] ]
+		// We only push flag 1, so in practice this is just `<key>;<mods>u`; the
+		// sub-parameter and text fields are tolerated for terminals that report
+		// event types on their own.
+		const fields = body.split(";");
+		if (fields.length > 3) return null;
+		const keyField = fields[0] ?? "";
+		const first = keyField.split(":")[0] ?? "";
+		if (!/^\d+$/.test(first)) return null;
+		code = Number(first);
+		const modField = fields[1] ?? "";
+		const modFirst = modField.split(":")[0] ?? "";
+		if (modFirst) {
+			if (!/^\d+$/.test(modFirst)) return null;
+			modParam = Number(modFirst);
+		}
+	} else {
+		// xterm modifyOtherKeys: `27 ; <mods> ; <code> ~`. The 27 prefix is what
+		// keeps it unambiguous against the legacy function-key codes.
+		const fields = body.split(";");
+		if (fields.length !== 3 || fields[0] !== "27") return null;
+		if (!/^\d+$/.test(fields[1]) || !/^\d+$/.test(fields[2])) return null;
+		modParam = Number(fields[1]);
+		code = Number(fields[2]);
+	}
+	if (!Number.isFinite(code) || code < 0 || !Number.isFinite(modParam)) return null;
+
+	// The modifier parameter is 1 + bitmask: shift 1, alt 2, ctrl 4, then
+	// super 8 / hyper 16 / meta 32 / caps 64 / num 128.
+	const bits = (modParam > 0 ? modParam : 1) - 1;
+	const shift = (bits & 1) !== 0;
+	const alt = (bits & 2) !== 0;
+	const ctrl = (bits & 4) !== 0;
+	if (bits & ~7) return null; // super/hyper/meta/lock: nothing bound, drop
+	// Alt+<key> arrived as ESC+<key> in legacy mode and the drain loop drops
+	// that pair; dropping it here keeps the same behaviour.
+	if (alt) return null;
+
+	// Enter family. Shift+Enter is the whole point: a soft newline, never a send.
+	if (code === 13) {
+		if (ctrl) return null;
+		return shift ? { type: "newline" } : { type: "enter" };
+	}
+	// Esc. kitty reports it as CSI 27 u once disambiguation is on.
+	if (code === 27) return ctrl ? null : { type: "esc" };
+	// Tab family. Ctrl+Tab is the dictation alias (see ./dictation).
+	if (code === 9) {
+		if (ctrl) return { type: "ctrl", key: "g" };
+		return { type: "tab", shift };
+	}
+	if (code === 127 || code === 8) return { type: "backspace" };
+	// Shift+Space under modifyOtherKeys=2 is still just a space.
+	if (code === 32) return { type: "text", text: " " };
+
+	if (ctrl) {
+		// Ctrl+<letter> re-encoded. kitty sends the UNMODIFIED key code
+		// (Ctrl+C -> CSI 99;5u); xterm sends the same number in CSI 27;5;99~.
+		const lower = code >= 65 && code <= 90 ? code + 32 : code;
+		// Ctrl+I / Ctrl+M / Ctrl+J / Ctrl+H are the legacy Tab / Enter / Enter /
+		// Backspace bytes — keep those meanings.
+		if (lower === 105) return { type: "tab", shift: false };
+		if (lower === 109 || lower === 106) return { type: "enter" };
+		if (lower === 104) return { type: "backspace" };
+		if (lower >= 97 && lower <= 122) {
+			const ch = String.fromCharCode(lower) as BoundCtrlLetter;
+			if (BOUND_CTRL_LETTERS.includes(ch)) return { type: "ctrl", key: ch };
+		}
+		// Any other control byte was dropped in legacy mode too.
+		return null;
+	}
+
+	// Shift + printable. xterm's modifyOtherKeys=2 only reports this for a key
+	// whose shift is NOT already baked into the character, so the safe reading
+	// is "the unshifted character with Shift held": letters become uppercase.
+	if (shift && code >= 33 && code <= 126) {
+		const ch = String.fromCharCode(code);
+		return { type: "text", text: /[a-z]/.test(ch) ? ch.toUpperCase() : ch };
+	}
+	return null;
+}
 
 function mapCsi(seq: string): Key | null {
 	switch (seq) {
@@ -208,7 +391,10 @@ function mapCsi(seq: string): Key | null {
 			// forms (see DICTATION_CSI_ALIASES): where the terminal emits them
 			// the dictation key still works even if 0x07 is swallowed.
 			if (isDictationCsiAlias(seq)) return { type: "ctrl", key: "g" };
-			return null;
+			// Everything the two protocols we ENABLE re-encode: Shift+Enter,
+			// and the reverse translations that keep typing and the Ctrl keys
+			// working (see mapProtocolKey).
+			return mapProtocolKey(seq);
 	}
 }
 
@@ -538,6 +724,135 @@ export function sessionPickerEsc(_picker?: SessionPickerState | null): null {
 }
 
 // ---------------------------------------------------------------------------
+// /theme picker dialog: one row per theme in THEMES order, searchable
+// ---------------------------------------------------------------------------
+
+/**
+ * Open a fresh /theme picker over the whole registry, in `THEMES` display
+ * order (default `midnight` first). The currently active theme — `currentThemeId`
+ * is resolved through `resolveThemeId`, so an unknown/empty value lands on the
+ * default — carries `active: true` and starts highlighted, so Enter on an
+ * untouched dialog is a no-op re-selection rather than a surprise jump.
+ *
+ * Pure: no I/O, no clock, no mutation of the registry (rows are fresh objects).
+ */
+export function openThemePickerState(currentThemeId?: string | null): ThemePickerState {
+	const activeId = resolveThemeId(currentThemeId);
+	const items: ThemePickerItem[] = THEMES.map((t) => {
+		const row: ThemePickerItem = { id: t.id, name: t.name, description: t.description };
+		if (t.id === activeId) row.active = true;
+		return row;
+	});
+	const activeIdx = items.findIndex((it) => it.active === true);
+	return { items, query: "", selected: activeIdx >= 0 ? activeIdx : 0 };
+}
+
+/**
+ * Rows visible under the dialog's search query. Every whitespace-separated term
+ * must appear in the row's `id`, `name` or `description` (case-insensitive) —
+ * so `dark`, `night`, `cy` and `vi` all narrow sensibly. An empty query shows
+ * every theme in registry order.
+ */
+export function visibleThemeItems(picker: ThemePickerState | null | undefined): ThemePickerItem[] {
+	const items = Array.isArray(picker?.items) ? picker!.items : [];
+	const text = String(picker?.query ?? "").trim().toLowerCase();
+	if (!text) return items.slice();
+	const terms = text.split(/\s+/).filter(Boolean);
+	return items.filter((it) => {
+		if (!it || typeof it !== "object") return false;
+		const hay = `${it.id} ${it.name ?? ""} ${it.description ?? ""}`.toLowerCase();
+		return terms.every((t) => hay.includes(t));
+	});
+}
+
+/** Clamp the selected index against the currently visible rows. */
+export function clampThemePickerSelection(picker: ThemePickerState): number {
+	const n = visibleThemeItems(picker).length;
+	if (n === 0) return 0;
+	return Math.max(0, Math.min(n - 1, Math.trunc(Number(picker?.selected) || 0)));
+}
+
+/** Move selection by delta over the visible rows, wrapping both directions. */
+export function moveThemePicker(picker: ThemePickerState, delta: number): ThemePickerState {
+	const visible = visibleThemeItems(picker);
+	const n = visible.length;
+	const items = picker?.items ?? [];
+	const query = String(picker?.query ?? "");
+	if (n === 0) return { items, query, selected: 0 };
+	const cur = clampThemePickerSelection(picker);
+	const step = Math.trunc(Number(delta) || 0);
+	const selected = (((cur + step) % n) + n) % n;
+	return { items, query, selected };
+}
+
+/** Set/replace the dialog search query; the selection resets to the first match. */
+export function setThemePickerQuery(picker: ThemePickerState, query: string): ThemePickerState {
+	const q = String(query ?? "").slice(0, 120);
+	return { items: picker?.items ?? [], query: q, selected: 0 };
+}
+
+/** Append typed text to the dialog search query. */
+export function appendThemePickerQuery(picker: ThemePickerState, text: string): ThemePickerState {
+	return setThemePickerQuery(picker, String(picker?.query ?? "") + String(text ?? ""));
+}
+
+/** Backspace one codepoint from the dialog search query. */
+export function backspaceThemePickerQuery(picker: ThemePickerState): ThemePickerState {
+	const cps = Array.from(String(picker?.query ?? ""));
+	cps.pop();
+	return setThemePickerQuery(picker, cps.join(""));
+}
+
+/** The highlighted visible row, or null when nothing matches the query. */
+export function selectedThemeItem(picker: ThemePickerState | null | undefined): ThemePickerItem | null {
+	if (!picker) return null;
+	const visible = visibleThemeItems(picker);
+	if (visible.length === 0) return null;
+	return visible[clampThemePickerSelection(picker)] ?? null;
+}
+
+/**
+ * Switch the live session to `id` AND persist it: sets `state.theme` (the id
+ * `render.ts`'s `stateTheme()` reads), writes `{ theme }` through
+ * `saveConfig()` — which spread-merges, so every other config key survives —
+ * and banners `theme: <id>`.
+ *
+ * A blank/unknown id is coerced by `resolveThemeId()` to the default, so this
+ * never leaves the session on a bogus theme. A persistence failure (read-only
+ * disk, no HOME) does NOT undo the in-session switch: it only downgrades the
+ * banner to an error explaining the choice was not saved. Returns the id that
+ * was applied.
+ */
+export function applyThemeChoice(state: ClientState, id: string | null | undefined, now: number): string {
+	const themeId = resolveThemeId(id);
+	state.theme = themeId;
+	try {
+		saveConfig({ theme: themeId });
+		setBanner(state, "info", `theme: ${themeId}`, now);
+	} catch (err) {
+		setBanner(state, "error", `theme ${themeId} applied but not saved: ${errorMessage(err)}`, now);
+	}
+	return themeId;
+}
+
+/**
+ * Seed `state.theme` from the persisted config — called once at TUI boot so the
+ * first frame is already drawn in the user's chosen palette. A missing key, a
+ * corrupt file or an unreadable HOME all fall back to the default theme (the
+ * default is never "no theme"). Returns the resolved id. Never throws.
+ */
+export function seedThemeFromConfig(state: ClientState): string {
+	let id = resolveThemeId(undefined);
+	try {
+		id = resolveThemeId(loadConfig().theme);
+	} catch {
+		// Unreadable config: the default theme is the safe answer.
+	}
+	state.theme = id;
+	return id;
+}
+
+// ---------------------------------------------------------------------------
 // OpenCode-style model system: active model badge + model picker dialog
 // ---------------------------------------------------------------------------
 
@@ -647,6 +962,10 @@ async function attachSession(ctx: DispatchContext, id: string): Promise<boolean>
 			fresh.tabs = state.tabs;
 			fresh.sessionPicker = state.sessionPicker ?? null;
 			fresh.modelPicker = null;
+			// The theme is a client-side preference, not session data: a re-attach
+			// must not snap the palette back to the default mid-session.
+			fresh.themePicker = null;
+			fresh.theme = state.theme;
 			fresh.modelInfo = state.modelInfo ?? null;
 			fresh.connected = state.connected;
 			fresh.collapsed = state.collapsed;
@@ -801,6 +1120,7 @@ export function createClientState(snapshot: SessionSnapshot): ClientState {
 		tabs: [],
 		sessionPicker: null,
 		modelPicker: null,
+		themePicker: null,
 		modelInfo: null,
 		pastedTexts: [],
 	};
@@ -1783,6 +2103,36 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 			return true;
 		}
 
+		case "theme": {
+			// `/theme` with no argument opens the picker dialog; `/theme <id>` is
+			// the non-interactive form (applies + persists immediately).
+			if (!arg) {
+				state.themePicker = openThemePickerState(state.theme);
+				// The dialog owns the keyboard, so the composer is reset exactly as
+				// /models and /sessions do: no half-typed prompt behind the overlay.
+				state.palette = null;
+				state.input = "";
+				state.inputCursor = undefined;
+				state.pastedTexts = [];
+				// Any stale banner would draw over/behind the dialog for its TTL.
+				state.banner = null;
+				return true;
+			}
+			if (!isValidThemeId(arg)) {
+				// Unknown id: leave the live theme AND the config untouched.
+				setBanner(
+					state,
+					"error",
+					`unknown theme "${arg}" · try: ${themeIds().join(" ")}`,
+					now(),
+				);
+				return true;
+			}
+			// Valid id: apply in-session and persist (case/space-insensitive).
+			applyThemeChoice(state, arg, now());
+			return true;
+		}
+
 		case "sessions": {
 			try {
 				const res = await client.call("session.list");
@@ -2269,6 +2619,27 @@ export function insertIntoInput(state: ClientState, text: string): boolean {
 	return true;
 }
 
+/**
+ * Shift+Enter: insert a SOFT NEWLINE at the caret. Returns true when the input
+ * changed (the caller repaints), false when nothing happened.
+ *
+ * NO-OP WHILE A DIALOG IS OPEN, deliberately: the model picker, the /theme
+ * picker and the session picker all own the keyboard — they take a typed
+ * query, not a multi-line prompt — so a newline there would either corrupt the
+ * filter text or do nothing visible. Returning false (rather than falling
+ * through to something else) also guarantees Shift+Enter can never SUBMIT:
+ * this function only ever edits the composer.
+ *
+ * `state.input` carries the `\n` verbatim: render.ts's `wrapInputLines`
+ * hard-breaks on "\n" and drops the newline itself (it is structure, not
+ * content), and `cleanInput` leaves 0x0a alone, so the caret index stays in
+ * step with what is drawn.
+ */
+export function insertSoftNewline(state: ClientState): boolean {
+	if (state.modelPicker || state.themePicker || state.sessionPicker) return false;
+	return insertIntoInput(state, "\n");
+}
+
 /** Backspace: delete the codepoint BEFORE the caret and step back. */
 export function backspaceInput(state: ClientState): boolean {
 	const chars = caretChars(state);
@@ -2415,8 +2786,10 @@ export interface GraphicsOverlayCap {
 export const NO_GRAPHICS_CAP: GraphicsOverlayCap = { protocol: "none", cell: { ...DEFAULT_CELL } };
 
 /**
- * Signature of the map's pixel-overlay renderer (see ./mapgfx), kept structural
- * here so the TUI does not depend on the pixel renderer's internals.
+ * Signature of the map's pixel-overlay renderer, kept structural here so the TUI
+ * does not depend on the pixel renderer's internals. The graphical stack
+ * (`src/mapgfx.ts`) has been deleted; the type + `setMapOverlayRenderer` remain
+ * as inert plumbing (tests import them) and the overlay is empty by default.
  */
 export type MapOverlayRenderer = (
 	state: ClientState,
@@ -2759,6 +3132,9 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 	const state = createClientState(initial);
 	const clientConnected = (client as any)?.connected;
 	state.connected = typeof clientConnected === "boolean" ? clientConnected : true;
+	// Boot in the user's persisted palette: a missing/corrupt config.json falls
+	// back to the default theme, so the first frame is never undefined.
+	seedThemeFromConfig(state);
 
 	const parser = new KeyParser();
 	const decoder = new StringDecoder("utf8");
@@ -2959,8 +3335,15 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		}
 		if (screenActive) {
 			try {
+				// The keyboard protocol goes back FIRST: kitty keeps a separate
+				// flag stack per screen, so the pop has to happen while we are
+				// still on the alternate screen we pushed it on.
 				stdout.write(
-					ANSI.bracketedPasteOff + ANSI.showCursor + ANSI.altScreenOff + ANSI.reset,
+					TUI_RESTORE_KEYBOARD_SEQUENCE +
+						ANSI.bracketedPasteOff +
+						ANSI.showCursor +
+						ANSI.altScreenOff +
+						ANSI.reset,
 				);
 			} catch {
 				// ignore
@@ -3004,6 +3387,12 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
+					if (state.themePicker) {
+						// Same contract for the /theme picker: typing filters the list.
+						state.themePicker = appendThemePickerQuery(state.themePicker, key.text);
+						needsRedraw = true;
+						break;
+					}
 					// Typed text lands AT the caret: a mid-string caret splits the line.
 					if (insertIntoInput(state, key.text)) needsRedraw = true;
 					break;
@@ -3013,6 +3402,13 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					if (!clean) break;
 					if (state.modelPicker) {
 						state.modelPicker = appendModelPickerQuery(state.modelPicker, clean);
+						needsRedraw = true;
+						break;
+					}
+					if (state.themePicker) {
+						// A paste into the dialog filters too — never an attachment, never
+						// a `[Pasted text]` token behind the overlay.
+						state.themePicker = appendThemePickerQuery(state.themePicker, clean);
 						needsRedraw = true;
 						break;
 					}
@@ -3037,8 +3433,20 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
+					if (state.themePicker) {
+						state.themePicker = backspaceThemePickerQuery(state.themePicker);
+						needsRedraw = true;
+						break;
+					}
 					// Deletes the codepoint BEFORE the caret, which may be mid-string.
 					if (backspaceInput(state)) needsRedraw = true;
+					break;
+				}
+				case "newline": {
+					// Shift+Enter: a SOFT newline in the composer. It NEVER submits —
+					// only the "enter" arm below does — and it is a no-op while a
+					// dialog owns the keyboard (see insertSoftNewline).
+					if (insertSoftNewline(state)) needsRedraw = true;
 					break;
 				}
 				case "enter": {
@@ -3051,6 +3459,15 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 								if (!exiting) redraw();
 							});
 						}
+						break;
+					}
+					if (state.themePicker) {
+						// Enter applies the highlighted theme, persists it, and closes the
+						// dialog. An empty result (query matched nothing) closes only.
+						const chosen = selectedThemeItem(state.themePicker);
+						state.themePicker = null;
+						needsRedraw = true;
+						if (chosen) applyThemeChoice(state, chosen.id, ctx.now?.() ?? Date.now());
 						break;
 					}
 					if (state.sessionPicker) {
@@ -3110,6 +3527,13 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
+					if (state.themePicker) {
+						// Esc closes the theme picker and changes nothing: the live theme
+						// and the saved config are left exactly as they were.
+						state.themePicker = null;
+						needsRedraw = true;
+						break;
+					}
 					if (state.sessionPicker) {
 						// Esc closes the /sessions picker before it can interrupt TO.
 						state.sessionPicker = sessionPickerEsc(state.sessionPicker);
@@ -3136,7 +3560,9 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "tab": {
-					if (state.modelPicker) break;
+					// Tab never cycles agents (or completes the palette) while a dialog
+					// owns the keyboard.
+					if (state.modelPicker || state.themePicker) break;
 					const pal = state.palette;
 					if (pal) {
 						if (pal.items.length > 0) {
@@ -3154,6 +3580,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 				case "up": {
 					if (state.modelPicker) {
 						state.modelPicker = moveModelPicker(state.modelPicker, -1);
+						needsRedraw = true;
+						break;
+					}
+					if (state.themePicker) {
+						state.themePicker = moveThemePicker(state.themePicker, -1);
 						needsRedraw = true;
 						break;
 					}
@@ -3180,6 +3611,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 				case "down": {
 					if (state.modelPicker) {
 						state.modelPicker = moveModelPicker(state.modelPicker, 1);
+						needsRedraw = true;
+						break;
+					}
+					if (state.themePicker) {
+						state.themePicker = moveThemePicker(state.themePicker, 1);
 						needsRedraw = true;
 						break;
 					}
@@ -3212,28 +3648,28 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					// the transcript (Up / Down own the scroll, see WHEEL_STEP_LINES)
 					// and never switch agents (Tab owns that). While the /sessions
 					// picker is open the composer is unreachable, so they are inert.
-					if (state.sessionPicker || state.modelPicker) break;
+					if (state.sessionPicker || state.modelPicker || state.themePicker) break;
 					if (moveInputCaret(state, -1)) needsRedraw = true;
 					break;
 				}
 				case "right": {
-					if (state.sessionPicker || state.modelPicker) break;
+					if (state.sessionPicker || state.modelPicker || state.themePicker) break;
 					if (moveInputCaret(state, 1)) needsRedraw = true;
 					break;
 				}
 				case "home": {
-					if (state.sessionPicker || state.modelPicker) break;
+					if (state.sessionPicker || state.modelPicker || state.themePicker) break;
 					if (setInputCaret(state, 0)) needsRedraw = true;
 					break;
 				}
 				case "end": {
-					if (state.sessionPicker || state.modelPicker) break;
+					if (state.sessionPicker || state.modelPicker || state.themePicker) break;
 					// Clamped to the length, which stores "back at the end".
 					if (setInputCaret(state, Number.MAX_SAFE_INTEGER)) needsRedraw = true;
 					break;
 				}
 				case "delete": {
-					if (state.sessionPicker || state.modelPicker) break;
+					if (state.sessionPicker || state.modelPicker || state.themePicker) break;
 					if (deleteInputAtCaret(state)) needsRedraw = true;
 					break;
 				}
@@ -3246,6 +3682,10 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						if (state.modelPicker) {
 							// Inside the picker dialog Ctrl+U clears the search query.
 							state.modelPicker = setModelPickerQuery(state.modelPicker, "");
+							needsRedraw = true;
+						} else if (state.themePicker) {
+							// Same for the /theme picker: Ctrl+U clears its filter.
+							state.themePicker = setThemePickerQuery(state.themePicker, "");
 							needsRedraw = true;
 						} else {
 							// Ctrl+U clears the whole composer: the typed text, the slash palette
@@ -3349,7 +3789,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			try {
 				if (screenActive) {
 					stdout.write(
-						ANSI.bracketedPasteOff + ANSI.showCursor + ANSI.altScreenOff + ANSI.reset,
+						TUI_RESTORE_KEYBOARD_SEQUENCE +
+							ANSI.bracketedPasteOff +
+							ANSI.showCursor +
+							ANSI.altScreenOff +
+							ANSI.reset,
 					);
 					screenActive = false;
 				}
@@ -3403,14 +3847,24 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		// AFTER the 120 ms probe so the probe window never overlaps a held
 		// request, and BEFORE raw mode / alt screen so the first frame is covered.
 		acquireKeepAwake();
-		setMapOverlayRenderer(renderMapOverlay);
+		// No pixel-overlay renderer is installed: the graphical map stack
+		// (`src/mapgfx.ts`) was deliberately deleted — the AGENT MAP pane (and the
+		// full-screen map) is now the plain-CLI family tree from ./mapview, drawn
+		// with text cells only. `setMapOverlayRenderer` stays exported (tests use
+		// it, and the plumbing is harmless); with no renderer installed the
+		// overlay string is empty.
 
 		if (stdinAny.isTTY && typeof stdinAny.setRawMode === "function") {
 			stdinAny.setRawMode(true);
 		}
 		if (stdoutAny.isTTY) {
+			// The keyboard protocols are enabled in the SAME write as the alt
+			// screen so a Shift+Enter pressed on the first frame is already
+			// reported, and so they can never be left on without the matching
+			// restore in cleanup()/onProcessExit.
 			stdout.write(
-				ANSI.altScreenOn +
+				TUI_INIT_SEQUENCE +
+					ANSI.altScreenOn +
 					ANSI.hideCursor +
 					ANSI.bracketedPasteOn +
 					ANSI.clear +

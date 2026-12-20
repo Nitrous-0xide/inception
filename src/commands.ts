@@ -70,6 +70,12 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 		takesArgs: true,
 	},
 	{
+		name: "theme",
+		usage: "/theme [id]",
+		description: "Change the colour theme (no args opens the theme picker)",
+		takesArgs: true,
+	},
+	{
 		name: "sessions",
 		usage: "/sessions",
 		description: "List sessions (current one marked with *)",

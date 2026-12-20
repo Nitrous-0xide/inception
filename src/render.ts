@@ -24,11 +24,13 @@
  *   - `state.collapsed` (Ctrl+T) folds the streaming "thinking" block to a single
  *     `… thinking (N chars)` line and tool_call / tool_result rows to one line each.
  *
- * Right pane: ONE `◆ AGENT MAP` section (the agent family tree with each active
- * link drawn inline as `══●══⇄══` on its sender's row) above the bottom-anchored
- * `◆ ROUND TABLE` section. Rows come from `renderAgentMap()` in ./mapview, which
- * is pure layout; this module colours the role-tagged spans, applies the
- * selected (`▸ `, bg 236) / talking (bg 235) backgrounds and pads every row.
+ * Right pane: ONE `◆ AGENT MAP` section — a plain-CLI, top-down FAMILY TREE
+ * (`├─ ` / `└─ ` / `│  ` connectors, one agent per row, `⇄ peer` on a talking
+ * sender's row) — above the bottom-anchored `◆ ROUND TABLE` section. The same
+ * tree is the map in full screen (Ctrl+A) too; it is the ONLY map renderer.
+ * Rows come from `renderFamilyTree()` in ./mapview, which is pure layout; this
+ * module colours the role-tagged spans, applies the selected (`▸ `, bg 236) /
+ * talking (bg 235) backgrounds and pads every row.
  *
  * Narrow terminals (< 30 cols) stack the map pane above the conversation.
  * The renderer never reads the clock: animation is driven purely by
@@ -40,6 +42,8 @@ import type {
 	ClientState,
 	LogEntry,
 	PendingStream,
+	ThemePickerItem,
+	ThemePickerState,
 	WireMessage,
 } from "./types";
 import {
@@ -59,22 +63,98 @@ import {
 import { CAT_FACE_ONE_LINE, CAT_FACE_ONE_LINE_WIDTH, LOGO_PINK } from "./logo";
 import { statusGlyph, statusLabel } from "./tree";
 import { markdownLines } from "./markdown";
-import {
-	renderAgentMap,
-	renderRoundMap,
-	mapRowText,
-	type MapRow,
-	type MapSpan,
-	type RoundMapNode,
-} from "./mapview";
+import { renderFamilyTree, mapRowText, type MapRow, type MapSpan } from "./mapview";
 import { clampModelPickerSelection, visibleModelItems } from "./modelpick";
+import { renderMenu, type MenuRoles } from "./menu";
+import { DEFAULT_THEME_ID, getTheme, resolveThemeId, type Theme, type ThemeRoles } from "./theme";
+
+/**
+ * Resolve the active theme from a ClientState.
+ *
+ * This is the ONE place the renderer asks "which palette am I drawing in".
+ * `resolveThemeId`/`getTheme` never throw: an absent, empty or unknown
+ * `state.theme` falls back to DEFAULT_THEME_ID (`midnight`), whose roles are
+ * the legacy literals this file used to hard-code, so a user who never runs
+ * `/theme` sees the identical frame.
+ */
+export function stateTheme(state?: ClientState | null): Theme {
+	return getTheme(resolveThemeId(state?.theme));
+}
+
+/** Convenience: just the role bag for a state (what most drawing code wants). */
+export function stateRoles(state?: ClientState | null): ThemeRoles {
+	return stateTheme(state).roles;
+}
+
+/**
+ * True while the agent system is busy — the gate for the border animation
+ * (src/borderfx.ts). Work is in flight when any agent is `running` (an agent
+ * waiting for a free slot is `queued`, so that covers the queue too) or when a
+ * streaming assistant reply has pending content. Idle, error and cancelled
+ * frames keep the plain, undecorated border.
+ */
+export function isWorkingState(state: ClientState): boolean {
+	if (Object.values(state.agents ?? {}).some((a) => a.status === "running" || a.status === "queued")) {
+		return true;
+	}
+	return Object.values(state.pending ?? {}).some(
+		(p) => (p?.content ?? "").length > 0 || (p?.reasoning ?? "").length > 0,
+	);
+}
+
+// Trail colours for the border animation stay a fixed de-saturated blue ramp
+// (BORDER_FX_COLORS: 39 → 24, brightest leading square first) in every theme.
+// Deliberately NOT the theme's `layer` ramp: those are agent-identity colours,
+// so reusing them would read as "this border cell is agent L3". The border
+// redraw exists to signal activity, so it gets its own blue everywhere.
+
+/**
+ * True when the resolved theme is the legacy default. Colour plumbing uses this
+ * to keep the default frame byte-identical to the pre-theme output.
+ */
+export function isDefaultTheme(state?: ClientState | null): boolean {
+	return stateTheme(state).id === DEFAULT_THEME_ID;
+}
 import { countPastedImageTokens } from "./paste";
+import { decorateFrameBorder } from "./borderfx";
 
 // ---------------------------------------------------------------------------
 // Palette, layout constants & small helpers
 // ---------------------------------------------------------------------------
 
 const RESET = ANSI.reset;
+
+/**
+ * The role bag the internal drawing helpers colour from.
+ *
+ * `renderFrame` resolves the active theme ONCE (via `stateRoles(state)`) and
+ * publishes it here for the duration of the call, restoring the previous bag
+ * in a `finally` so a throw cannot leak a stale palette into the next frame.
+ * Outside `renderFrame` (a direct call to an exported helper such as
+ * `contextGauge` or `renderInputLines` in a unit test) it holds the DEFAULT
+ * theme's roles, so single-helper calls keep producing the default numbers.
+ *
+ * Why a module-level variable rather than a parameter: ~30 internal helpers
+ * draw colour, and several of them (`layerColor`, `statusColor`,
+ * `mapSpanCodes`, `blockLines`' callers …) are reached from code paths that
+ * carry no options bag. Threading one bag keeps every helper's signature — and
+ * every existing call site — untouched, and `renderFrame` is (and stays) a pure
+ * function of its arguments: the value is written and restored inside the call.
+ */
+let CURRENT_ROLES: ThemeRoles = getTheme(DEFAULT_THEME_ID).roles;
+
+/**
+ * Id of the theme whose roles are published in `CURRENT_ROLES`. Kept beside the
+ * bag because memos (the per-entry line cache, the pending-lines memo) must key
+ * on the theme IDENTITY: two themes can share a role value, and a `/theme`
+ * switch must invalidate a cached row even when only one role moved.
+ */
+let CURRENT_THEME_ID: string = DEFAULT_THEME_ID;
+
+/** The theme id the current render is colouring for (never throws). */
+function currentThemeId(): string {
+	return CURRENT_THEME_ID;
+}
 
 /** Share of the body width given to the conversation (left) pane. */
 const CONVERSATION_SPLIT = 0.66;
@@ -108,12 +188,23 @@ const INPUT_CURSOR = "█";
  * 256-color palette per agent layer: ONE cool slate ramp, brightest at the root,
  * so layers read as depth instead of as a rainbow. L0 (TO) is the neutral
  * near-white; L1..L5+ step down the same low-saturation blue-grey family.
+ *
+ * The ramp lives in the theme (`roles.layer`) so `/theme` recolours agent
+ * identity along with everything else. Midnight's ramp is the legacy
+ * [255, 111, 110, 109, 103, 60], so the default frame is unchanged.
  */
-const LAYER_COLORS: readonly number[] = [255, 111, 110, 109, 103, 60];
+/** Defensive last resort if a hand-made roles object carries no usable ramp. */
+const FALLBACK_LAYER_RAMP: readonly number[] = [255, 111, 110, 109, 103, 60];
+
+function layerRamp(): readonly number[] {
+	const ramp = CURRENT_ROLES?.layer;
+	return Array.isArray(ramp) && ramp.length > 0 ? ramp : FALLBACK_LAYER_RAMP;
+}
 
 function layerColor(layer: number): number {
+	const ramp = layerRamp();
 	if (!Number.isFinite(layer) || layer < 0) return 245;
-	return LAYER_COLORS[Math.floor(layer)] ?? 60;
+	return ramp[Math.floor(layer)] ?? ramp[ramp.length - 1] ?? 60;
 }
 
 // ---------------------------------------------------------------------------
@@ -133,41 +224,32 @@ function layerColor(layer: number): number {
 // status spinner — all of which are deliberate "alive" signals (and test-pinned).
 // ---------------------------------------------------------------------------
 
-/** The `●` dot travelling along a link on the round-map canvas. */
-const DOT_PULSE: readonly number[] = [110, 111, 111, 110];
-/** Steady colour of the live streaming cursor (no blink, no tick dependence). */
-const STREAM_CURSOR_COLOR = 110;
-
 /**
- * Orbit dots (layer >= 2 agents) FLASH so a still frame reads as "alive work":
- * 3 ticks bright (the node's layer colour, bold) then 3 ticks dim (grey), i.e. a
- * 6-tick period. Each dot is phase-offset by a hash of its agentId so a group of
- * dots does not blink in lockstep. Only the COLOUR changes — the glyph is the
- * canvas's own, so the plain text is untouched.
+ * The brand-mark colour ramp: the two accent tones of the active theme, walked
+ * by the header cat face (`cycleColor(tick, logoRamp())`) and used as the two
+ * tones of the travelling link dot below.
+ *
+ * In the default theme this is EXACTLY `LOGO_PINK` = [110, 111, 109, 103], which
+ * is the slate layer ramp without its L0 white and its L5 tail in that order
+ * (ramp[2], ramp[1], ramp[3], ramp[4]) — so the header mark is byte-identical
+ * to before while following `/theme`. `src/logo.ts` keeps exporting LOGO_PINK
+ * (it is test-pinned and map-view-free), and it is the fallback if a hand-made
+ * role bag carries no usable ramp.
  */
-const ORBIT_BLINK_PERIOD = 6;
-/** Ticks of the 6-tick period during which the dot is bright. */
-const ORBIT_BLINK_ON = 3;
-// These two numbers and the phase rule (`hash(agentId) % 6`) are PHASE-LOCKED
-// with src/mapview.ts's `orbitBlinkOn` / `BLINK_PERIOD` / `BLINK_ON_TICKS`,
-// which flips the orbit GLYPH bright/dim on the same schedule. Change them only
-// together with Map-View, or a dot will show the dim glyph in a bright colour.
-/** Colour of an orbit dot in its dim (off) phase: a grey just below the layer ramp. */
-const ORBIT_BLINK_OFF_COLOR = 240;
-
-/** Stable 32-bit FNV-1a hash of a string (phase offsets for per-node animations). */
-function hashStr(s: string): number {
-	let h = 2166136261 >>> 0;
-	for (let i = 0; i < s.length; i++) {
-		h ^= s.charCodeAt(i);
-		h = Math.imul(h, 16777619) >>> 0;
-	}
-	return h >>> 0;
+function logoRamp(): readonly number[] {
+	const ramp = layerRamp();
+	if (ramp.length >= 5) return [ramp[2]!, ramp[1]!, ramp[3]!, ramp[4]!];
+	return LOGO_PINK;
 }
 
-/** True while an orbit dot with this blink phase is in the bright half of its blink. */
-function orbitBlinkOn(tick: number, phase: number): boolean {
-	return animPhase(tick, ORBIT_BLINK_PERIOD, phase) < ORBIT_BLINK_ON;
+/** First tone of the brand ramp — a safe number even for a degenerate ramp. */
+function logoTone(i: number): number {
+	const ramp = logoRamp();
+	return ramp[i] ?? ramp[0] ?? CURRENT_ROLES.accent;
+}
+/** Steady colour of the live streaming cursor (no blink, no tick dependence). */
+function streamCursorColor(): number {
+	return CURRENT_ROLES.accent;
 }
 
 /** Integer tick; a missing/NaN tick behaves like 0. */
@@ -197,26 +279,246 @@ function cycleColor(tick: unknown, colors: readonly number[], offset = 0): numbe
 function statusColor(status: AgentStatus, _tick?: number): number {
 	switch (status) {
 		case "running":
-			return 108;
+			return CURRENT_ROLES.ok;
 		case "queued":
-			return 180;
+			return CURRENT_ROLES.warn;
 		case "error":
-			return 167;
+			return CURRENT_ROLES.error;
 		case "cancelled":
-			return 244;
+			return CURRENT_ROLES.muted;
 		case "idle":
 		default:
-			return 245;
+			// `idle` has no semantic role: it is the neutral grey sitting between
+			// `muted` (244) and `faint` (240), one step lighter than a hint. There
+			// is no theme slot for "between muted and faint", so it is derived
+			// from the theme's own ramp instead of being a second hard-coded grey.
+			return idleGrey();
 	}
 }
 
-/** Speaker accent colours (bar + label) per message type. */
-const SPEAKER_BAR: Record<"user" | "assistant" | "message_in" | "message_out", string[]> = {
-	user: [ANSI.bold, fg(111)],
-	assistant: [ANSI.bold, fg(110)],
-	message_in: [ANSI.bold, fg(109)],
-	message_out: [ANSI.bold, fg(103)],
-};
+/**
+ * The neutral grey of an `idle` agent. Derived from the active theme so it
+ * tracks the palette: the default theme's 245 (one step below `muted` 244) is
+ * what the legacy literal was, and a light theme gets a dark neutral instead of
+ * a near-white one.
+ */
+function idleGrey(): number {
+	// 245 = muted + 1 on midnight; clamped to the SGR range, not the grey ramp
+	// (see greyStep — sunset/forest/violet/amber/daylight do not live on it).
+	return greyStep(CURRENT_ROLES.muted, 1);
+}
+
+/**
+ * ---------------------------------------------------------------------------
+ * DERIVED GREYS — the handful of literals in src/render.ts that have NO theme
+ * role and never will, because they are not colours in their own right: they
+ * are "one step off" a real role, used for hints and secondary chrome.
+ *
+ * Each one is expressed as an OFFSET from the theme's own greys, so `/theme`
+ * still moves them (a light theme gets its greys, not the dark theme's) while
+ * the default theme reproduces the legacy numbers exactly:
+ *   hintGrey()    242 = muted   - 2  · footer / label hints, level chips
+ *   hintKeyGrey() 250 = textDim - 5  · key caps ("Tab", "^T", "/help")
+ *   taskGrey()    243 = muted   - 1  · an idle/cancelled task row (italic)
+ *   talkingBg()   235 = selectionBg - 1 · the map's "talking" row background
+ * Every offset is clamped to the valid SGR foreground range (16..255) — NOT to
+ * the 232..255 grey ramp, which only midnight and mono live on — so a hand-made
+ * role bag cannot produce an out-of-range SGR and a mid-grey theme keeps its
+ * greys distinct instead of collapsing five helpers onto 232.
+ * ---------------------------------------------------------------------------
+ */
+function greyStep(base: number, offset: number): number {
+	const b = Number.isFinite(base) ? base : 244;
+	// Clamp to the valid SGR foreground range (16..255), NOT to the 232-255 grey
+	// ramp: only midnight/mono live on that ramp. sunset's `muted` is 180 and
+	// forest's is 145, so a 232 floor collapsed idleGrey/hintGrey/hintKeyGrey/
+	// taskGrey/talkingBg to one indistinguishable 232 on 5 of the 7 themes.
+	// (midnight is untouched by the lower floor: its offsets all land >= 235.)
+	return Math.max(16, Math.min(255, Math.floor(b) + offset));
+}
+
+/** Secondary hint text / level chips: two steps below `muted` (242 in midnight). */
+function hintGrey(): number {
+	return greyStep(CURRENT_ROLES.muted, -2);
+}
+
+/** Key-cap labels in the footer hint rail: five below `textDim` (250 in midnight). */
+function hintKeyGrey(): number {
+	return greyStep(CURRENT_ROLES.textDim, -5);
+}
+
+/** An idle/cancelled row's italic text: one below `muted` (243 in midnight). */
+function taskGrey(): number {
+	return greyStep(CURRENT_ROLES.muted, -1);
+}
+
+/** The round map's "currently talking" row background: one below `selectionBg`. */
+function talkingBg(): number {
+	return greyStep(CURRENT_ROLES.selectionBg, -1);
+}
+
+/**
+ * ---------------------------------------------------------------------------
+ * PANEL BACKGROUNDS — the two full-row backgrounds in src/render.ts (the footer
+ * banner band and the DISCONNECTED band). `ThemeRoles` has no background role
+ * for either and, by TO ruling, will not get one: a new role would be 7 themes'
+ * worth of untested numbers, while a DERIVED value cannot drift between themes
+ * because it is computed from the role that IS tested.
+ *
+ * The derivation needs the actual colour behind a palette index, so these two
+ * helpers are the only place in src/render.ts that knows the xterm-256 layout.
+ * ---------------------------------------------------------------------------
+ */
+
+/** The 6x6x6 colour cube's channel steps (indices 16..231). */
+const CUBE_STEPS = [0, 95, 135, 175, 215, 255] as const;
+
+/** 256-colour palette index -> 24-bit RGB. */
+function paletteRgb(index: number): [number, number, number] {
+	const c = Math.max(0, Math.min(255, Math.floor(Number.isFinite(index) ? index : 0)));
+	if (c >= 232) {
+		// 232..255 is the 24-step grey ramp: 8, 18, ... 238.
+		const v = 8 + 10 * (c - 232);
+		return [v, v, v];
+	}
+	if (c >= 16) {
+		const cube = c - 16;
+		const r = Math.floor(cube / 36);
+		const g = Math.floor((cube % 36) / 6);
+		const b = cube % 6;
+		return [CUBE_STEPS[r]!, CUBE_STEPS[g]!, CUBE_STEPS[b]!];
+	}
+	// 0..15 are the terminal's own palette; treat as black (never used as a bg).
+	return [0, 0, 0];
+}
+
+/** Nearest cube channel step, so a darkened RGB maps back onto the cube. */
+function snapCubeStep(v: number): number {
+	let best: number = CUBE_STEPS[0]!;
+	let bestD = Infinity;
+	for (const s of CUBE_STEPS) {
+		const d = Math.abs(s - v);
+		if (d < bestD) {
+			bestD = d;
+			best = s;
+		}
+	}
+	return best;
+}
+
+/** RGB -> 256-colour cube index (16..231). */
+function cubeIndex(rgb: [number, number, number]): number {
+	const r = CUBE_STEPS.indexOf(snapCubeStep(rgb[0]) as (typeof CUBE_STEPS)[number]);
+	const g = CUBE_STEPS.indexOf(snapCubeStep(rgb[1]) as (typeof CUBE_STEPS)[number]);
+	const b = CUBE_STEPS.indexOf(snapCubeStep(rgb[2]) as (typeof CUBE_STEPS)[number]);
+	return 16 + 36 * r + 6 * g + b;
+}
+
+/**
+ * The ERROR band background: the theme's `error` role darkened to 60% and
+ * snapped back onto the cube. Midnight `error` 167 = (215,95,95) -> (129,57,57)
+ * -> (135,95,95) = 95, the legacy band. A theme with a red `error` gets a dark
+ * red band, a theme with a grayscale `error` (mono) a dark grey one.
+ *
+ * The DISCONNECTED band uses the same background: "the daemon is gone" is an
+ * error state, so it must read as one in every theme.
+ */
+function errorPanelBg(): number {
+	const [r, g, b] = paletteRgb(CURRENT_ROLES.error);
+	return cubeIndex([r * 0.6, g * 0.6, b * 0.6]);
+}
+
+/**
+ * The INFO banner band: a NEUTRAL, one palette step above the theme's
+ * `selectionBg` (midnight 236 -> 237, the legacy band). An informational banner
+ * is not an alarm, so it takes the theme's neutral chrome rather than a hue.
+ *
+ * Routed through `greyStep` rather than a hand-rolled clamp, so there is ONE
+ * clamp in this file: the old local `Math.max(232, ...)` floor forced daylight
+ * (selectionBg 153) onto 232 and made its banner unreadable.
+ */
+function infoPanelBg(): number {
+	return greyStep(CURRENT_ROLES.selectionBg, 1);
+}
+
+/**
+ * WCAG relative luminance of a 256-colour palette index (0 = black, 1 = white).
+ * Decoded with the same `paletteRgb` the panel backgrounds use — there is no
+ * second palette decoder in this file.
+ */
+function relativeLuminance(index: number): number {
+	const [r, g, b] = paletteRgb(index);
+	const lin = (v: number): number => {
+		const s = v / 255;
+		return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+	};
+	return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+/** WCAG contrast ratio between two palette indices (1 = identical, 21 = b/w). */
+function contrastRatio(a: number, b: number): number {
+	const la = relativeLuminance(a);
+	const lb = relativeLuminance(b);
+	const hi = Math.max(la, lb);
+	const lo = Math.min(la, lb);
+	return (hi + 0.05) / (lo + 0.05);
+}
+
+/**
+ * The ink for a full-width banner band: whichever of the theme's `selectionFg`
+ * / `selectionBg` reads better ON that band.
+ *
+ * `selectionFg` is the ink for a selected row, and a band is not a selected
+ * row: in a LIGHT theme (daylight) the bands are still dark, so the near-black
+ * `selectionFg` 233 on band 52 has a contrast of 1.33 — invisible. Deriving the
+ * ink from measured contrast fixes that without a light/dark flag on the
+ * registry (there isn't one) and without a per-theme table: midnight keeps
+ * `selectionFg` (5.48 / 11.37), daylight picks `selectionFg` on its light info
+ * band and `selectionBg` on its dark error band, and the worst pair in the
+ * registry is mono's error band at 3.10, which still clears the 3.0 floor for
+ * bold/large text.
+ */
+function bandInk(band: number): number {
+	const fgIdx = CURRENT_ROLES.selectionFg;
+	const bgIdx = CURRENT_ROLES.selectionBg;
+	return contrastRatio(fgIdx, band) >= contrastRatio(bgIdx, band) ? fgIdx : bgIdx;
+}
+
+/** The WCAG floor for bold / large text — what a banner band must clear. */
+const BAND_MIN_CONTRAST = 3.0;
+
+/**
+ * `preferred` if it reads on `band`, otherwise the band's derived ink.
+ *
+ * The banner's secondary tail ("· daemon unreachable — waiting for reconnect")
+ * is drawn in the theme's `text` role, which is correct in six themes (midnight
+ * 252 on band 95 = 3.55) but invisible in daylight (235 on 52 = 1.07, because
+ * a light theme's body text is near-black). Rather than swap every theme to a
+ * derived ink — which would repaint midnight's tail from 252 to 231 — this
+ * keeps the role wherever it is legible and only falls back when it is not.
+ */
+function readableOn(preferred: number, band: number): number {
+	return contrastRatio(preferred, band) >= BAND_MIN_CONTRAST ? preferred : bandInk(band);
+}
+
+/**
+ * Speaker accent codes (bar + label) per message type, resolved from the
+ * active theme's roles at call time so `/theme` recolours every speaker.
+ *
+ * These are FUNCTIONS, not a const table: the role bag only exists for the
+ * duration of a `renderFrame` call, so the codes have to be read then.
+ */
+function speakerBar(kind: "user" | "assistant" | "message_in" | "message_out"): string[] {
+	const role =
+		kind === "user"
+			? CURRENT_ROLES.user
+			: kind === "assistant"
+				? CURRENT_ROLES.assistant
+				: kind === "message_in"
+					? CURRENT_ROLES.messageIn
+					: CURRENT_ROLES.messageOut;
+	return [ANSI.bold, fg(role)];
+}
 
 /** Strip user/runtime text of control codes and ANSI escapes so it cannot corrupt the frame. */
 function clean(s: unknown): string {
@@ -350,21 +652,24 @@ function renderHeader(state: ClientState, W: number, splitCol?: number): string 
 	// (or /providers) so the top bar stays calm.
 	const headSegs: Seg[] = [
 		// The brand mark: the ASCII cat face, walking through LOGO_PINK.
-		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK))] },
+		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, logoRamp()))] },
 		{ text: " ", codes: [] },
-		{ text: "INCEPTION", codes: [ANSI.bold, fg(110)] },
+		{ text: "INCEPTION", codes: [ANSI.bold, fg(CURRENT_ROLES.brand)] },
 	];
 	const titleSegs: Seg[] = title
-		? [{ text: " · ", codes: [fg(240)] }, { text: title, codes: [fg(252)] }]
+		? [
+				{ text: " · ", codes: [fg(CURRENT_ROLES.faint)] },
+				{ text: title, codes: [fg(CURRENT_ROLES.text)] },
+			]
 		: [];
 	const connSegs: Seg[] = state.connected
 		? [
-				{ text: "●", codes: [fg(108)] },
-				{ text: " connected ", codes: [fg(108)] },
+				{ text: "●", codes: [fg(CURRENT_ROLES.ok)] },
+				{ text: " connected ", codes: [fg(CURRENT_ROLES.ok)] },
 			]
 		: [
-				{ text: "○", codes: [fg(167)] },
-				{ text: " offline ", codes: [fg(167)] },
+				{ text: "○", codes: [fg(CURRENT_ROLES.error)] },
+				{ text: " offline ", codes: [fg(CURRENT_ROLES.error)] },
 			];
 	const rightSegs: Seg[] = [{ text: " ", codes: [] }, ...connSegs];
 	const leftWith: Seg[] = [
@@ -500,7 +805,7 @@ function blockLines(opts: BlockOpts): string[] {
 		const segs: Seg[] = [];
 		if (bar) segs.push({ text: BAR, codes: bar });
 		if (i === 0) {
-			if (showTs) segs.push({ text: safeClock(ts) + " ", codes: [fg(240)] });
+			if (showTs) segs.push({ text: safeClock(ts) + " ", codes: [fg(CURRENT_ROLES.faint)] });
 			segs.push(...firstPrefix);
 		} else {
 			segs.push({ text: " ".repeat(gutterW + contIndent), codes: [] });
@@ -542,7 +847,7 @@ function markdownBlockLines(opts: {
 		const segs: Seg[] = [];
 		if (bar) segs.push({ text: BAR, codes: bar });
 		if (i === 0) {
-			if (showTs) segs.push({ text: safeClock(ts) + " ", codes: [fg(240)] });
+			if (showTs) segs.push({ text: safeClock(ts) + " ", codes: [fg(CURRENT_ROLES.faint)] });
 			segs.push(...firstPrefix);
 		} else {
 			segs.push({ text: " ".repeat(gutterW + contIndent), codes: [] });
@@ -581,15 +886,24 @@ interface EntryCtx {
 	w: number;
 	showTs: boolean;
 	collapsed: boolean;
+	/**
+	 * Resolved theme id the rows were coloured for. Part of the identity of a
+	 * render: `/theme` must produce fresh lines, not a cached frame in the old
+	 * palette. Optional on a ctx a caller builds itself; `entryLines` resolves
+	 * it with `ctx.theme ?? currentThemeId()`.
+	 */
+	theme?: string;
 }
 
 /**
  * One-line summary for a run of tool entries (collapsed mode only): counts how
  * many times each tool was called, opencode-style — `⚙ 6 tool calls · shell ×4
  * · read ×2`. Consecutive tool_call / tool_result rows flood the transcript;
- * once a run holds at least two CALLS the caller folds the whole run into this
- * single pure row. A run that contains a failed tool_result stays folded and
- * carries a `· M failed` suffix.
+ * once a run holds at least ONE call the caller folds the whole run into this
+ * single pure row, so a lone `tool_call` + its `tool_result` read
+ * `⚙ 1 tool call · read ×1` rather than spilling an args row and a `↳` row.
+ * A run that contains a failed tool_result stays folded and carries a
+ * `· M failed` suffix.
  *
  * Pure function of the run's entry fields (no state.tick, no clock), built on
  * the same blockLines/fitLine machinery as every other transcript row so the
@@ -624,12 +938,12 @@ function toolRunSummary(entries: LogEntry[], w: number, showTs: boolean): string
 	}
 	const summary = parts.join(" · ");
 	const firstPrefix: Seg[] = [
-		{ text: "⚙ ", codes: [ANSI.bold, fg(180)] },
-		{ text: `${calls} tool call${calls === 1 ? "" : "s"}`, codes: [ANSI.bold, fg(180)] },
-		{ text: " · ", codes: [fg(240)] },
+		{ text: "⚙ ", codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] },
+		{ text: `${calls} tool call${calls === 1 ? "" : "s"}`, codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] },
+		{ text: " · ", codes: [fg(CURRENT_ROLES.faint)] },
 	];
 	const suffix: Seg[] | undefined =
-		failed > 0 ? [{ text: ` · ${failed} failed`, codes: [ANSI.bold, fg(167)] }] : undefined;
+		failed > 0 ? [{ text: ` · ${failed} failed`, codes: [ANSI.bold, fg(CURRENT_ROLES.error)] }] : undefined;
 	return blockLines({
 		w,
 		showTs,
@@ -637,7 +951,7 @@ function toolRunSummary(entries: LogEntry[], w: number, showTs: boolean): string
 		firstPrefix,
 		contIndent: 2,
 		text: summary,
-		textCodes: [fg(244)],
+		textCodes: [fg(CURRENT_ROLES.muted)],
 		maxLines: 1,
 		trunc: "ellipsis",
 		...(suffix ? { suffix } : {}),
@@ -669,6 +983,8 @@ interface EntryLinesSlot {
 	w: number;
 	showTs: boolean;
 	collapsed: boolean;
+	/** Resolved theme id the cached lines were coloured for (`/theme` invalidates). */
+	theme: string;
 	/** The raw fields the renderer reads, as they were when `lines` was made. */
 	type: unknown;
 	ts: unknown;
@@ -711,6 +1027,7 @@ function entryImagesMatch(slotImages: readonly unknown[] | null, images: unknown
 /** Render one log entry to styled lines, re-using a memoised render when valid. */
 function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 	const { w, showTs, collapsed } = ctx;
+	const theme = ctx.theme ?? currentThemeId();
 	if (!entry || typeof entry !== "object") return entryLinesRaw(entry, ctx);
 	// A non-object entry cannot key the WeakMap; it is also never cached.
 	const raw = entry as unknown as Record<string, unknown>;
@@ -719,6 +1036,8 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 		for (let i = 0; i < slots.length; i++) {
 			const s = slots[i]!;
 			if (s.w !== w || s.showTs !== showTs || s.collapsed !== collapsed) continue;
+			// A theme switch must never be served a row cached in the old palette.
+			if (s.theme !== theme) continue;
 			if (
 				s.type === raw.type &&
 				Object.is(s.ts, raw.ts) &&
@@ -743,6 +1062,7 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 		w,
 		showTs,
 		collapsed,
+		theme,
 		type: raw.type,
 		ts: raw.ts,
 		text: raw.text,
@@ -763,6 +1083,94 @@ function entryLines(entry: LogEntry, ctx: EntryCtx): string[] {
 	return lines;
 }
 
+// ---------------------------------------------------------------------------
+// Collapsed details: agent <-> TO chat traffic
+// ---------------------------------------------------------------------------
+
+/**
+ * In collapsed-details mode (Ctrl+T) the agent<->TO chat traffic is compressed
+ * to ONE header line per message — `← Scout → TO` inbound, `→ TO → Scout`
+ * outbound — instead of the wrapped body. The speaker bar (`▌ `), the timestamp
+ * gutter and the per-direction accent colour are IDENTICAL to the expanded
+ * form; only the body text is dropped.
+ *
+ * `COLLAPSED_MESSAGE_PREVIEW` appends a dim `· <first 24 chars>…` tail when the
+ * pane is wide enough. It is OFF by default: the request was to compress the
+ * chats down to the arrow line, nothing more.
+ */
+const COLLAPSED_MESSAGE_PREVIEW = false;
+/** Characters of body kept by the (off-by-default) collapsed preview. */
+const COLLAPSED_MESSAGE_PREVIEW_CHARS = 24;
+/** Narrowest pane that may carry the collapsed body preview at all. */
+const COLLAPSED_MESSAGE_PREVIEW_MIN_W = 44;
+
+/**
+ * ONE collapsed row for a message entry: `<arrow> <from> → <to>` in the
+ * message's own accent colour, optionally followed by a dim body preview.
+ *
+ * Pure function of its arguments (no clock, no I/O, no state) and exactly ONE
+ * line tall at every pane width: the two endpoints are truncated to the pane
+ * budget and the body is dropped entirely unless COLLAPSED_MESSAGE_PREVIEW is
+ * on. Built on `blockLines` so the bar / gutter / truncation machinery — and
+ * therefore the exact-width invariant — is the same code every other row uses.
+ */
+function collapsedMessageLines(args: {
+	w: number;
+	showTs: boolean;
+	ts: number;
+	bar: string[];
+	/** `in` = peer -> this agent (accent 109), `out` = this agent -> peer (accent 103). */
+	dir: "in" | "out";
+	from: string;
+	to: string;
+	body: string;
+}): string[] {
+	const { w, showTs, ts, bar, dir, from, to, body } = args;
+	const codes =
+		dir === "in"
+			? [ANSI.bold, fg(CURRENT_ROLES.messageIn)]
+			: [ANSI.bold, fg(CURRENT_ROLES.messageOut)];
+	const arrow = dir === "in" ? "← " : "→ ";
+	const gutterW = showTs ? TS_WIDTH : 0;
+	// Budget for the whole `<from> → <to>` label: the pane minus the speaker
+	// bar, the timestamp gutter and the leading direction arrow, so the row can
+	// never overflow the pane at any width.
+	const labelBudget = Math.max(6, w - BAR_W - gutterW - plainWidth(arrow));
+	const fromText = truncatePlain(singleLine(from) || "?", Math.max(0, Math.floor(labelBudget / 2)));
+	// `to` gets whatever is left after `from` and the 3-column ` → ` join. A budget
+	// of 0 drops the endpoint rather than overflowing the pane (fitLine would
+	// truncate the whole row, losing the arrow and with it the direction).
+	const toText = truncatePlain(
+		singleLine(to) || "?",
+		Math.max(0, labelBudget - plainWidth(fromText) - plainWidth(" → ")),
+	);
+	let text = "";
+	if (COLLAPSED_MESSAGE_PREVIEW && w >= COLLAPSED_MESSAGE_PREVIEW_MIN_W) {
+		const preview = truncatePlain(singleLine(body), COLLAPSED_MESSAGE_PREVIEW_CHARS);
+		const room = labelBudget - plainWidth(fromText) - plainWidth(" → ") - plainWidth(toText) - 4;
+		if (preview && room >= 6) text = `· ${preview}`;
+	}
+	return blockLines({
+		w,
+		showTs,
+		ts,
+		bar,
+		firstPrefix: [
+			{ text: arrow, codes },
+			{ text: fromText, codes },
+			// The amber-ish join between the two endpoints — the direction is the
+			// whole message in collapsed mode, so it gets its own hue.
+			{ text: " → ", codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] },
+			{ text: toText, codes },
+		],
+		contIndent: 2,
+		text,
+		textCodes: [fg(CURRENT_ROLES.faint)],
+		maxLines: 1,
+		trunc: "ellipsis",
+	});
+}
+
 /** Render one log entry to styled lines (each <= the pane width). */
 function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 	const { w, showTs, collapsed } = ctx;
@@ -774,14 +1182,17 @@ function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 				w,
 				showTs,
 				ts,
-				bar: SPEAKER_BAR.user,
+				bar: speakerBar("user"),
 				firstPrefix: [
-					{ text: "❯ ", codes: [ANSI.bold, fg(111)] },
-					{ text: "YOU: ", codes: [ANSI.bold, fg(111)] },
+					{ text: "❯ ", codes: [ANSI.bold, fg(CURRENT_ROLES.user)] },
+					{ text: "YOU: ", codes: [ANSI.bold, fg(CURRENT_ROLES.user)] },
 				],
 				contIndent: 2,
 				text,
-				textCodes: [ANSI.bold, fg(255)],
+				// User body is BOLD and in `textDim` (brightest ink), so it reads
+				// brighter and heavier than the assistant's regular-weight `text`
+				// body — the structural half of "user and TO blocks look different".
+				textCodes: [ANSI.bold, fg(CURRENT_ROLES.textDim)],
 			});
 			// Attached images close the same `▌ ` block as one dim line.
 			const imgs = Array.isArray(entry.images)
@@ -797,14 +1208,14 @@ function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 				w,
 				showTs,
 				ts,
-				bar: SPEAKER_BAR.assistant,
+				bar: speakerBar("assistant"),
 				firstPrefix: [
-					{ text: "● ", codes: [ANSI.bold, fg(110)] },
-					{ text: `${name}: `, codes: [ANSI.bold, fg(110)] },
+					{ text: "● ", codes: [ANSI.bold, fg(CURRENT_ROLES.assistant)] },
+					{ text: `${name}: `, codes: [ANSI.bold, fg(CURRENT_ROLES.assistant)] },
 				],
 				contIndent: 2,
 				text,
-				fallbackCodes: [fg(252)],
+				fallbackCodes: [fg(CURRENT_ROLES.text)],
 			});
 		}
 		case "tool_call": {
@@ -816,13 +1227,13 @@ function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 				showTs,
 				ts,
 				firstPrefix: [
-					{ text: "⚙ ", codes: [ANSI.bold, fg(180)] },
-					{ text: name, codes: [ANSI.bold, fg(180)] },
+					{ text: "⚙ ", codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] },
+					{ text: name, codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] },
 					{ text: args ? " " : "", codes: [] },
 				],
 				contIndent: 2,
 				text: args,
-				textCodes: [fg(244)],
+				textCodes: [fg(CURRENT_ROLES.muted)],
 				maxLines: collapsed ? 1 : 8,
 				trunc: collapsed ? "ellipsis" : "moreLines",
 				bodyCap: collapsed ? COLLAPSED_ARGS_W : undefined,
@@ -831,10 +1242,10 @@ function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 		case "tool_result": {
 			const ok = entry.ok !== false;
 			const icon = ok ? "↳ " : "✗ ";
-			const iconCodes = ok ? [fg(108)] : [ANSI.bold, fg(167)];
+			const iconCodes = ok ? [fg(CURRENT_ROLES.ok)] : [ANSI.bold, fg(CURRENT_ROLES.error)];
 			const nameRaw = entry.name ? truncatePlain(clean(entry.name), nameBudget(w)) + " " : "";
 			const prefix: Seg[] = [{ text: icon, codes: iconCodes }];
-			if (nameRaw) prefix.push({ text: nameRaw, codes: [fg(240)] });
+			if (nameRaw) prefix.push({ text: nameRaw, codes: [fg(CURRENT_ROLES.faint)] });
 			return blockLines({
 				w,
 				showTs,
@@ -842,7 +1253,7 @@ function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 				firstPrefix: prefix,
 				contIndent: 2,
 				text: text || "(no output)",
-				textCodes: [fg(244)],
+				textCodes: [fg(CURRENT_ROLES.muted)],
 				maxLines: collapsed ? 1 : 10,
 				trunc: "moreLines",
 				bodyCap: collapsed ? COLLAPSED_RESULT_W : undefined,
@@ -853,51 +1264,85 @@ function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 				w,
 				showTs,
 				ts,
-				firstPrefix: [{ text: "· ", codes: [fg(244)] }],
+				firstPrefix: [{ text: "· ", codes: [fg(CURRENT_ROLES.muted)] }],
 				contIndent: 2,
 				text,
-				textCodes: [fg(244)],
+				textCodes: [fg(CURRENT_ROLES.muted)],
 			});
 		case "error":
 			return blockLines({
 				w,
 				showTs,
 				ts,
-				firstPrefix: [{ text: "✕ ", codes: [ANSI.bold, fg(167)] }],
+				firstPrefix: [{ text: "✕ ", codes: [ANSI.bold, fg(CURRENT_ROLES.error)] }],
 				contIndent: 2,
 				text,
-				textCodes: [ANSI.bold, fg(167)],
+				textCodes: [ANSI.bold, fg(CURRENT_ROLES.error)],
 			});
 		case "message_in": {
 			const nm = truncatePlain(singleLine(entry.from ?? entry.name ?? "?") || "?", nameBudget(w));
+			if (collapsed) {
+				// Collapsed: the body is dropped and the row becomes the header
+				// `← Scout → TO`. The runtime logs a `message_in` on the RECIPIENT's
+				// transcript with `from: <sender>` and `to: <recipient>`
+				// (src/runtime.ts drainPendingInputs), so both endpoints are real
+				// data; `to` falls back to `TO` for fixtures that omit it.
+				return collapsedMessageLines({
+					w,
+					showTs,
+					ts,
+					bar: speakerBar("message_in"),
+					dir: "in",
+					from: entry.from ?? entry.name ?? "?",
+					to: entry.to ?? "TO",
+					body: text,
+				});
+			}
 			return blockLines({
 				w,
 				showTs,
 				ts,
-				bar: SPEAKER_BAR.message_in,
+				bar: speakerBar("message_in"),
 				firstPrefix: [
-					{ text: "← ", codes: [ANSI.bold, fg(109)] },
-					{ text: `${nm}: `, codes: [ANSI.bold, fg(109)] },
+					{ text: "← ", codes: [ANSI.bold, fg(CURRENT_ROLES.messageIn)] },
+					{ text: `${nm}: `, codes: [ANSI.bold, fg(CURRENT_ROLES.messageIn)] },
 				],
 				contIndent: 2,
 				text,
-				textCodes: [fg(252)],
+				textCodes: [fg(CURRENT_ROLES.text)],
 			});
 		}
 		case "message_out": {
 			const nm = truncatePlain(singleLine(entry.to ?? entry.name ?? "?") || "?", nameBudget(w));
+			if (collapsed) {
+				// Collapsed: `→ TO → Scout`. The runtime logs a `message_out` on the
+				// SENDER's transcript with BOTH endpoints filled — `from: from.def.name`
+				// and `to: to.def.name` (src/runtime.ts, the send_message handler) — so
+				// the sender is read from `entry.from` and only falls back to `TO`
+				// (this client's own outbound leg) when a fixture omits it.
+				return collapsedMessageLines({
+					w,
+					showTs,
+					ts,
+					bar: speakerBar("message_out"),
+					dir: "out",
+					from: entry.from ?? "TO",
+					to: entry.to ?? entry.name ?? "?",
+					body: text,
+				});
+			}
 			return blockLines({
 				w,
 				showTs,
 				ts,
-				bar: SPEAKER_BAR.message_out,
+				bar: speakerBar("message_out"),
 				firstPrefix: [
-					{ text: "→ ", codes: [ANSI.bold, fg(103)] },
-					{ text: `${nm}: `, codes: [ANSI.bold, fg(103)] },
+					{ text: "→ ", codes: [ANSI.bold, fg(CURRENT_ROLES.messageOut)] },
+					{ text: `${nm}: `, codes: [ANSI.bold, fg(CURRENT_ROLES.messageOut)] },
 				],
 				contIndent: 2,
 				text,
-				textCodes: [fg(252)],
+				textCodes: [fg(CURRENT_ROLES.text)],
 			});
 		}
 		default:
@@ -905,10 +1350,10 @@ function entryLinesRaw(entry: LogEntry, ctx: EntryCtx): string[] {
 				w,
 				showTs,
 				ts,
-				firstPrefix: [{ text: "· ", codes: [fg(244)] }],
+				firstPrefix: [{ text: "· ", codes: [fg(CURRENT_ROLES.muted)] }],
 				contIndent: 2,
 				text,
-				textCodes: [fg(244)],
+				textCodes: [fg(CURRENT_ROLES.muted)],
 			});
 	}
 }
@@ -923,6 +1368,8 @@ interface PendingLinesSlot {
 	showTs: boolean;
 	running: boolean;
 	collapsed: boolean;
+	/** Resolved theme id the cached lines were coloured for (`/theme` invalidates). */
+	theme: string;
 	/** The two tick-derived values the body actually branches on. */
 	cursorOn: boolean;
 	cursorColor: number;
@@ -954,7 +1401,8 @@ function pendingLines(
 		return [];
 	}
 	const cursorOn = true;
-	const cursorColor = STREAM_CURSOR_COLOR;
+	const cursorColor = streamCursorColor();
+	const theme = currentThemeId();
 	const s = pendingSlot;
 	if (
 		s &&
@@ -962,6 +1410,7 @@ function pendingLines(
 		s.showTs === showTs &&
 		s.running === running &&
 		s.collapsed === collapsed &&
+		s.theme === theme &&
 		s.cursorOn === cursorOn &&
 		s.cursorColor === cursorColor &&
 		s.content === pending.content &&
@@ -975,6 +1424,7 @@ function pendingLines(
 		showTs,
 		running,
 		collapsed,
+		theme,
 		cursorOn,
 		cursorColor,
 		content: pending.content,
@@ -995,7 +1445,7 @@ function pendingLinesRaw(
 	// Streaming cursor: a steady block at the end of the live answer (R4 — no
 	// blink, no tick-dependent colour; the growing text is the animation).
 	const cursorOn = true;
-	const cursorColor = STREAM_CURSOR_COLOR;
+	const cursorColor = streamCursorColor();
 	const reasoning = singleLine(pending.reasoning ?? "");
 	const content = cleanMultiline(pending.content ?? "");
 	if (!reasoning && !content.trim() && !running) return [];
@@ -1009,7 +1459,10 @@ function pendingLinesRaw(
 			out.push(
 				renderSegs([
 					{ text: " ".repeat(gutterW + 2), codes: [] },
-					{ text: `… thinking (${reasoning.length} chars)`, codes: [fg(244), ANSI.italic] },
+					{
+						text: `… thinking (${reasoning.length} chars)`,
+						codes: [fg(CURRENT_ROLES.muted), ANSI.italic],
+					},
 				]),
 			);
 		} else {
@@ -1018,7 +1471,7 @@ function pendingLinesRaw(
 				out.push(
 					renderSegs([
 						{ text: " ".repeat(gutterW + 2), codes: [] },
-						{ text: ln, codes: [fg(244), ANSI.italic] },
+						{ text: ln, codes: [fg(CURRENT_ROLES.muted), ANSI.italic] },
 					]),
 				);
 			}
@@ -1028,12 +1481,12 @@ function pendingLinesRaw(
 	if (content.trim()) {
 		// bar(2) + gutter + icon(2) + body + cursor(1) must fit exactly in `w`.
 		const mdW = Math.max(1, w - BAR_W - gutterW - 2 - 1);
-		const body = bodyFromMarkdown(content, mdW, [fg(255)]);
+		const body = bodyFromMarkdown(content, mdW, [fg(CURRENT_ROLES.textDim)]);
 		for (let i = 0; i < body.length; i++) {
-			const segs: Seg[] = [{ text: BAR, codes: SPEAKER_BAR.assistant }];
+			const segs: Seg[] = [{ text: BAR, codes: speakerBar("assistant") }];
 			if (i === 0) {
 				segs.push({ text: " ".repeat(gutterW), codes: [] });
-				segs.push({ text: "● ", codes: [ANSI.bold, fg(110)] });
+				segs.push({ text: "● ", codes: [ANSI.bold, fg(CURRENT_ROLES.assistant)] });
 			} else {
 				segs.push({ text: " ".repeat(gutterW + 2), codes: [] });
 			}
@@ -1046,7 +1499,7 @@ function pendingLinesRaw(
 	} else {
 		// Reasoning only, or waiting for the first token: show a cursor line.
 		const waitSegs: Seg[] = [
-			{ text: BAR, codes: SPEAKER_BAR.assistant },
+			{ text: BAR, codes: speakerBar("assistant") },
 			{ text: " ".repeat(gutterW + 2), codes: [] },
 		];
 		if (cursorOn) waitSegs.push({ text: STREAM_CURSOR, codes: [ANSI.bold, fg(cursorColor)] });
@@ -1079,7 +1532,7 @@ function faceSplash(w: number, viewH: number, _tick: number, extraRows: number, 
 	const pad = Math.max(0, Math.floor((w - CAT_FACE_ONE_LINE_WIDTH) / 2));
 	return renderSegs([
 		{ text: " ".repeat(pad), codes: [] },
-		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(LOGO_PINK[0] ?? 110)] },
+		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(logoTone(0))] },
 	]);
 }
 
@@ -1138,10 +1591,10 @@ export function contextUseOf(agent: unknown): ContextGauge | null {
  */
 export function contextGaugeCodes(pct: number): string[] {
 	const p = Number.isFinite(pct) ? pct : 0;
-	if (p >= 95) return [ANSI.bold, fg(167)];
-	if (p >= 80) return [fg(167)];
-	if (p >= 60) return [fg(180)];
-	return [ANSI.dim, fg(108)];
+	if (p >= 95) return [ANSI.bold, fg(CURRENT_ROLES.error)];
+	if (p >= 80) return [fg(CURRENT_ROLES.error)];
+	if (p >= 60) return [fg(CURRENT_ROLES.warn)];
+	return [ANSI.dim, fg(CURRENT_ROLES.ok)];
 }
 
 /** Cells inside the `[███░░░░░]` context bar (the brackets add 2 columns). */
@@ -1203,7 +1656,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	if (agent) {
 		const rawEntries = state.logs?.[agentId];
 		const entries = Array.isArray(rawEntries) ? rawEntries : [];
-		const ctx: EntryCtx = { w, showTs, collapsed };
+		const ctx: EntryCtx = { w, showTs, collapsed, theme: currentThemeId() };
 		for (let i = 0; i < entries.length; ) {
 			const entry = entries[i];
 			if (!entry || typeof entry !== "object") {
@@ -1211,9 +1664,13 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 				continue;
 			}
 			const bucket = speakerBucket(entry);
-			// R1: in collapsed mode a run of >= 2 consecutive tool CALLS folds into
-			// ONE counted summary row. A lone call (+ its result) still renders as
-			// the per-entry collapsed rows; expanded mode never folds.
+			// R1: in collapsed mode a run of consecutive tool entries holding at
+			// least ONE tool_call folds into ONE counted summary row — a lone call
+			// (+ its result) reads `⚙ 1 tool call · read ×1`, exactly like a
+			// multi-call run reads `⚙ 4 tool calls · shell ×3 · read ×1`, instead of
+			// spilling the call args and a `↳` result row. A run with no CALL at
+			// all (an orphan tool_result) still renders per-entry, and expanded
+			// mode never folds.
 			if (collapsed && bucket === "tool") {
 				let j = i;
 				let calls = 0;
@@ -1227,7 +1684,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 					if (e.type === "tool_call") calls++;
 					j++;
 				}
-				if (calls >= 2) {
+				if (calls >= 1) {
 					allLines.push(...toolRunSummary(entries.slice(i, j), w, showTs));
 					i = j;
 					continue;
@@ -1250,9 +1707,12 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const off = Math.min(scrollOffset, maxOffset);
 
 	// ---- Title row
-	const collapsedFull = paint(" ⌄ details collapsed (Ctrl+T) ", [ANSI.bold, fg(180)]);
-	const collapsedMid = paint(" ⌄ collapsed (Ctrl+T) ", [fg(180)]);
-	const collapsedShort = paint(" ⌄ collapsed ", [fg(180)]);
+	const collapsedFull = paint(" ⌄ details collapsed (Ctrl+T) ", [
+		ANSI.bold,
+		fg(CURRENT_ROLES.warn),
+	]);
+	const collapsedMid = paint(" ⌄ collapsed (Ctrl+T) ", [fg(CURRENT_ROLES.warn)]);
+	const collapsedShort = paint(" ⌄ collapsed ", [fg(CURRENT_ROLES.warn)]);
 	let title: string;
 	if (agent) {
 		const lc = layerColor(agent.layer);
@@ -1260,7 +1720,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		const segs: Seg[] = [
 			{ text: "▸ ", codes: [ANSI.bold, fg(lc)] },
 			{ text: prune(agent.name, Math.max(3, Math.min(24, w - 8))), codes: [ANSI.bold, fg(lc)] },
-			{ text: ` [L${agent.layer}]`, codes: [fg(244)] },
+			{ text: ` [L${agent.layer}]`, codes: [fg(CURRENT_ROLES.muted)] },
 			{ text: "  ", codes: [] },
 			// The running spinner (statusGlyph) already moves with the tick; queued
 			// and error glyphs now breathe in colour alongside it.
@@ -1269,16 +1729,18 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		];
 		if ((agent.inboxCount ?? 0) > 0) {
 			// Unread mail is marked in a steady amber (R4 — no breathing).
-			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(180)] });
+			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] });
 		}
 		const left = renderSegs(segs);
 		const rights: string[] = [];
 		if (off > 0 && collapsed) {
-			rights.push(paint(` ↑ ${off} more · `, [ANSI.bold, fg(180)]) + collapsedShort);
+			rights.push(
+				paint(` ↑ ${off} more · `, [ANSI.bold, fg(CURRENT_ROLES.warn)]) + collapsedShort,
+			);
 		}
 		if (off > 0) {
-			rights.push(paint(` ↑ ${off} more (PgDn) `, [ANSI.bold, fg(180)]));
-			rights.push(paint(` ↑ ${off} more `, [ANSI.bold, fg(180)]));
+			rights.push(paint(` ↑ ${off} more (PgDn) `, [ANSI.bold, fg(CURRENT_ROLES.warn)]));
+			rights.push(paint(` ↑ ${off} more `, [ANSI.bold, fg(CURRENT_ROLES.warn)]));
 		}
 		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
 		// R2: the title row no longer repeats the Tab-to-switch hint — the footer
@@ -1314,8 +1776,8 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		title = titleWithRights(leftWithGauge, rights, w);
 	} else {
 		const left = renderSegs([
-			{ text: "▸ ", codes: [ANSI.bold, fg(245)] },
-			{ text: "(no agent selected)", codes: [ANSI.bold, fg(245)] },
+			{ text: "▸ ", codes: [ANSI.bold, fg(idleGrey())] },
+			{ text: "(no agent selected)", codes: [ANSI.bold, fg(idleGrey())] },
 		]);
 		const rights: string[] = [];
 		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
@@ -1341,9 +1803,9 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		const pad = w >= plainWidth(labelText) + 2 ? 2 : 0;
 		const padText = " ".repeat(pad);
 		return [
-			renderSegs([{ text: padText, codes: [] }, { text: labelText, codes: [fg(245)] }]),
+			renderSegs([{ text: padText, codes: [] }, { text: labelText, codes: [fg(idleGrey())] }]),
 			...wrapText(hintText, Math.max(1, w - pad)).map((l) =>
-				renderSegs([{ text: padText, codes: [] }, { text: l, codes: [fg(240)] }]),
+				renderSegs([{ text: padText, codes: [] }, { text: l, codes: [fg(CURRENT_ROLES.faint)] }]),
 			),
 		];
 	};
@@ -1379,353 +1841,6 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 }
 
 // ---------------------------------------------------------------------------
-// Round map canvas colouring
-// ---------------------------------------------------------------------------
-
-/**
- * `renderRoundMap()` returns a plain-text canvas (no ANSI) plus `nodes[]`
- * describing where each agent ended up. This module turns that into one styled
- * line per row: cells inside a node's robot-face box, or inside its label run,
- * take that node's layer colour (bold + fg 231 + bg 236 when selected); an orbit
- * node is a single dot cell coloured the same way; the animated `●` link dot is
- * highlighted; communication paths stay dim. The plain text of the result is
- * identical to the canvas line, so widths never change.
- *
- * Colouring precedence (later passes never overwrite an earlier one):
- * robot-face boxes > orbit dot cells > label runs > link dot > path > structure.
- */
-
-/**
- * Structure glyphs the canvas may draw that are never text: the STAR SPOKES are
- * drawn with `─ │ ╲ ╱`, and the robot faces themselves contain `─ │ ╭ ╮ ╰ ╯`.
- * Faces are resolved through `nodes[]` first (a `kind: "face"` zone owns its
- * 5x3 box), so only unclaimed cells fall through to this dim-structure colour
- * (fg 238, no bold). `·` and `●` are handled separately (path body / link dot).
- */
-const ROUND_RING_GLYPHS = new Set([..."─│╱╲╭╮╰╯┼┬┴├┤┌┐└┘═"]);
-/** Dotted communication path body. */
-const ROUND_PATH_GLYPH = "·";
-/** Animated dot travelling along a path. */
-const ROUND_DOT_GLYPH = "●";
-/**
- * Orbit glyphs: a layer >= 2 agent is drawn as a single dot circling its
- * supervisor's face (`o` at the cardinals, `∘` on the diagonals, `•` elsewhere).
- *
- * They are ONLY ever located through `nodes[]` (a `kind: "orbit"` node is a 1x1
- * cell at its `(x, y)`), never by glyph: `·` is also the path body, and "o" is an
- * ordinary letter that appears inside labels such as `◒Scout`. Kept here purely
- * as documentation of the canvas vocabulary.
- */
-const ROUND_ORBIT_GLYPHS = new Set([..."o∘•"]);
-/** Robot face block: `╭───╮` / `│o_o│` / `╰───╯`. */
-const ROUND_ICON_W = 5;
-const ROUND_ICON_H = 3;
-/**
- * How far a text run may sit from a face's label anchor and still be claimed by
- * it. In the star layout every face label sits directly under its box, centred
- * on it (measured deviation <= 0.5 columns over 120 faces at 10 pane sizes), so
- * this is a small margin only: anything further is resolved by the NAME matcher
- * instead (which is also what picks up orbit agents' labels, since those have no
- * anchor at all). A wide reach used to let a neighbouring face steal the hub's
- * label and colour it with the wrong layer hue.
- */
-const ROUND_LABEL_REACH = 6;
-
-/** Rows between a face box's top and its label: the 3-row box, label below it. */
-const ROUND_LABEL_DY = 3;
-
-interface RoundZone {
-	layer: number;
-	selected: boolean;
-	/** The agent's id — seeds the orbit blink phase so dots do not lockstep. */
-	agentId: string;
-	/** 0..ORBIT_BLINK_PERIOD-1 blink phase for an orbit dot (0 for faces). */
-	blinkPhase: number;
-	/** The agent's display name, as the canvas drew it (used to find orbit labels). */
-	name: string;
-	/**
-	 * "face" → a 5x3 robot face at (col, iconRow) with a label;
-	 * "orbit" → a SINGLE dot cell at (col, iconRow); no box, no label.
-	 */
-	kind: "face" | "orbit";
-	/** Icon box: rows [iconRow, iconRow + ROUND_ICON_H - 1], columns [col, col + ROUND_DOT_W - 1]. */
-	iconRow: number;
-	col: number;
-	/** Row carrying the node's name/status label, and the column it is centred on. */
-	labelRow: number;
-	labelCol: number;
-}
-
-/** Width of the box a node's icon occupies: a face is 5 wide, an orbit dot 1. */
-const ROUND_DOT_W = 1;
-
-/** One canvas cell: its text, its start column and its display width. */
-interface RoundCell {
-	text: string;
-	col: number;
-	w: number;
-}
-
-function roundCells(line: string): RoundCell[] {
-	const out: RoundCell[] = [];
-	let col = 0;
-	for (const ch of line) {
-		const cw = charWidth(ch.codePointAt(0)!);
-		out.push({ text: ch, col, w: cw });
-		col += cw;
-	}
-	return out;
-}
-
-function isRoundStructure(text: string): boolean {
-	return ROUND_RING_GLYPHS.has(text) || text === ROUND_PATH_GLYPH || text === ROUND_DOT_GLYPH;
-}
-
-/** Width of a zone's icon footprint: 5 columns for a face, 1 cell for an orbit dot. */
-function roundZoneW(zone: RoundZone): number {
-	return zone.kind === "orbit" ? ROUND_DOT_W : ROUND_ICON_W;
-}
-
-/** Height of a zone's icon footprint: 3 rows for a face, 1 row for an orbit dot. */
-function roundZoneH(zone: RoundZone): number {
-	return zone.kind === "orbit" ? 1 : ROUND_ICON_H;
-}
-
-/**
- * Does a canvas text run belong to this node?
- *
- * Face labels are located geometrically (they sit on a known row). An ORBIT
- * agent is only a single dot cell — its label is placed wherever the canvas has
- * room, so the only reliable handle is the agent's own name. The canvas may
- * prefix the run with a status glyph (`◒Scout`) and may truncate it with an
- * ellipsis (`测试者-…`), so compare on the bare letters too.
- */
-function roundRunMatches(zone: RoundZone, runText: string): boolean {
-	const name = zone.name;
-	if (!name) return false;
-	const variants = [runText, runText.replace(/^[^\p{L}\p{N}]+/u, "")];
-	for (const raw of variants) {
-		if (!raw) continue;
-		const bare = raw.replace(/[… ]+$/u, "");
-		if (!bare) continue;
-		if (name === bare || name === raw) return true;
-		if (name.startsWith(bare)) return true; // truncated with an ellipsis
-		// A 1-2 character name would match far too much inside other words.
-		if (bare.length >= 3 && name.length >= 3 && raw.includes(name)) return true;
-	}
-	return false;
-}
-
-/**
- * Where each node's icon and label live, derived from `nodes[]`.
- *
- * `node.kind` (when the canvas emits it) is the discriminator: "orbit" is a
- * single dot cell with no box and no label, "face" is a 5x3 robot face. Older
- * canvases without `kind` are treated as faces, which is what they all were.
- */
-function roundZones(nodes: RoundMapNode[]): RoundZone[] {
-	const zones: RoundZone[] = [];
-	for (const node of Array.isArray(nodes) ? nodes : []) {
-		if (!node || typeof node !== "object") continue;
-		const col = Math.trunc(Number(node.x));
-		const iconRow = Math.trunc(Number(node.y));
-		if (!Number.isFinite(col) || !Number.isFinite(iconRow)) continue;
-		const layer = Number.isFinite(node.layer) ? node.layer : 0;
-		const kind: "face" | "orbit" = (node as { kind?: string }).kind === "orbit" ? "orbit" : "face";
-		if (kind === "orbit") {
-			// A 1x1 dot circling its supervisor's face: no box, no label row.
-			zones.push({
-				layer,
-				selected: node.selected === true,
-				agentId: String(node.agentId ?? ""),
-				blinkPhase: 0, // resolved below, once every orbit zone is known
-				name: String(node.name ?? ""),
-				kind,
-				iconRow,
-				col,
-				labelRow: Number.NaN,
-				labelCol: Number.NaN,
-			});
-			continue;
-		}
-		// The star layout puts EVERY face label in the same place: `ROUND_LABEL_DY`
-		// rows below the box's top and centred under it. The hub (ring 0, slot -1)
-		// is no exception — it used to carry its label to the right on the box's
-		// middle row, which is why the anchor must NOT branch on `slot` any more:
-		// with the star geometry that branch mis-anchored TO's label, so a
-		// neighbouring face's anchor claimed the run and coloured it with the wrong
-		// layer hue (and dropped the selection background).
-		zones.push({
-			layer,
-			selected: node.selected === true,
-			agentId: String(node.agentId ?? ""),
-			blinkPhase: 0,
-			name: String(node.name ?? ""),
-			kind,
-			iconRow,
-			col,
-			labelRow: iconRow + ROUND_LABEL_DY,
-			labelCol: col + Math.floor(ROUND_ICON_W / 2),
-		});
-	}
-	// Blink phases: EXACTLY `hash(agentId) % ORBIT_BLINK_PERIOD`, with no
-	// spreading. mapview's own `orbitBlinkOn(agentId, tick)` uses the same
-	// predicate (it flips the orbit GLYPH bright/dim), so the two must stay
-	// phase-locked or a dot would show a dim glyph in a bright colour. Two agents
-	// whose hashes collide therefore blink together — that is intended.
-	for (const zone of zones) {
-		if (zone.kind !== "orbit") continue;
-		zone.blinkPhase = hashStr(zone.agentId) % ORBIT_BLINK_PERIOD;
-	}
-	return zones;
-}
-
-/** Style one plain canvas line: same characters, same width, colours added. */
-function colourRoundLine(line: string, row: number, zones: RoundZone[], w: number, tick = 0): string {
-	const cells = roundCells(String(line ?? ""));
-	// 1. Cells that fall inside a node's footprint: a 5x3 face box, or the single
-	//    cell of an orbit dot. Faces win over orbit dots when they overlap.
-	const iconZone = new Array<number>(cells.length).fill(-1);
-	for (let pass = 0; pass < 2; pass++) {
-		const wantKind: "face" | "orbit" = pass === 0 ? "face" : "orbit";
-		for (let i = 0; i < cells.length; i++) {
-			if (iconZone[i] !== -1) continue;
-			const c = cells[i]!;
-			if (c.text === " " || c.w <= 0) continue;
-			for (let z = 0; z < zones.length; z++) {
-				const zone = zones[z]!;
-				if (zone.kind !== wantKind) continue;
-				if (
-					row >= zone.iconRow &&
-					row < zone.iconRow + roundZoneH(zone) &&
-					c.col >= zone.col &&
-					c.col < zone.col + roundZoneW(zone)
-				) {
-					iconZone[i] = z;
-					break;
-				}
-			}
-		}
-	}
-	// 2. Runs of free text (labels, names, status glyphs) and the node they belong to.
-	const runZone = new Array<number>(cells.length).fill(-1);
-	let i = 0;
-	while (i < cells.length) {
-		const c = cells[i]!;
-		if (iconZone[i] !== -1 || c.text === " " || isRoundStructure(c.text)) {
-			i++;
-			continue;
-		}
-		let j = i;
-		while (j + 1 < cells.length) {
-			const n = cells[j + 1]!;
-			if (iconZone[j + 1] !== -1 || n.text === " " || isRoundStructure(n.text)) break;
-			j++;
-		}
-		const from = c.col;
-		const to = cells[j]!.col + cells[j]!.w - 1;
-		const centre = (from + to) / 2;
-		let best = -1;
-		let bestD = Infinity;
-		for (let z = 0; z < zones.length; z++) {
-			const zone = zones[z]!;
-			if (zone.kind !== "face") continue; // orbit dots carry no label
-			if (zone.labelRow !== row) continue;
-			const d = Math.abs(centre - zone.labelCol);
-			if (d <= ROUND_LABEL_REACH && d < bestD) {
-				bestD = d;
-				best = z;
-			}
-		}
-		if (best === -1) {
-			// No face label on this row: it may be an orbit agent's label (or a
-			// status glyph attached to one). Fall back to matching the node name.
-			let text = "";
-			for (let k = i; k <= j; k++) text += cells[k]!.text;
-			for (let z = 0; z < zones.length; z++) {
-				if (roundRunMatches(zones[z]!, text)) {
-					best = z;
-					break;
-				}
-			}
-		}
-		for (let k = i; k <= j; k++) runZone[k] = best;
-		i = j + 1;
-	}
-	// 3. Emit one coloured segment per run of identical styling.
-	const segs: Seg[] = [];
-	let buf = "";
-	let bufKey: string | null = null;
-	let bufCodes: string[] = [];
-	const flush = () => {
-		if (buf) segs.push({ text: buf, codes: bufCodes });
-		buf = "";
-		bufKey = null;
-		bufCodes = [];
-	};
-	const push = (text: string, codes: string[]) => {
-		const key = codes.join("");
-		if (bufKey === key) {
-			buf += text;
-			return;
-		}
-		flush();
-		buf = text;
-		bufKey = key;
-		bufCodes = codes;
-	};
-	for (let k = 0; k < cells.length; k++) {
-		const c = cells[k]!;
-		const iz = iconZone[k]!;
-		const rz = runZone[k]!;
-		let codes: string[];
-		if (iz >= 0 || rz >= 0) {
-			const zone = zones[iz >= 0 ? iz : rz]!;
-			if (zone.selected) {
-				codes = [ANSI.bold, fg(231), bg(236)];
-			} else if (iz >= 0 && zone.kind === "orbit") {
-				// An orbit DOT: flash bright (layer colour) / dim grey on a 6-tick
-				// period, phase-offset per agent so dots never blink in lockstep.
-				codes = orbitBlinkOn(tick, zone.blinkPhase)
-					? [ANSI.bold, fg(layerColor(zone.layer))]
-					: [fg(ORBIT_BLINK_OFF_COLOR)];
-			} else if (iz < 0 && zone.kind === "face") {
-				// R3: a non-selected agent's NAME carries a gentle, phase-offset
-				// shimmer (a travelling brightness swell on a 4-tick period) so the
-				// map stays visibly alive even when only face nodes exist and no
-				// links are talking. The highlight of the selected node stays fixed.
-				const base = layerColor(zone.layer);
-				const ramp =
-					base >= 250
-						? [base, base - 2, base - 4, base - 3]
-						: [base, Math.min(231, base + 8), Math.min(231, base + 4), Math.min(231, base + 6)];
-				codes = [ANSI.bold, fg(cycleColor(tick, ramp, hashStr(zone.agentId) % ramp.length))];
-			} else {
-				codes = [ANSI.bold, fg(layerColor(zone.layer))];
-			}
-		} else if (c.text === " ") {
-			codes = [];
-		} else if (c.text === ROUND_DOT_GLYPH) {
-			// The travelling dot brightens one accent step per tick (same hue throughout).
-			codes = [ANSI.bold, fg(cycleColor(tick, DOT_PULSE))];
-		} else if (c.text === ROUND_PATH_GLYPH) {
-			// Ping along every dotted path: a two-cell bright front that slides one
-			// column per tick (offset by the row so the wave reads as movement).
-			// Plain text is unchanged, so the canvas geometry is untouched.
-			const wave = animPhase(tick, 8, -(c.col + row * 2));
-			codes = wave === 0 ? [ANSI.bold, fg(110)] : wave === 1 ? [ANSI.bold, fg(109)] : [fg(240)];
-		} else if (ROUND_RING_GLYPHS.has(c.text)) {
-			codes = [fg(238)];
-		} else {
-			codes = [fg(252)];
-		}
-		push(c.text, codes);
-	}
-	flush();
-	return fitLine(renderSegs(segs), w);
-}
-
-// ---------------------------------------------------------------------------
 // Right pane: AGENT MAP / ROUND TABLE
 // ---------------------------------------------------------------------------
 
@@ -1743,28 +1858,39 @@ function sectionHeader(title: string, right: string | null, w: number, color: nu
 	return fitLine(left, w);
 }
 
-/** Map a `MapSpan` role onto ANSI codes (selection-aware). */
+/**
+ * Map a `MapSpan` role onto ANSI codes (selection-aware).
+ *
+ * Colours come from the active theme's roles (`CURRENT_ROLES`), never from a
+ * literal: `faint` for the tree's connector prefix, `accent` for the `⇄` peer
+ * marker, `textDim` for the italic task snippet, and the layer ramp /
+ * status colours through `layerColor()` / `statusColor()`.
+ */
 function mapSpanCodes(span: MapSpan, selected: boolean, tick = 0): string[] {
 	const layer = typeof span?.layer === "number" && Number.isFinite(span.layer) ? span.layer : 0;
 	switch (span?.role) {
 		case "prefix":
-			return [fg(selected ? 250 : 240)];
+			// The family-tree connector (`├─ ` / `└─ ` / `│  `): structure, not text.
+			return [fg(selected ? CURRENT_ROLES.textDim : CURRENT_ROLES.faint)];
 		case "layer":
 			return [fg(layerColor(layer))];
 		case "name":
-			return [ANSI.bold, fg(selected ? 231 : layerColor(layer))];
+			return [ANSI.bold, fg(selected ? CURRENT_ROLES.selectionFg : layerColor(layer))];
 		case "status":
 			return [ANSI.bold, fg(statusColor(span.status ?? "idle", tick))];
 		case "wire":
-			return [fg(240)];
 		case "dot":
-			// Steady colours (R4): the `●` still travels cell by cell with the tick,
-			// but neither it nor the `⇄` marker flickers.
-			return span.text === "⇄" ? [ANSI.bold, fg(109)] : [ANSI.bold, fg(110)];
+			// Legacy roles: no renderer emits them any more (the `══●══` wire rows
+			// went with the graphical map). Kept so an old MapRow cannot crash.
+			return span.text === "⇄" ? [ANSI.bold, fg(CURRENT_ROLES.accentSoft)] : [ANSI.bold, fg(CURRENT_ROLES.accent)];
 		case "peer":
-			return [ANSI.bold, fg(110)];
+			// `⇄ <peer>` — steady (R4): the marker never flickers.
+			return [ANSI.bold, fg(CURRENT_ROLES.accent)];
 		case "task":
-			return [fg(243), ANSI.italic];
+			return [fg(CURRENT_ROLES.textDim), ANSI.italic];
+		case "more":
+			// The `… N more agents` overflow row: a hint, not an agent.
+			return [fg(CURRENT_ROLES.muted), ANSI.italic];
 		case "sep":
 		case "pad":
 		default:
@@ -1773,12 +1899,15 @@ function mapSpanCodes(span: MapSpan, selected: boolean, tick = 0): string[] {
 }
 
 /**
- * Colour one `MapRow`. Selection highlights the whole row (bg 236) and marks it
- * with a `▸ ` in place of the leading two-column pad; talking rows get bg 235.
+ * Colour one `MapRow`. Selection highlights the whole row with the theme's
+ * `selectionBg` (midnight: 236) and marks it with a `▸ ` in place of the leading
+ * two-column pad; talking rows get the derived `talkingBg()` (one step darker —
+ * midnight: 235). Both are read from `CURRENT_ROLES` so the row band follows
+ * the active theme, like the span foregrounds `mapSpanCodes` paints.
  */
 function mapRowLine(row: MapRow, w: number, tick = 0): string {
 	const selected = row?.selected === true;
-	const base = selected ? bg(236) : row?.talking ? bg(235) : "";
+	const base = selected ? bg(CURRENT_ROLES.selectionBg) : row?.talking ? bg(talkingBg()) : "";
 	const spans = Array.isArray(row?.spans) ? row.spans : [];
 	const segs: Seg[] = [];
 	for (const span of spans) {
@@ -1952,33 +2081,18 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 					links,
 					agents,
 				};
-				// PRIMARY: the radial round-table canvas (a closed ring with a robot icon
-				// per agent, TO outside it, dotted paths for the talking pairs). Falls
-				// back to the row/tree map when the pane is too small for the ring, when
-				// there are more agents than the ring has slots, or if it throws.
-				let body: string[] = [];
+				// The ONLY map renderer: a plain-CLI, top-down family tree
+				// (`├─ `/`└─ ` connectors, one agent per row, TO on the first row).
+				// `renderFamilyTree` is pure layout; `mapRowLine` colours the row.
+				const body: string[] = [];
+				let rows: MapRow[] = [];
 				try {
-					const round = renderRoundMap(mapOpts);
-					if (round && round.fallback !== true && Array.isArray(round.lines) && round.lines.length > 0) {
-						const zones = roundZones(Array.isArray(round.nodes) ? round.nodes : []);
-						const canvas = round.lines.slice(0, contentH);
-						for (let i = 0; i < canvas.length; i++) {
-							body.push(colourRoundLine(canvas[i]!, i, zones, w, tick));
-						}
-					}
+					rows = renderFamilyTree(mapOpts);
 				} catch {
-					body = [];
+					rows = [];
 				}
-				if (body.length === 0) {
-					let rows: MapRow[] = [];
-					try {
-						rows = renderAgentMap(mapOpts);
-					} catch {
-						rows = [];
-					}
-					const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
-					for (const row of shown) body.push(mapRowLine(row, w, tick));
-				}
+				const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
+				for (const row of shown) body.push(mapRowLine(row, w, tick));
 				for (let i = 0; i < contentH; i++) mapOut.push(body[i] ?? fitLine("", w));
 			}
 		}
@@ -2019,7 +2133,7 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 // ---------------------------------------------------------------------------
 
 function renderRule(W: number): string {
-	return fitLine(paint("─".repeat(W), [fg(238)]), W);
+	return fitLine(paint("─".repeat(W), [fg(CURRENT_ROLES.rule)]), W);
 }
 
 /**
@@ -2165,8 +2279,14 @@ function utf16IndexOfCodePoint(cps: readonly string[], index: number): number {
  */
 export function renderInputLines(state: ClientState, W: number): string[] {
 	if (W <= 0) return [""];
-	const promptCodes = [ANSI.bold, fg(111)];
-	const cursorCodes = [ANSI.bold, state.connected ? fg(111) : fg(167)];
+	// The prompt chevron is the USER's ink, so it tracks the `user` role alongside
+	// the user's own message rows; the caret turns `error` red when the daemon is
+	// not connected (you cannot send).
+	const promptCodes = [ANSI.bold, fg(CURRENT_ROLES.user)];
+	const cursorCodes = [
+		ANSI.bold,
+		state.connected ? fg(CURRENT_ROLES.user) : fg(CURRENT_ROLES.error),
+	];
 	const prompt = paint("> ", promptCodes);
 	const cursor = paint(INPUT_CURSOR, cursorCodes);
 	if (W === 1) return [fitLine(paint(">", promptCodes), W)];
@@ -2213,11 +2333,11 @@ export function renderInputLines(state: ClientState, W: number): string[] {
 			if (plainWidth(before) + 1 > inputW) before = truncatePlain(before, Math.max(0, inputW - 1), "");
 			const avail = Math.max(0, inputW - plainWidth(before) - 1);
 			if (plainWidth(after) > avail) after = truncatePlain(after, avail, "");
-			if (before) segs.push({ text: before, codes: [fg(255)] });
+			if (before) segs.push({ text: before, codes: [fg(CURRENT_ROLES.textDim)] });
 			segs.push({ text: INPUT_CURSOR, codes: cursorCodes });
-			if (after) segs.push({ text: after, codes: [fg(255)] });
+			if (after) segs.push({ text: after, codes: [fg(CURRENT_ROLES.textDim)] });
 		} else if (row.text) {
-			segs.push({ text: row.text, codes: [fg(255)] });
+			segs.push({ text: row.text, codes: [fg(CURRENT_ROLES.textDim)] });
 		}
 		out.push(fitLine(renderSegs(segs), W));
 	}
@@ -2261,11 +2381,11 @@ function renderAttachmentsLine(state: ClientState, W: number): string | null {
 	else namesStr = truncatePlain(names, namesBudget, "…");
 	const segs: Seg[] = [
 		{ text: " ", codes: [] },
-		{ text: "📎 ", codes: [ANSI.bold, fg(111)] },
-		{ text: head, codes: [ANSI.bold, fg(255)] },
-		{ text: namesStr, codes: [fg(245)] },
+		{ text: "📎 ", codes: [ANSI.bold, fg(CURRENT_ROLES.user)] },
+		{ text: head, codes: [ANSI.bold, fg(CURRENT_ROLES.textDim)] },
+		{ text: namesStr, codes: [fg(idleGrey())] },
 	];
-	if (showTail) segs.push({ text: tail, codes: [fg(240)] });
+	if (showTail) segs.push({ text: tail, codes: [fg(CURRENT_ROLES.faint)] });
 	return fitLine(renderSegs(segs), W);
 }
 
@@ -2280,9 +2400,9 @@ function userImagesLine(images: string[], w: number, showTs: boolean): string {
 	const label = `🖼 ${images.length} image${images.length === 1 ? "" : "s"}: `;
 	const text = truncatePlain(label + images.map(imageName).join(", "), avail, "…");
 	return renderSegs([
-		{ text: BAR, codes: SPEAKER_BAR.user },
+		{ text: BAR, codes: speakerBar("user") },
 		{ text: " ".repeat(indent), codes: [] },
-		{ text, codes: [ANSI.dim, fg(245)] },
+		{ text, codes: [ANSI.dim, fg(idleGrey())] },
 	]);
 }
 
@@ -2337,9 +2457,13 @@ function composeBorder(
 			fillText = "─".repeat(offset) + "┬" + "─".repeat(fillW - offset - 1);
 		}
 	}
-	const fill = fillW > 0 ? paint(fillText, [fg(238)]) : "";
+	const fill = fillW > 0 ? paint(fillText, [fg(CURRENT_ROLES.rule)]) : "";
 	return fitLine(
-		paint(leftCap, [fg(238)]) + left + fill + right + paint(rightCap, [fg(238)]),
+		paint(leftCap, [fg(CURRENT_ROLES.rule)]) +
+			left +
+			fill +
+			right +
+			paint(rightCap, [fg(CURRENT_ROLES.rule)]),
 		W,
 	);
 }
@@ -2352,14 +2476,14 @@ function composeBorder(
  */
 function renderPromptTop(W: number, splitCol?: number): string {
 	if (W <= 1) return fitLine("─", W);
-	if (W === 2) return fitLine(paint("├┤", [fg(238)]), W);
+	if (W === 2) return fitLine(paint("├┤", [fg(CURRENT_ROLES.rule)]), W);
 	const inner = Math.max(0, W - 2);
 	let fill = "─".repeat(inner);
 	if (typeof splitCol === "number" && splitCol >= 1 && splitCol <= inner) {
 		const offset = splitCol - 1;
 		fill = "─".repeat(offset) + "┴" + "─".repeat(inner - offset - 1);
 	}
-	return fitLine(paint("├" + fill + "┤", [fg(238)]), W);
+	return fitLine(paint("├" + fill + "┤", [fg(CURRENT_ROLES.rule)]), W);
 }
 
 /** Split geometry shared by the frame body and its pane-divider connectors. */
@@ -2381,20 +2505,23 @@ function paneSplit(W: number, boxedPrompt: boolean): {
 /** Wrap a width-(W-2) body row between the outer frame's side rails. */
 function frameBodyRow(line: string, W: number): string {
 	if (W <= 2) return fitLine(line, W);
-	const rail = paint("│", [fg(238)]);
+	const rail = paint("│", [fg(CURRENT_ROLES.rule)]);
 	return fitLine(rail + line + rail, W);
 }
 
 /** Wrap a width-(W-4) dialog row inside the outer frame with one-cell inset. */
 function frameInsetRow(line: string, W: number): string {
 	if (W <= 4) return fitLine(line, W);
-	return fitLine(paint("│ ", [fg(238)]) + line + paint(" │", [fg(238)]), W);
+	return fitLine(
+		paint("│ ", [fg(CURRENT_ROLES.rule)]) + line + paint(" │", [fg(CURRENT_ROLES.rule)]),
+		W,
+	);
 }
 
 /** Frame already-width-exact input rows inside the prompt bar's side borders. */
 function frameInputLines(lines: string[], W: number): string[] {
-	const left = paint("│ ", [fg(238)]);
-	const right = paint(" │", [fg(238)]);
+	const left = paint("│ ", [fg(CURRENT_ROLES.rule)]);
+	const right = paint(" │", [fg(CURRENT_ROLES.rule)]);
 	return lines.map((line) => fitLine(left + line + right, W));
 }
 
@@ -2408,21 +2535,39 @@ function renderFooter(state: ClientState, W: number, boxed = false): string {
 	const badge = modelBadgeText(state.modelInfo);
 	// Colored bottom-border row for banners / disconnected state: the whole row
 	// keeps the alert background and the closing corner sits at column W.
-	const alertBorder = (leftSegs: Seg[], base: string): string => {
-		const code = [ANSI.bold, fg(231)];
+	const alertBorder = (leftSegs: Seg[], base: string, band: number): string => {
+		// The closing corner sits ON the derived band, so its ink must be derived
+		// from that band too (bandInk), not read from the raw selectionFg role:
+		// daylight's near-black selectionFg on the dark error band is 1.33:1.
+		// The `─` fill below stays the theme's `rule` role on purpose — it is a
+		// box-drawing divider, not text, and repainting it would change the
+		// midnight default (rule 238 on band 95 = 1.78).
+		const code = [ANSI.bold, fg(bandInk(band))];
 		const left = renderSegs(leftSegs, base);
 		const right = renderSegs([{ text: "─╯", codes: code }], base);
 		const fillW = Math.max(0, W - strWidth(left) - strWidth(right));
-		const fill = fillW > 0 ? renderSegs([{ text: "─".repeat(fillW), codes: [fg(238)] }], base) : "";
+		// RULED (TO): the fill stays the theme's `rule` role — box-drawing
+		// chrome, not text, so the 3.0 bold-text floor does not apply, and
+		// routing it through readableOn would repaint midnight (238 -> 231).
+		const fill =
+			fillW > 0
+				? renderSegs([{ text: "─".repeat(fillW), codes: [fg(CURRENT_ROLES.rule)] }], base)
+				: "";
 		return fitLine(left + fill + right, W);
 	};
 	// Banner takes over the footer line when present (colored by level).
 	if (state.banner) {
 		const isErr = state.banner.level === "error";
-		const base = isErr ? bg(95) : bg(237);
+		// Bands are derived from the theme's error / selectionBg roles
+		// (errorPanelBg / infoPanelBg) — no banner-background role exists.
+		const baseIdx = isErr ? errorPanelBg() : infoPanelBg();
+		const base = bg(baseIdx);
 		const icon = isErr ? "✕" : "●";
 		const text = oneLine(clean(state.banner.text ?? ""), Math.max(1, W - (boxed ? 4 : 4)));
-		const code = [ANSI.bold, fg(231)];
+		// Ink is derived from measured contrast against the band (bandInk), not
+		// hard-wired to selectionFg: daylight's near-black selectionFg is
+		// invisible on these dark bands.
+		const code = [ANSI.bold, fg(bandInk(baseIdx))];
 		if (boxed) {
 			const alertText = oneLine(clean(state.banner.text ?? ""), Math.max(1, W - 13));
 			return alertBorder(
@@ -2434,6 +2579,7 @@ function renderFooter(state: ClientState, W: number, boxed = false): string {
 					{ text: " ", codes: [] },
 				],
 				base,
+				baseIdx,
 			);
 		}
 		const segs: Seg[] = [
@@ -2446,27 +2592,34 @@ function renderFooter(state: ClientState, W: number, boxed = false): string {
 	}
 
 	if (!state.connected) {
-		const base = bg(95);
+		const discIdx = errorPanelBg();
+		const base = bg(discIdx);
+		const discCode = [ANSI.bold, fg(bandInk(discIdx))];
+		const discTail = [fg(readableOn(CURRENT_ROLES.text, discIdx))];
 		if (boxed) {
 			const tailRoom = Math.max(0, W - 21);
 			const tailText =
 				tailRoom > 0 ? truncatePlain("· daemon unreachable — waiting for reconnect", tailRoom) : "";
 			return alertBorder(
 				[
-					{ text: "╰─ ", codes: [ANSI.bold, fg(231)] },
-					{ text: "○", codes: [ANSI.bold, fg(231)] },
-					{ text: " DISCONNECTED ", codes: [ANSI.bold, fg(231)] },
-					{ text: tailText, codes: [fg(252)] },
+					{ text: "╰─ ", codes: discCode },
+					{ text: "○", codes: discCode },
+					{ text: " DISCONNECTED ", codes: discCode },
+					{ text: tailText, codes: discTail },
 					{ text: tailText ? " " : "", codes: [] },
 				],
 				base,
+				discIdx,
 			);
 		}
 		const segs: Seg[] = [
 			{ text: " ", codes: [] },
-			{ text: "○", codes: [ANSI.bold, fg(231)] },
-			{ text: " DISCONNECTED ", codes: [ANSI.bold, fg(231)] },
-			{ text: "· daemon unreachable — waiting for reconnect ", codes: [fg(252)] },
+			{ text: "○", codes: discCode },
+			{ text: " DISCONNECTED ", codes: discCode },
+			{
+				text: "· daemon unreachable — waiting for reconnect ",
+				codes: discTail,
+			},
 		];
 		return fitLine(renderSegs(segs, base), W);
 	}
@@ -2475,16 +2628,19 @@ function renderFooter(state: ClientState, W: number, boxed = false): string {
 	// target and the active model badge. Scroll keys, quit and the rest live in
 	// /help and HELP_TEXT.
 	const hints: Seg[] = [
-		{ text: "Tab", codes: [ANSI.bold, fg(250)] },
-		{ text: " switch", codes: [fg(242)] },
-		{ text: " · ", codes: [fg(242)] },
-		{ text: "^T", codes: [ANSI.bold, fg(250)] },
-		{ text: " details", codes: [fg(242)] },
-		{ text: " · ", codes: [fg(242)] },
-		{ text: "/help", codes: [ANSI.bold, fg(250)] },
+		{ text: "Tab", codes: [ANSI.bold, fg(hintKeyGrey())] },
+		{ text: " switch", codes: [fg(hintGrey())] },
+		{ text: " · ", codes: [fg(hintGrey())] },
+		{ text: "^T", codes: [ANSI.bold, fg(hintKeyGrey())] },
+		{ text: " details", codes: [fg(hintGrey())] },
+		{ text: " · ", codes: [fg(hintGrey())] },
+		{ text: "/help", codes: [ANSI.bold, fg(hintKeyGrey())] },
 	];
-	const rightSegs: Seg[] = [{ text: " send → TO", codes: [ANSI.bold, fg(108)] }];
-	if (badge) rightSegs.push({ text: ` · ${badge}`, codes: [ANSI.bold, fg(110)] });
+	const rightSegs: Seg[] = [
+		{ text: " send → TO", codes: [ANSI.bold, fg(CURRENT_ROLES.ok)] },
+	];
+	if (badge)
+		rightSegs.push({ text: ` · ${badge}`, codes: [ANSI.bold, fg(CURRENT_ROLES.brand)] });
 
 	if (!boxed) {
 		const left = renderSegs([{ text: " ", codes: [] }, ...hints, { text: " ", codes: [] }]);
@@ -2492,144 +2648,107 @@ function renderFooter(state: ClientState, W: number, boxed = false): string {
 		return fitLine(twoSides(left, right, W, false), W);
 	}
 	const leftSegs: Seg[] = [
-		{ text: "─ ", codes: [fg(238)] },
+		{ text: "─ ", codes: [fg(CURRENT_ROLES.rule)] },
 		...hints,
 		{ text: " ", codes: [] },
 	];
 	const borderRight: Seg[] = [
 		...rightSegs,
 		{ text: " ", codes: [] },
-		{ text: "─", codes: [fg(238)] },
+		{ text: "─", codes: [fg(CURRENT_ROLES.rule)] },
 	];
 	return composeBorder(leftSegs, borderRight, W, "╰", "╯");
 }
 
 // ---------------------------------------------------------------------------
-// Slash-command palette (autocomplete while typing `/…`)
+// Overlay dialogs — every one of them draws through the shared menu renderer
 // ---------------------------------------------------------------------------
+//
+// `/` (command palette), `/models`, `/theme` and `/sessions` are all instances of
+// ONE dialog: the rounded `renderMenu` frame from src/menu.ts (title + optional
+// search slot in the top border, `▸` selection gutter with a full-width
+// highlight, an optional `●` active marker, hint + `N/M` counter in the bottom
+// border). Keeping the chrome there means a change to the dialog grammar lands
+// in every overlay at once, and the dialogs follow `/theme` for free.
 
-function fullWidthLine(segs: Seg[], base: string, W: number): string {
-	if (W <= 0) return "";
-	const rendered = renderSegs(segs, base);
-	const w = strWidth(rendered);
-	const padded = w < W ? rendered + " ".repeat(W - w) + RESET : rendered;
-	return fitLine(padded, W);
+/**
+ * Role bag for the shared dialog renderer.
+ *
+ * The active theme supplies every role the dialog has an element for — border
+ * `rule`, title/counter `accent`, `selectionBg`/`selectionFg` on the selected
+ * row, `ok` for the `●` active dot, `muted`/`faint`/`textDim` for the quiet
+ * text — so `/theme` recolours every overlay.
+ *
+ * The five `…Fg` PINS cover the greys `ThemeRoles` has no role for (the hint
+ * line, the `▸ ` gutter, the two-part `provider/model` head). Menu Kit added
+ * them for exactly this case: with them the midnight theme renders the dialog
+ * byte-for-byte like the bespoke pickers it replaces, so a user who never runs
+ * `/theme` sees no change at all.
+ */
+function dialogRoles(state: ClientState): MenuRoles {
+	return {
+		...stateRoles(state),
+		hintFg: 242,
+		selectedHintFg: 252,
+		gutterAccentFg: 111,
+		labelAccentFg: 242,
+		labelAccentSelectedFg: 245,
+	};
 }
 
+/** The dialog's bottom-border hint, with the compact fallback on narrow panes. */
+function dialogHint(W: number, wide: string): string {
+	return W >= 72 ? wide : "↑↓ · Enter · Esc";
+}
+
+/**
+ * Slash-command palette (autocomplete while typing `/…`):
+ *
+ *   ╭─ ◆ COMMANDS ──────────────────────────╮
+ *   │ ▸ /maxagents [N]  Show or set the …   │
+ *   ╰─ ↑/↓ select · Tab complete · Enter … N/M ─╯
+ *
+ * Not searchable (the composer IS the query), so the top border carries no
+ * search slot — `searchable: false` reproduces the legacy border exactly.
+ */
 function renderCommandPalette(state: ClientState, W: number, rows: number): string[] {
 	if (W <= 0 || rows <= 0) return [];
 	const pal = state.palette;
 	const items = Array.isArray(pal?.items) ? pal!.items : [];
-	const selected = items.length ? Math.max(0, Math.min(items.length - 1, Math.floor(pal?.selected ?? 0))) : 0;
-	const countText = items.length ? `${selected + 1}/${items.length}` : "0";
-	const out: string[] = [];
-
-	// Softer bordered dialog matching the model picker and the prompt bar:
-	//   ╭─ ◆ COMMANDS ───────────────────────────╮
-	//   │ ▸ /maxagents [N]  Show or set …        │
-	//   ╰─ ↑/↓ select · Tab complete · Enter …  N/M ─╯
-	const titleSegs: Seg[] = [
-		{ text: "─ ", codes: [fg(238)] },
-		{ text: "◆", codes: [ANSI.bold, fg(110)] },
-		{ text: " COMMANDS ", codes: [ANSI.bold, fg(110)] },
-	];
-	out.push(composeBorder(titleSegs, [], W, "╭", "╮"));
-
-	const itemRows = Math.max(1, rows - 2);
-	if (items.length === 0) {
-		out.push(
-			boxContentRow(
-				[{ text: "  No matching commands — press Esc to clear", codes: [fg(242), ANSI.italic] }],
-				"",
-				W,
-			),
-		);
-		for (let i = 1; i < itemRows; i++) out.push(boxContentRow([], "", W));
-	} else {
-		const start =
-			items.length <= itemRows
-				? 0
-				: Math.max(0, Math.min(items.length - itemRows, selected - Math.floor(itemRows / 2)));
-		const end = Math.min(items.length, start + itemRows);
-		const contentW = Math.max(0, W - 6);
-		const usageW = Math.min(28, Math.max(12, Math.floor(contentW * 0.27)));
-		const descW = contentW - usageW - 2;
-		for (let i = start; i < end; i++) {
-			const item = items[i]!;
-			const isSel = i === selected;
-			const base = isSel ? bg(236) : "";
-			const usageText = truncatePlain(clean(item.usage ?? `/${item.name}`), usageW);
-			const segs: Seg[] = [
-				{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 111 : 240)] },
-				{ text: usageText, codes: [ANSI.bold, fg(isSel ? 231 : 110)] },
-			];
-			if (descW >= 8) {
-				const descText = truncatePlain(clean(item.description ?? ""), descW);
-				segs.push({ text: "  ", codes: [] });
-				segs.push({ text: descText, codes: [isSel ? fg(252) : fg(244)] });
-			}
-			out.push(boxContentRow(segs, base, W));
-		}
-		for (let k = end - start; k < itemRows; k++) out.push(boxContentRow([], "", W));
-	}
-
-	const hintSegs: Seg[] = [
-		{ text: "─ ", codes: [fg(238)] },
-		{ text: "↑/↓ select · Tab complete · Enter run · Esc close ", codes: [fg(242)] },
-	];
-	const countSegs: Seg[] = [
-		{ text: ` ${countText} `, codes: [ANSI.bold, fg(110)] },
-		{ text: "─", codes: [fg(238)] },
-	];
-	out.push(composeBorder(hintSegs, countSegs, W, "╰", "╯"));
-	return out.slice(0, rows);
-}
-
-// ---------------------------------------------------------------------------
-// OpenCode-style model picker dialog
-// ---------------------------------------------------------------------------
-
-/** One row inside the picker dialog's side borders, padded to exact width W. */
-function boxContentRow(segs: Seg[], base: string, W: number): string {
-	const innerW = Math.max(0, W - 4);
-	let used = 0;
-	const fitted: Seg[] = [];
-	for (const s of segs) {
-		const text = String(s?.text ?? "");
-		if (!text) continue;
-		const sw = plainWidth(text);
-		if (used + sw <= innerW) {
-			fitted.push({ text, codes: Array.isArray(s.codes) ? s.codes : [] });
-			used += sw;
-			continue;
-		}
-		const room = innerW - used;
-		if (room > 0) {
-			const t = truncatePlain(text, room);
-			fitted.push({ text: t, codes: Array.isArray(s.codes) ? s.codes : [] });
-			used += plainWidth(t);
-		}
-		break;
-	}
-	const pad = " ".repeat(Math.max(0, innerW - used));
-	return fullWidthLine(
-		[
-			{ text: "│ ", codes: [fg(238)] },
-			...fitted,
-			{ text: pad + " ", codes: [] },
-			{ text: "│", codes: [fg(238)] },
-		],
-		base,
+	// Two-column layout: the usage column keeps a fixed share of the dialog and
+	// the description gets the rest. `renderMenu` lets a long hint squeeze the
+	// label, so the description is pre-truncated to the column it may occupy —
+	// that keeps `/model [id|auto]` readable instead of collapsing to `/model …`.
+	const contentW = Math.max(0, W - 6);
+	const widestLabel = items.reduce(
+		(a, it) => Math.max(a, plainWidth(it.usage ?? `/${it.name}`)),
+		0,
+	);
+	const usageW = Math.min(28, Math.max(12, Math.floor(contentW * 0.27), widestLabel));
+	const descW = contentW - usageW - 2;
+	return renderMenu(
+		{
+			title: "◆ COMMANDS",
+			items: items.map((it) => ({
+				id: it.name,
+				label: it.usage ?? `/${it.name}`,
+				hint: descW >= 8 ? truncatePlain(it.description ?? "", descW) : "",
+			})),
+			selected: Math.floor(pal?.selected ?? 0),
+			searchable: false,
+			hint: "↑/↓ select · Tab complete · Enter run · Esc close",
+			emptyText: "No matching commands — press Esc to clear",
+			roles: dialogRoles(state),
+		},
 		W,
+		rows,
 	);
 }
 
 /**
- * The searchable model dialog (inspired by OpenCode's model picker): a rounded
- * panel above the prompt bar with a title/search border, one row per
- * provider/model (`provider/model` with the active one marked `● … active`),
- * a windowed selection with full-width highlight, and a bottom hint border with
- * the visible position count. Exactly `rows` lines, every line W columns.
+ * The searchable model dialog (`/models`, inspired by OpenCode's picker): one
+ * row per `provider/model` with the active pair marked `● … active`, windowed
+ * around the selection, with the query echoed in the top border.
  */
 function renderModelPicker(state: ClientState, W: number, rows: number): string[] {
 	const picker = state.modelPicker;
@@ -2637,78 +2756,109 @@ function renderModelPicker(state: ClientState, W: number, rows: number): string[
 	const visible = visibleModelItems(picker);
 	const selected = clampModelPickerSelection(picker);
 	const query = oneLine(clean(picker.query ?? ""), 40).trim();
-	const out: string[] = [];
+	return renderMenu(
+		{
+			title: "Select model",
+			items: visible.map((it) => ({
+				id: `${it.provider}/${it.model}`,
+				label: `${it.provider}/${it.model}`,
+				labelAccent: it.provider,
+				hint: it.active ? "active" : (it.source ?? ""),
+				active: it.active === true,
+			})),
+			selected,
+			query,
+			hint: dialogHint(W, "↑↓ select · Enter switch · type to search · Esc close"),
+			emptyText: query ? `no models match "${query}"` : "no models available",
+			roles: dialogRoles(state),
+		},
+		W,
+		rows,
+	);
+}
 
-	const titleSegs: Seg[] = [
-		{ text: "─ ", codes: [fg(238)] },
-		{ text: "Select model", codes: [ANSI.bold, fg(110)] },
-		{ text: " ", codes: [] },
-	];
-	const searchSegs: Seg[] = [
-		{ text: query ? ` search: ${query} ` : " search… ", codes: [query ? fg(255) : fg(240)] },
-		{ text: "─", codes: [fg(238)] },
-	];
-	const titleW = titleSegs.reduce((a, s) => a + plainWidth(s.text), 0);
-	const searchW = searchSegs.reduce((a, s) => a + plainWidth(s.text), 0);
-	// On narrow panes keep the full "Select model" title and drop the search hint
-	// rather than truncating the title.
-	out.push(composeBorder(titleSegs, titleW + searchW + 1 <= W - 2 ? searchSegs : [], W, "╭", "╮"));
+/**
+ * Rows visible under the /theme dialog's query: every whitespace-separated term
+ * must appear in the row's `id`, `name` or `description` (case-insensitive).
+ * Mirrors `visibleThemeItems` in src/tui.ts — duplicated here (5 lines) rather
+ * than imported, because src/tui.ts imports `renderFrame` from this module and
+ * importing back would create a runtime cycle.
+ */
+function visibleThemeRows(picker: ThemePickerState): ThemePickerItem[] {
+	const items = Array.isArray(picker?.items) ? picker.items : [];
+	const text = String(picker?.query ?? "").trim().toLowerCase();
+	if (!text) return items.slice();
+	const terms = text.split(/\s+/).filter(Boolean);
+	return items.filter((it) => {
+		if (!it || typeof it !== "object") return false;
+		const hay = `${it.id} ${it.name ?? ""} ${it.description ?? ""}`.toLowerCase();
+		return terms.every((t) => hay.includes(t));
+	});
+}
 
-	const itemRows = Math.max(1, rows - 2);
-	if (visible.length === 0) {
-		out.push(
-			boxContentRow(
-				[
-					{
-						text: query ? `  no models match "${query}"` : "  no models available",
-						codes: [fg(244), ANSI.italic],
-					},
-				],
-				"",
-				W,
-			),
-		);
-		for (let i = 1; i < itemRows; i++) out.push(boxContentRow([], "", W));
-	} else {
-		const start = Math.max(
-			0,
-			Math.min(Math.max(0, visible.length - itemRows), selected - Math.floor(itemRows / 2)),
-		);
-		const shown = visible.slice(start, start + itemRows);
-		const providerCap = Math.max(4, Math.min(18, Math.floor(W / 4)));
-		for (let k = 0; k < shown.length; k++) {
-			const item = shown[k]!;
-			const isSel = start + k === selected;
-			const base = isSel ? bg(236) : "";
-			const providerTxt = truncatePlain(clean(item.provider), providerCap);
-			const segs: Seg[] = [
-				{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 111 : 240)] },
-				{ text: item.active ? "● " : "  ", codes: [ANSI.bold, fg(item.active ? 108 : 240)] },
-				{ text: providerTxt, codes: [fg(isSel ? 245 : 242)] },
-				{ text: "/", codes: [fg(240)] },
-				{ text: clean(item.model), codes: [ANSI.bold, fg(isSel ? 231 : 255)] },
-			];
-			if (item.active) segs.push({ text: "  active", codes: [fg(108)] });
-			else if (item.source) segs.push({ text: `  ${item.source}`, codes: [fg(240)] });
-			out.push(boxContentRow(segs, base, W));
-		}
-		for (let k = shown.length; k < itemRows; k++) out.push(boxContentRow([], "", W));
-	}
+/**
+ * The `/theme` picker: one row per theme in registry order, the live theme
+ * marked `●`, filterable by typing (`dark`, `night`, `cy`, …).
+ */
+function renderThemePicker(state: ClientState, W: number, rows: number): string[] {
+	const picker = state.themePicker;
+	if (!picker || rows <= 0 || W <= 0) return [];
+	const visible = visibleThemeRows(picker);
+	const selected = visible.length
+		? Math.max(0, Math.min(visible.length - 1, Math.trunc(Number(picker.selected) || 0)))
+		: 0;
+	const query = oneLine(clean(picker.query ?? ""), 40).trim();
+	return renderMenu(
+		{
+			title: "Select theme",
+			items: visible.map((t) => ({
+				id: t.id,
+				label: String(t.name ?? "").trim() || t.id,
+				hint: t.description ?? "",
+				active: t.active === true,
+			})),
+			selected,
+			query,
+			hint: dialogHint(W, "↑↓ select · Enter apply · type to search · Esc close"),
+			emptyText: query ? `no themes match "${query}"` : "no themes available",
+			roles: dialogRoles(state),
+		},
+		W,
+		rows,
+	);
+}
 
-	const total = visible.length;
-	const pos = total ? `${selected + 1}/${total}` : "0/0";
-	const hintText =
-		W >= 72 ? "↑↓ select · Enter switch · type to search · Esc close" : "↑↓ · Enter · Esc";
-	const hintSegs: Seg[] = [
-		{ text: "─ ", codes: [fg(238)] },
-		{ text: `${hintText} `, codes: [fg(242)] },
-	];
-	const countSegs: Seg[] = [
-		{ text: ` ${pos} `, codes: [ANSI.bold, fg(110)] },
-		{ text: "─", codes: [fg(238)] },
-	];
-	out.push(composeBorder(hintSegs, countSegs, W, "╰", "╯"));
-	return out.slice(0, rows);
+/**
+ * The `/sessions` picker: one row per session, the session this client is
+ * attached to marked `●`. Not searchable — the list is short and Enter/Esc is
+ * the whole interaction.
+ */
+function renderSessionPicker(state: ClientState, W: number, rows: number): string[] {
+	const picker = state.sessionPicker;
+	if (!picker || rows <= 0 || W <= 0) return [];
+	const items = Array.isArray(picker.items) ? picker.items : [];
+	const selected = items.length
+		? Math.max(0, Math.min(items.length - 1, Math.trunc(Number(picker.selected) || 0)))
+		: 0;
+	const liveId = String(state.session?.id ?? "");
+	return renderMenu(
+		{
+			title: "Sessions",
+			items: items.map((s) => {
+				const id = String(s?.id ?? "");
+				const title = String(s?.title ?? "").trim();
+				const label = String(s?.label ?? "").trim();
+				return { id, label: title || label || id, active: liveId !== "" && id === liveId };
+			}),
+			selected,
+			searchable: false,
+			hint: dialogHint(W, "↑↓ select · Enter switch · Esc close"),
+			emptyText: "no sessions",
+			roles: dialogRoles(state),
+		},
+		W,
+		rows,
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -2732,6 +2882,25 @@ function isMapFullscreen(state: ClientState): boolean {
 }
 
 export function renderFrame(state: ClientState, width: number, height: number): string {
+	// Publish the active theme's role bag for the duration of this frame, then
+	// restore the previous one. `stateRoles` never throws (unknown/absent ids
+	// resolve to the default theme), and the `finally` means a throw inside the
+	// renderer cannot leak a palette into the next frame.
+	const prevRoles = CURRENT_ROLES;
+	const prevThemeId = CURRENT_THEME_ID;
+	const theme = stateTheme(state);
+	CURRENT_ROLES = theme.roles;
+	CURRENT_THEME_ID = theme.id;
+	try {
+		return renderFrameWithRoles(state, width, height);
+	} finally {
+		CURRENT_ROLES = prevRoles;
+		CURRENT_THEME_ID = prevThemeId;
+	}
+}
+
+/** The body of `renderFrame`, run with `CURRENT_ROLES` already published. */
+function renderFrameWithRoles(state: ClientState, width: number, height: number): string {
 	const W = Math.max(1, Math.floor(Number.isFinite(width) ? width : 80));
 	const H = Math.max(0, Math.floor(Number.isFinite(height) ? height : 24));
 	if (H <= 0) return "";
@@ -2784,25 +2953,39 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const inputH = Math.max(1, Math.min(inputLines.length, Math.max(1, H - chromeH - attachH - 1)));
 	const shownInput = inputLines.slice(inputLines.length - inputH);
 
-	// Model picker dialog (OpenCode-style) sits directly above the prompt bar,
-	// taking rows out of the body budget; the command palette is closed while it is open.
+	// ---- overlay dialog: exactly ONE per frame, drawn by the shared renderMenu
+	//      dialog and paid for out of the body budget. Precedence matches the
+	//      keyboard focus order in src/tui.ts:
+	//      /models  >  /theme  >  /sessions  >  `/` command palette.
 	let modelPickerH = 0;
-	if (state.modelPicker && H >= 10) {
-		const visibleCount = visibleModelItems(state.modelPicker).length;
-		const wanted = 2 + Math.max(1, Math.min(visibleCount || 1, 8));
-		const maxPick = Math.max(4, Math.min(12, H - chromeH - inputH - attachH - 2));
-		modelPickerH = Math.min(wanted, maxPick);
-	}
-	// Slash-command palette sits directly above the input line, reducing body height.
+	let themePickerH = 0;
+	let sessionPickerH = 0;
 	let paletteH = 0;
-	if (state.palette && !state.modelPicker && H >= 10) {
-		const itemCount = Array.isArray(state.palette.items) ? state.palette.items.length : 0;
-		const wanted = 2 + Math.max(1, itemCount);
-		// Show the whole command list when there is room (up to 12 rows incl. borders); otherwise scroll.
-		const maxPal = Math.max(4, Math.min(12, H - chromeH - inputH - attachH - 2));
-		paletteH = Math.min(wanted, maxPal);
+	if (H >= 10) {
+		// Rows available to a dialog (borders included): never more than 12, and
+		// always leaving the header, one body row, the prompt bar and the footer.
+		const maxDialog = Math.max(4, Math.min(12, H - chromeH - inputH - attachH - 2));
+		if (state.modelPicker) {
+			const visibleCount = visibleModelItems(state.modelPicker).length;
+			modelPickerH = Math.min(2 + Math.max(1, Math.min(visibleCount || 1, 8)), maxDialog);
+		} else if (state.themePicker) {
+			const visibleCount = visibleThemeRows(state.themePicker).length;
+			themePickerH = Math.min(2 + Math.max(1, Math.min(visibleCount || 1, 8)), maxDialog);
+		} else if (state.sessionPicker) {
+			const itemCount = Array.isArray(state.sessionPicker.items)
+				? state.sessionPicker.items.length
+				: 0;
+			sessionPickerH = Math.min(2 + Math.max(1, Math.min(itemCount || 1, 8)), maxDialog);
+		} else if (state.palette) {
+			const itemCount = Array.isArray(state.palette.items) ? state.palette.items.length : 0;
+			// Show the whole command list when there is room; otherwise scroll.
+			paletteH = Math.min(2 + Math.max(1, itemCount), maxDialog);
+		}
 	}
-	const bodyH = Math.max(0, H - chromeH - inputH - paletteH - modelPickerH - attachH);
+	const bodyH = Math.max(
+		0,
+		H - chromeH - inputH - paletteH - modelPickerH - themePickerH - sessionPickerH - attachH,
+	);
 
 	if (fullscreen) {
 		// Ctrl+A: the AGENT MAP takes the entire body — no conversation pane, no
@@ -2827,7 +3010,7 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 		const cols = split ?? paneSplit(W, boxedPrompt);
 		const left = renderConversationPane(state, cols.leftW, bodyH);
 		const right = renderRightPane(state, cols.rightW, bodyH);
-		const divider = paint("│", [fg(238)]);
+		const divider = paint("│", [fg(CURRENT_ROLES.rule)]);
 		for (let i = 0; i < bodyH; i++) {
 			const l = left[i] ?? fitLine("", cols.leftW);
 			const r = right[i] ?? fitLine("", cols.rightW);
@@ -2836,18 +3019,16 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 		}
 	}
 
-	if (paletteH > 0) {
-		const dialogW = boxedPrompt ? Math.max(1, W - 4) : W;
-		for (const l of renderCommandPalette(state, dialogW, paletteH)) {
-			lines.push(boxedPrompt ? frameInsetRow(l, W) : l);
-		}
-	}
-	if (modelPickerH > 0) {
-		const dialogW = boxedPrompt ? Math.max(1, W - 4) : W;
-		for (const l of renderModelPicker(state, dialogW, modelPickerH)) {
-			lines.push(boxedPrompt ? frameInsetRow(l, W) : l);
-		}
-	}
+	// The overlay dialog (at most one, per the precedence above) sits directly
+	// above the prompt bar. `dialogW` keeps one column of frame on each side.
+	const dialogW = boxedPrompt ? Math.max(1, W - 4) : W;
+	const pushDialog = (rows: string[]): void => {
+		for (const l of rows) lines.push(boxedPrompt ? frameInsetRow(l, W) : l);
+	};
+	if (sessionPickerH > 0) pushDialog(renderSessionPicker(state, dialogW, sessionPickerH));
+	if (paletteH > 0) pushDialog(renderCommandPalette(state, dialogW, paletteH));
+	if (themePickerH > 0) pushDialog(renderThemePicker(state, dialogW, themePickerH));
+	if (modelPickerH > 0) pushDialog(renderModelPicker(state, dialogW, modelPickerH));
 	if (attachLine) lines.push(attachLine);
 	lines.push(boxedPrompt ? renderPromptTop(W, splitCol) : renderRule(W));
 	for (const l of shownInput) lines.push(l);
@@ -2855,5 +3036,12 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 
 	// Safety net: guarantees exactly `H` lines and exact widths at every size.
 	while (lines.length < H) lines.push(fitLine("", W));
-	return lines.slice(0, H).join("\n");
+	// "Working" border animation: squares with decaying trails travel the frame
+	// perimeter while work is in flight. A no-op on idle/degenerate frames, so
+	// the frame is byte-identical to the plain render whenever nothing is running.
+	const frame = lines.slice(0, H);
+	return decorateFrameBorder(frame, W, {
+		tick: tickOf(state),
+		active: isWorkingState(state),
+	}).join("\n");
 }
