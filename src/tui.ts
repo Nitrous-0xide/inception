@@ -32,8 +32,15 @@ import {
 	type GraphicsMode,
 	type GraphicsProtocol,
 } from "./graphics";
+import {
+	cancelDictation,
+	dictateIntoInput,
+	isDictationCsiAlias,
+	type DictationStateLike,
+} from "./dictation";
+import { acquireKeepAwake, releaseKeepAwake } from "./keepawake";
 import { renderMapOverlay } from "./mapgfx";
-import { renderFrame } from "./render";
+import { cleanInput, renderFrame } from "./render";
 import type { RpcClient } from "./protocol";
 import { renderTreeRows } from "./tree";
 import { compareSemver, parseSemver } from "./update";
@@ -86,8 +93,8 @@ const MAX_SCROLL = 50_000;
 const WHEEL_STEP_LINES = 3;
 
 export const HELP_TEXT =
-	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version · " +
-	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab";
+	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version /recall /dictate · " +
+	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate";
 
 // ---------------------------------------------------------------------------
 // TUI options / minimal client contracts
@@ -109,6 +116,8 @@ export interface DispatchContext {
 	client: CommandClient;
 	sessionId: string;
 	requestExit?: () => void;
+	/** Ask the interactive loop to repaint after an asynchronous local action. */
+	requestRedraw?: () => void;
 	now?: () => number;
 }
 
@@ -126,8 +135,13 @@ export type Key =
 	| { type: "down" }
 	| { type: "pgup" }
 	| { type: "pgdn" }
+	| { type: "left" }
+	| { type: "right" }
+	| { type: "home" }
+	| { type: "end" }
+	| { type: "delete" }
 	| { type: "esc" }
-	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" | "v" | "n" };
+	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" | "v" | "n" | "g" };
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -146,7 +160,32 @@ function mapCsi(seq: string): Key | null {
 			return { type: "pgup" };
 		case "\x1b[6~":
 			return { type: "pgdn" };
+		// Left / Right move the CARET inside the prompt, never the transcript
+		// (Up / Down keep the scroll) and never the agent selection (Tab).
+		case "\x1b[D":
+		case "\x1bOD":
+			return { type: "left" };
+		case "\x1b[C":
+		case "\x1bOC":
+			return { type: "right" };
+		// Home / End in their CSI, SS3 (application keypad) and rxvt tilde forms.
+		case "\x1b[H":
+		case "\x1bOH":
+		case "\x1b[1~":
+			return { type: "home" };
+		case "\x1b[F":
+		case "\x1bOF":
+		case "\x1b[4~":
+			return { type: "end" };
+		// Delete removes the codepoint AT the caret. Insert (\x1b[2~) and the
+		// modified arrows (\x1b[1;5C) stay unmapped and are dropped.
+		case "\x1b[3~":
+			return { type: "delete" };
 		default:
+			// Ctrl+G in its CSI-u (kitty keyboard protocol) and modifyOtherKeys
+			// forms (see DICTATION_CSI_ALIASES): where the terminal emits them
+			// the dictation key still works even if 0x07 is swallowed.
+			if (isDictationCsiAlias(seq)) return { type: "ctrl", key: "g" };
 			return null;
 	}
 }
@@ -279,6 +318,10 @@ export class KeyParser {
 			} else if (cp === 0x0e) {
 				// Ctrl+N cycles to the next session tab.
 				keys.push({ type: "ctrl", key: "n" });
+			} else if (cp === 0x07) {
+				// Ctrl+G opens one dictation pass (see ./dictation). With
+				// dictation off — the default — the handler is a pure no-op.
+				keys.push({ type: "ctrl", key: "g" });
 			} else if (cp === 0x16) {
 				// Ctrl+V. A real terminal usually delivers a paste as a
 				// bracketed paste (see PASTE_START) and never sends 0x16, but
@@ -930,6 +973,7 @@ export function clearComposer(state: ClientState): boolean {
 	const hadPalette = Boolean(state.palette);
 	const hadImages = pendingAttachments(state).length > 0;
 	state.input = "";
+	state.inputCursor = undefined;
 	state.palette = null;
 	if (hadImages) state.attachments = [];
 	return hadInput || hadPalette || hadImages;
@@ -1254,7 +1298,9 @@ export async function pasteClipboard(
 	if (typeof text === "string" && text.length > 0) {
 		const clean = sanitizePaste(text);
 		if (clean.length > 0) {
-			state.input += clean;
+			// Text from the clipboard lands AT the caret, exactly like a bracketed
+			// paste or a keystroke; the caret ends up after it.
+			insertIntoInput(state, clean);
 			syncCommandPalette(state);
 			// No banner: the text landing in the composer is its own feedback,
 			// exactly like a bracketed paste that carries no image.
@@ -1860,6 +1906,48 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 			return true;
 		}
 
+		case "recall": {
+			// R6: /recall <query> searches the session's lossless-RAG archive over
+			// the daemon (`rag.search`). The reply carries the same formatted text
+			// the `recall` tool sees; the banner shows the summary line.
+			if (!arg) {
+				setBanner(state, "error", "Usage: /recall <query>", now());
+				return true;
+			}
+			try {
+				const res: any = await client.call("rag.search", { sessionId, query: arg });
+				if (res && typeof res === "object" && (res.ok === false || res.error)) {
+					setBanner(state, "error", `recall: ${res.error ?? "failed"}`, now());
+					return true;
+				}
+				let text: string = typeof res?.text === "string" ? String(res.text) : "";
+				if (!text) {
+					const hits = Array.isArray(res?.hits) ? res.hits.length : 0;
+					const total = finiteOr(res?.total, 0);
+					text = `recall: ${hits} of ${total} archived chunk${total === 1 ? "" : "s"} for "${arg}"`;
+				}
+				const oneLineText = text
+					.split(/\r?\n/)
+					.map((l) => l.trim())
+					.filter(Boolean)
+					.join(" · ");
+				setBanner(state, "info", oneLineText.slice(0, 600), now());
+			} catch (err) {
+				if (!warnStaleDaemonRpc(state, "recall", "rag.search", err, now())) {
+					setBanner(state, "error", `recall: ${errorMessage(err)}`, now());
+				}
+			}
+			return true;
+		}
+
+		case "dictate": {
+			// R7: /dictate is the slash-command twin of Ctrl+G. It opens the same
+			// single listen window; the transcript lands at the caret. With
+			// dictation off (the default) launchDictation is a pure no-op.
+			launchDictation(ctx, { onDone: () => ctx.requestRedraw?.() });
+			return true;
+		}
+
 		case "quit":
 		case "exit": {
 			ctx.requestExit?.();
@@ -1879,6 +1967,7 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	const state = ctx.state;
 	const text = raw.replace(/\r\n?/g, "\n").trim();
 	state.input = "";
+	state.inputCursor = undefined;
 	state.palette = null;
 	// Images queued with /image ride along with the next prompt, and an
 	// image-only prompt (no text) is allowed — so send when either is present.
@@ -1947,10 +2036,130 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 // Terminal loop
 // ---------------------------------------------------------------------------
 
-function dropLastCodePoint(s: string): string {
-	const chars = Array.from(s);
-	chars.pop();
-	return chars.join("");
+/**
+ * The prompt input in the form the CARET is indexed against: render.ts's
+ * `cleanInput` — ANSI stripped, control chars dropped, `\t` expanded to two
+ * spaces. `state.input` is normalised through it before every edit, so the
+ * index can never drift against the string the renderer actually wraps.
+ */
+function caretChars(state: ClientState): string[] {
+	return Array.from(cleanInput(state.input ?? ""));
+}
+
+/**
+ * Where the caret really is: a CODEPOINT index into the cleaned input, clamped
+ * to `[0, len]`. `inputCursor === undefined` means "at the end", so any state
+ * that never touched the field reports `len` — the old append-only behaviour.
+ */
+export function inputCaretIndex(state: ClientState): number {
+	const len = caretChars(state).length;
+	const raw = state.inputCursor;
+	if (typeof raw !== "number" || !Number.isFinite(raw)) return len;
+	return Math.min(Math.max(0, Math.floor(raw)), len);
+}
+
+/**
+ * Store the caret. A caret AT the end is stored as `undefined` so "typed up to
+ * the end" and "never moved" are the same state (and every fixture that omits
+ * the field renders exactly as before). Returns true when it moved.
+ */
+function writeCaret(state: ClientState, index: number, len: number): boolean {
+	const clamped = Math.min(Math.max(0, Math.floor(index)), len);
+	const next = clamped >= len ? undefined : clamped;
+	if (state.inputCursor === next) return false;
+	state.inputCursor = next;
+	return true;
+}
+
+/** Put the caret at an absolute CODEPOINT index (clamped). Home passes 0. */
+export function setInputCaret(state: ClientState, index: number): boolean {
+	return writeCaret(state, index, caretChars(state).length);
+}
+
+/** Move the caret by `delta` codepoints: Left = -1, Right = +1. */
+export function moveInputCaret(state: ClientState, delta: number): boolean {
+	return writeCaret(state, inputCaretIndex(state) + delta, caretChars(state).length);
+}
+
+/**
+ * Insert `text` AT the caret, advance the caret past it and resync the slash
+ * palette. The ONE "put text into the prompt" entry point: a typed chunk, a
+ * bracketed paste, clipboard text and dictation all go through it. Returns
+ * false when there was nothing to insert.
+ */
+export function insertIntoInput(state: ClientState, text: string): boolean {
+	if (!text) return false;
+	const chars = caretChars(state);
+	const at = inputCaretIndex(state);
+	const insert = Array.from(text);
+	chars.splice(at, 0, ...insert);
+	state.input = chars.join("");
+	writeCaret(state, at + insert.length, chars.length);
+	syncCommandPalette(state);
+	return true;
+}
+
+/** Backspace: delete the codepoint BEFORE the caret and step back. */
+export function backspaceInput(state: ClientState): boolean {
+	const chars = caretChars(state);
+	const at = inputCaretIndex(state);
+	if (at <= 0 || chars.length === 0) return false;
+	chars.splice(at - 1, 1);
+	state.input = chars.join("");
+	writeCaret(state, at - 1, chars.length);
+	syncCommandPalette(state);
+	return true;
+}
+
+/** Delete: remove the codepoint AT the caret; the caret itself stays put. */
+export function deleteInputAtCaret(state: ClientState): boolean {
+	const chars = caretChars(state);
+	const at = inputCaretIndex(state);
+	if (at >= chars.length) return false;
+	chars.splice(at, 1);
+	state.input = chars.join("");
+	writeCaret(state, at, chars.length);
+	syncCommandPalette(state);
+	return true;
+}
+
+/**
+ * Start one dictation pass for the interactive TUI (the Ctrl+G key and the
+ * `/dictate` slash command share this). With dictation disabled (the default)
+ * `dictateIntoInput` returns before touching the state, so this is a no-op and
+ * returns false. When a listen window opens it returns true and the caller
+ * repaints once the transcript has landed (or an error banner is set).
+ */
+export function launchDictation(
+	ctx: DispatchContext,
+	opts: { isExiting?: () => boolean; onDone?: () => void } = {},
+): boolean {
+	const state = ctx.state;
+	const host = state as ClientState & DictationStateLike;
+	if (host.dictating) return false;
+	const now = () => (ctx.now ? ctx.now() : Date.now());
+	void dictateIntoInput(host, {
+		setBanner: (level, text) => setBanner(state, level, text, now()),
+		clearBanner: () => {
+			state.banner = null;
+		},
+		insert: (text) => {
+			insertIntoInput(state, text);
+		},
+		isExiting: opts.isExiting,
+		done: () => {
+			host.dictating = false;
+			try {
+				opts.onDone?.();
+			} catch {
+				// a repaint failure must not surface from the listener callback
+			}
+		},
+	});
+	// dictateIntoInput sets `dictating` synchronously before its first await when
+	// the kill switch is on; reading it back through a cast keeps TS from
+	// assuming the earlier `if (host.dictating)` guard still narrows it to false.
+	return Boolean((state as unknown as { dictating?: boolean }).dictating);
 }
 
 /** Sanitize bracketed-paste text for the single-line input. */
@@ -2353,6 +2562,9 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 	// powershell.exe and takes ~0.5-1.3s, so a double tap must not attach the
 	// same image twice or interleave two `reading the clipboard…` banners.
 	let pasting = false;
+	// Dictation (Ctrl+G) state rides on the client state: `dictating` is true
+	// while a listen window is open, and Esc cancels it before anything else.
+	const dictState = state as ClientState & DictationStateLike;
 	// Double-Esc detector state (see escInterruptStep).
 	let escState: EscInterruptState = { lastEscAt: null };
 	let restored = false;
@@ -2466,6 +2678,13 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			}
 			return;
 		}
+		releaseKeepAwake();
+		// Closing the screen mid-listen must close the microphone too.
+		try {
+			cancelDictation();
+		} catch {
+			// ignore
+		}
 		restored = true;
 		exiting = true;
 		// The screen is about to be torn down: never claim it still holds the
@@ -2555,6 +2774,9 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		client,
 		sessionId,
 		requestExit,
+		requestRedraw: () => {
+			if (!exiting) redraw();
+		},
 		now: () => Date.now(),
 	};
 
@@ -2566,9 +2788,8 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			if (exiting) return;
 			switch (key.type) {
 				case "text": {
-					state.input += key.text;
-					syncCommandPalette(state);
-					needsRedraw = true;
+					// Typed text lands AT the caret: a mid-string caret splits the line.
+					if (insertIntoInput(state, key.text)) needsRedraw = true;
 					break;
 				}
 				case "paste": {
@@ -2583,17 +2804,13 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
-					state.input += clean;
-					syncCommandPalette(state);
-					needsRedraw = true;
+					// A pasted chunk lands at the caret too (it may be mid-line).
+					if (insertIntoInput(state, clean)) needsRedraw = true;
 					break;
 				}
 				case "backspace": {
-					if (state.input.length > 0) {
-						state.input = dropLastCodePoint(state.input);
-						syncCommandPalette(state);
-						needsRedraw = true;
-					}
+					// Deletes the codepoint BEFORE the caret, which may be mid-string.
+					if (backspaceInput(state)) needsRedraw = true;
 					break;
 				}
 				case "enter": {
@@ -2613,6 +2830,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						if (isExactSelectedCommand(state.input, pal)) {
 							const line = state.input;
 							state.input = "";
+							state.inputCursor = undefined;
 							state.palette = null;
 							needsRedraw = true;
 							void submitInput(ctx, line).then(() => {
@@ -2621,6 +2839,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						} else {
 							// Autocomplete the partial command; a second Enter runs it.
 							state.input = completePaletteSelection(state.input, pal);
+							state.inputCursor = undefined;
 							syncCommandPalette(state);
 							needsRedraw = true;
 						}
@@ -2628,6 +2847,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					}
 					const line = state.input;
 					state.input = "";
+					state.inputCursor = undefined;
 					state.palette = null;
 					needsRedraw = true;
 					void submitInput(ctx, line).then(() => {
@@ -2636,6 +2856,14 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "esc": {
+					// A listen window is cancelled before anything else: Esc closes
+					// the microphone and leaves the composer exactly as it was.
+					if (cancelDictation(dictState) || dictState.dictating) {
+						dictState.dictating = false;
+						state.banner = null;
+						needsRedraw = true;
+						break;
+					}
 					if (state.sessionPicker) {
 						// Esc closes the /sessions picker before it can interrupt TO.
 						state.sessionPicker = sessionPickerEsc(state.sessionPicker);
@@ -2644,6 +2872,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					}
 					if (state.input.length > 0 || state.palette) {
 						state.input = "";
+						state.inputCursor = undefined;
 						state.palette = null;
 						escState = { lastEscAt: null };
 						needsRedraw = true;
@@ -2664,6 +2893,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					if (pal) {
 						if (pal.items.length > 0) {
 							state.input = completePaletteSelection(state.input, pal);
+							state.inputCursor = undefined;
 							syncCommandPalette(state);
 							needsRedraw = true;
 						}
@@ -2718,6 +2948,36 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					if (scrollTranscript(state, -pageLines())) needsRedraw = true;
 					break;
 				}
+				case "left": {
+					// Left / Right move the CARET inside the prompt: they never touch
+					// the transcript (Up / Down own the scroll, see WHEEL_STEP_LINES)
+					// and never switch agents (Tab owns that). While the /sessions
+					// picker is open the composer is unreachable, so they are inert.
+					if (state.sessionPicker) break;
+					if (moveInputCaret(state, -1)) needsRedraw = true;
+					break;
+				}
+				case "right": {
+					if (state.sessionPicker) break;
+					if (moveInputCaret(state, 1)) needsRedraw = true;
+					break;
+				}
+				case "home": {
+					if (state.sessionPicker) break;
+					if (setInputCaret(state, 0)) needsRedraw = true;
+					break;
+				}
+				case "end": {
+					if (state.sessionPicker) break;
+					// Clamped to the length, which stores "back at the end".
+					if (setInputCaret(state, Number.MAX_SAFE_INTEGER)) needsRedraw = true;
+					break;
+				}
+				case "delete": {
+					if (state.sessionPicker) break;
+					if (deleteInputAtCaret(state)) needsRedraw = true;
+					break;
+				}
 				case "ctrl": {
 					if (key.key === "c") {
 						cleanup();
@@ -2748,6 +3008,21 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 							void attachSession(ctx, nextTab).then(() => {
 								if (!exiting) redraw();
 							});
+						}
+					} else if (key.key === "g") {
+						// Ctrl+G is dictation: one listen window, the transcript lands
+						// at the caret. Fire-and-forget (the engines are slow) and a
+						// no-op when dictation is off (the default): dictateIntoInput
+						// returns before setting any state, banner or child process.
+						if (
+							launchDictation(ctx, {
+								isExiting: () => exiting,
+								onDone: () => {
+									if (!exiting) redraw();
+								},
+							})
+						) {
+							needsRedraw = true;
 						}
 					} else if (key.key === "v") {
 						// Ctrl+V is /paste from the keyboard: attach the clipboard image,
@@ -2823,6 +3098,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			} catch {
 				// ignore
 			}
+			releaseKeepAwake();
 			restored = true;
 		}
 	};
@@ -2858,6 +3134,10 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		// more; a non-TTY (or graphics off) skips the probe entirely and writes
 		// no query bytes. The pixel renderer is installed as the overlay source.
 		await probeGraphicsCapability();
+		// Keep the machine awake while the interactive TUI is up (R8). Acquired
+		// AFTER the 120 ms probe so the probe window never overlaps a held
+		// request, and BEFORE raw mode / alt screen so the first frame is covered.
+		acquireKeepAwake();
 		setMapOverlayRenderer(renderMapOverlay);
 
 		if (stdinAny.isTTY && typeof stdinAny.setRawMode === "function") {

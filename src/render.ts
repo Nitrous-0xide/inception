@@ -115,23 +115,26 @@ function layerColor(layer: number): number {
 }
 
 // ---------------------------------------------------------------------------
-// Tick-driven animation (COLOUR ONLY)
+// Tick-driven animation
 //
 // `renderFrame()` must stay a pure function of (state, width, height): every
 // animation below is derived from `state.tick` alone (the TUI bumps it once per
 // 100 ms frame — TICK_MS in src/tui.ts), so the same state always renders the
-// same bytes. Animations change COLOUR choices only, plus the one glyph that was
-// already tick-dependent (the streaming cursor blinks off for a single frame) —
-// the plain text of a line is otherwise untouched, so the width invariant and
-// the literal-text assertions in the tests hold at every tick.
+// same bytes.
+//
+// R4 (calmer main TUI): the conversation, header, footer and brand marks keep
+// their text and colours STATIC across ticks. The live streaming cursor no
+// longer blinks; the `◆` brand marks, the inbox badge, the newest round-table
+// row, the slot/connection indicators and queued/error status colours no longer
+// breathe. What still moves is the map's own animation (orbit dots, the link
+// packet and its path wave), the header cat-face palette walk and the running
+// status spinner — all of which are deliberate "alive" signals (and test-pinned).
 // ---------------------------------------------------------------------------
 
-/** The `◆` brand mark: a gentle two-step swell inside the accent slate (one hue). */
-const BRAND_PULSE: readonly number[] = [110, 111, 111, 110];
-/** The `●` dot travelling along a link (round canvas and row view). */
+/** The `●` dot travelling along a link on the round-map canvas. */
 const DOT_PULSE: readonly number[] = [110, 111, 111, 110];
-/** Ticks the streaming cursor stays drawn before it blinks dark for one frame. */
-const CURSOR_BLINK_PERIOD = 6;
+/** Steady colour of the live streaming cursor (no blink, no tick dependence). */
+const STREAM_CURSOR_COLOR = 110;
 
 /**
  * Orbit dots (layer >= 2 agents) FLASH so a still frame reads as "alive work":
@@ -185,34 +188,18 @@ function cycleColor(tick: unknown, colors: readonly number[], offset = 0): numbe
 }
 
 /**
- * Ping-pong "breathe" between two colours: dim → bright → dim over `period`
- * ticks. At tick 0 it returns `dim`, so the palette at tick 0 is exactly the
- * pre-animation palette.
+ * Status colour — steady (R4): running muted green, queued amber-grey, error
+ * muted red, cancelled / idle grey. The only status animation is the running
+ * spinner glyph itself.
  */
-function breatheColor(tick: unknown, dim: number, bright: number, period = 8, offset = 0): number {
-	const p = Math.max(2, Math.floor(period));
-	const phase = animPhase(tick, p, offset);
-	const half = p / 2;
-	const k = phase <= half ? phase / half : (p - phase) / half;
-	const steps = Math.max(2, Math.ceil(half) + 1);
-	const idx = Math.round(k * (steps - 1));
-	return Math.round(dim + ((bright - dim) * idx) / (steps - 1));
-}
-
-/**
- * Status colour, animated by tick: a running agent keeps its steady muted green
- * (its glyph is already the spinner), queued and error breathe inside their own
- * narrow value range (muted amber-grey / muted red), and idle / cancelled agents
- * stay static grey.
- */
-function statusColor(status: AgentStatus, tick?: number): number {
+function statusColor(status: AgentStatus, _tick?: number): number {
 	switch (status) {
 		case "running":
 			return 108;
 		case "queued":
-			return breatheColor(tick, 144, 180, 8);
+			return 180;
 		case "error":
-			return breatheColor(tick, 131, 167, 6);
+			return 167;
 		case "cancelled":
 			return 244;
 		case "idle":
@@ -245,7 +232,7 @@ function cleanMultiline(s: unknown): string {
 		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, "");
 }
 
-function cleanInput(s: unknown): string {
+export function cleanInput(s: unknown): string {
 	return clean(s);
 }
 
@@ -365,8 +352,8 @@ function renderHeader(state: ClientState, W: number): string {
 	const tick = tickOf(state);
 	const full = max > 0 && running >= max;
 	const loadColor = full ? 167 : max > 0 && running / max >= 0.75 ? 180 : 108;
-	// Saturated pool: the slot counter shimmers inside the muted error range.
-	const slotsColor = full ? breatheColor(tick, 131, 167, 6) : loadColor;
+	// Saturated pool: steady muted red (R4 — no breathing on the header).
+	const slotsColor = full ? 167 : loadColor;
 
 	const segs: Seg[] = [
 		// The brand mark: the ASCII cat face, pulsing through the accent ramp (LOGO_PINK).
@@ -394,15 +381,15 @@ function renderHeader(state: ClientState, W: number): string {
 		? [{ text: " · ", codes: [fg(240)] }, { text: title, codes: [ANSI.bold, fg(255)] }]
 		: [];
 
-	// The connection dot breathes (muted green while linked, muted red when offline); the
-	// words stay static so the literal "● connected" assertion is untouched.
+	// The connection dot is steady (R4): muted green while linked, muted red when
+	// offline. The words stay static so the literal "● connected" assertion holds.
 	const connSegs: Seg[] = state.connected
 		? [
-				{ text: "●", codes: [ANSI.bold, fg(breatheColor(tick, 65, 108, 8))] },
+				{ text: "●", codes: [ANSI.bold, fg(108)] },
 				{ text: " connected ", codes: [ANSI.bold, fg(108)] },
 			]
 		: [
-				{ text: "○", codes: [ANSI.bold, fg(breatheColor(tick, 131, 167, 6))] },
+				{ text: "○", codes: [ANSI.bold, fg(167)] },
 				{ text: " offline ", codes: [ANSI.bold, fg(167)] },
 			];
 	const right = renderSegs(connSegs, base);
@@ -620,6 +607,67 @@ interface EntryCtx {
 	w: number;
 	showTs: boolean;
 	collapsed: boolean;
+}
+
+/**
+ * One-line summary for a run of tool entries (collapsed mode only): counts how
+ * many times each tool was called, opencode-style — `⚙ 6 tool calls · shell ×4
+ * · read ×2`. Consecutive tool_call / tool_result rows flood the transcript;
+ * once a run holds at least two CALLS the caller folds the whole run into this
+ * single pure row. A run that contains a failed tool_result stays folded and
+ * carries a `· M failed` suffix.
+ *
+ * Pure function of the run's entry fields (no state.tick, no clock), built on
+ * the same blockLines/fitLine machinery as every other transcript row so the
+ * exact-width invariant holds at any pane width.
+ */
+function toolRunSummary(entries: LogEntry[], w: number, showTs: boolean): string[] {
+	const counts = new Map<string, number>();
+	let calls = 0;
+	let failed = 0;
+	let ts = 0;
+	let hasTs = false;
+	for (const entry of entries) {
+		if (!entry || typeof entry !== "object") continue;
+		if (!hasTs && Number.isFinite(entry.ts)) {
+			ts = entry.ts;
+			hasTs = true;
+		}
+		if (entry.type === "tool_call") {
+			calls++;
+			const rawName = clean(entry.name ?? "").trim() || "tool";
+			counts.set(rawName, (counts.get(rawName) ?? 0) + 1);
+		} else if (entry.type === "tool_result" && entry.ok === false) {
+			failed++;
+		}
+	}
+	// Same per-name clamp as a single tool_call row, so a pathological tool name
+	// can never blow the summary line out of proportion.
+	const nameBudget = Math.max(4, Math.min(16, Math.floor(w / 3)));
+	const parts: string[] = [];
+	for (const [rawName, n] of counts) {
+		parts.push(`${truncatePlain(rawName, nameBudget)} ×${n}`);
+	}
+	const summary = parts.join(" · ");
+	const firstPrefix: Seg[] = [
+		{ text: "⚙ ", codes: [ANSI.bold, fg(180)] },
+		{ text: `${calls} tool call${calls === 1 ? "" : "s"}`, codes: [ANSI.bold, fg(180)] },
+		{ text: " · ", codes: [fg(240)] },
+	];
+	const suffix: Seg[] | undefined =
+		failed > 0 ? [{ text: ` · ${failed} failed`, codes: [ANSI.bold, fg(167)] }] : undefined;
+	return blockLines({
+		w,
+		showTs,
+		ts,
+		firstPrefix,
+		contIndent: 2,
+		text: summary,
+		textCodes: [fg(244)],
+		maxLines: 1,
+		trunc: "ellipsis",
+		...(suffix ? { suffix } : {}),
+	});
 }
 
 /**
@@ -913,9 +961,8 @@ interface PendingLinesSlot {
  * One-entry memo for the streaming (pending) block. `pending` is mutated IN
  * PLACE by `applyEvent` ("agent.delta" does `pending.content += text`), so the
  * key is the CONTENT, not the object: a delta produces a new string and misses,
- * which is exactly what we want. The only tick dependence is the cursor blink
- * (period 6) and its colour (period 4), both captured explicitly, so a tick
- * that changes neither re-uses the render and one that changes either does not.
+ * which is exactly what we want. The cursor is steady (R4: no blink, no tick
+ * colour), so the render depends only on the stream content and view options.
  */
 let pendingSlot: PendingLinesSlot | null = null;
 
@@ -926,14 +973,14 @@ function pendingLines(
 	showTs: boolean,
 	running: boolean,
 	collapsed: boolean,
-	tick = 0,
+	_tick = 0,
 ): string[] {
 	if (!pending) {
 		pendingSlot = null;
 		return [];
 	}
-	const cursorOn = animPhase(tick, CURSOR_BLINK_PERIOD) !== CURSOR_BLINK_PERIOD - 1;
-	const cursorColor = cycleColor(tick, [110, 111, 111, 111]);
+	const cursorOn = true;
+	const cursorColor = STREAM_CURSOR_COLOR;
 	const s = pendingSlot;
 	if (
 		s &&
@@ -948,7 +995,7 @@ function pendingLines(
 	) {
 		return s.lines;
 	}
-	const lines = pendingLinesRaw(pending, w, showTs, running, collapsed, tick);
+	const lines = pendingLinesRaw(pending, w, showTs, running, collapsed);
 	pendingSlot = {
 		w,
 		showTs,
@@ -969,14 +1016,12 @@ function pendingLinesRaw(
 	showTs: boolean,
 	running: boolean,
 	collapsed: boolean,
-	tick = 0,
 ): string[] {
 	if (!pending) return [];
-	// Streaming cursor: blinks — one dark frame in every CURSOR_BLINK_PERIOD — and
-	// brightens with the tick. While dark the cell is simply omitted, so the line
-	// keeps its width (the caller pads with fitLine()).
-	const cursorOn = animPhase(tick, CURSOR_BLINK_PERIOD) !== CURSOR_BLINK_PERIOD - 1;
-	const cursorColor = cycleColor(tick, [110, 111, 111, 111]);
+	// Streaming cursor: a steady block at the end of the live answer (R4 — no
+	// blink, no tick-dependent colour; the growing text is the animation).
+	const cursorOn = true;
+	const cursorColor = STREAM_CURSOR_COLOR;
 	const reasoning = singleLine(pending.reasoning ?? "");
 	const content = cleanMultiline(pending.content ?? "");
 	if (!reasoning && !content.trim() && !running) return [];
@@ -1042,9 +1087,9 @@ function pendingLinesRaw(
 
 /**
  * The accent-coloured splash for an empty conversation pane: the cat face
- * (`CAT_FACE_ONE_LINE`, 7 columns), centred in `w` columns and coloured
- * through the LOGO_PINK cycle so it pulses as the TUI ticks. `offset` shifts
- * the palette phase, which lets the face run out of step with the header mark.
+ * (`CAT_FACE_ONE_LINE`, 7 columns), centred in `w` columns. R4: the splash is
+ * STEADY in the first LOGO_PINK tone — it no longer pulses with the tick (the
+ * header mark keeps its palette walk; the conversation pane stays calm).
  *
  * There is no multi-line art: the face IS the logo, in the header, in the
  * splash and in the no-agent-selected pane.
@@ -1054,13 +1099,13 @@ function pendingLinesRaw(
  * (`CAT_FACE_ONE_LINE_WIDTH + 2`), or when `viewH` cannot hold the face plus
  * `extraRows` rows of hint text and one blank separator.
  */
-function faceSplash(w: number, viewH: number, tick: number, extraRows: number, offset = 0): string | null {
+function faceSplash(w: number, viewH: number, _tick: number, extraRows: number, _offset = 0): string | null {
 	if (w < CAT_FACE_ONE_LINE_WIDTH + 2) return null;
 	if (viewH < 1 + extraRows + 1) return null;
 	const pad = Math.max(0, Math.floor((w - CAT_FACE_ONE_LINE_WIDTH) / 2));
 	return renderSegs([
 		{ text: " ".repeat(pad), codes: [] },
-		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, LOGO_PINK, offset))] },
+		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(LOGO_PINK[0] ?? 110)] },
 	]);
 }
 
@@ -1183,20 +1228,49 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		const entries = Array.isArray(rawEntries) ? rawEntries : [];
 		const ctx: EntryCtx = { w, showTs, collapsed };
 		let prevBucket: SpeakerBucket | null = null;
-		for (const entry of entries) {
-			if (!entry || typeof entry !== "object") continue;
+		for (let i = 0; i < entries.length; ) {
+			const entry = entries[i];
+			if (!entry || typeof entry !== "object") {
+				i++;
+				continue;
+			}
 			const bucket = speakerBucket(entry);
+			// R1: in collapsed mode a run of >= 2 consecutive tool CALLS folds into
+			// ONE counted summary row. A lone call (+ its result) still renders as
+			// the per-entry collapsed rows; expanded mode never folds.
+			if (collapsed && bucket === "tool") {
+				let j = i;
+				let calls = 0;
+				while (j < entries.length) {
+					const e = entries[j];
+					if (!e || typeof e !== "object") {
+						j++;
+						continue;
+					}
+					if (speakerBucket(e) !== "tool") break;
+					if (e.type === "tool_call") calls++;
+					j++;
+				}
+				if (calls >= 2) {
+					if (prevBucket !== null && prevBucket !== "tool") allLines.push("");
+					allLines.push(...toolRunSummary(entries.slice(i, j), w, showTs));
+					prevBucket = "tool";
+					i = j;
+					continue;
+				}
+			}
 			// One blank line whenever the speaker changes; none inside a burst.
 			if (prevBucket !== null && bucket !== prevBucket) allLines.push("");
 			allLines.push(...entryLines(entry, ctx));
 			prevBucket = bucket;
+			i++;
 		}
 		allLines.push(
 			...pendingLines(state.pending?.[agentId], w, showTs, agent.status === "running", collapsed, tick),
 		);
 	}
 
-	const chrome = h >= 4 ? 2 : 1;
+	const chrome = 1;
 	const viewH = Math.max(0, h - chrome);
 	const maxOffset = Math.max(0, allLines.length - viewH);
 	const off = Math.min(scrollOffset, maxOffset);
@@ -1220,8 +1294,8 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 			{ text: ` ${statusLabel(st)}`, codes: [fg(statusColor(st, tick))] },
 		];
 		if ((agent.inboxCount ?? 0) > 0) {
-			// Unread mail breathes so it catches the eye without moving the text.
-			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(breatheColor(tick, 144, 180, 8))] });
+			// Unread mail is marked in a steady amber (R4 — no breathing).
+			segs.push({ text: `  ✉ ${agent.inboxCount}`, codes: [ANSI.bold, fg(180)] });
 		}
 		const left = renderSegs(segs);
 		const rights: string[] = [];
@@ -1233,7 +1307,8 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 			rights.push(paint(` ↑ ${off} more `, [ANSI.bold, fg(180)]));
 		}
 		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
-		rights.push(paint(" (Tab: switch agent) ", [fg(240)]), paint(" (Tab ⇄) ", [fg(240)]));
+		// R2: the title row no longer repeats the Tab-to-switch hint — the footer
+		// owns it once (`Tab switch`), so the title stays quiet and uncluttered.
 		// Context gauge: appended LAST on the left run, and only after the right-hand
 		// label the row would otherwise show has been paid for — so it is the FIRST
 		// thing dropped when the row runs out of width (bar first, then the whole
@@ -1270,12 +1345,12 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		]);
 		const rights: string[] = [];
 		if (collapsed) rights.push(collapsedFull, collapsedMid, collapsedShort);
-		rights.push(paint(" (Tab: switch agent) ", [fg(240)]), paint(" (Tab ⇄) ", [fg(240)]));
 		title = titleWithRights(left, rights, w);
 	}
 
+	// R2: one title row, then the transcript — the redundant `─` rubric under the
+	// title is gone, giving the conversation one extra row at every height.
 	const rows: string[] = [fitLine(title, w)];
-	if (chrome === 2) rows.push(fitLine(paint("─".repeat(w), [fg(238)]), w));
 
 	// ---- Transcript
 	const view: string[] = [];
@@ -1634,6 +1709,17 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 				codes = orbitBlinkOn(tick, zone.blinkPhase)
 					? [ANSI.bold, fg(layerColor(zone.layer))]
 					: [fg(ORBIT_BLINK_OFF_COLOR)];
+			} else if (iz < 0 && zone.kind === "face") {
+				// R3: a non-selected agent's NAME carries a gentle, phase-offset
+				// shimmer (a travelling brightness swell on a 4-tick period) so the
+				// map stays visibly alive even when only face nodes exist and no
+				// links are talking. The highlight of the selected node stays fixed.
+				const base = layerColor(zone.layer);
+				const ramp =
+					base >= 250
+						? [base, base - 2, base - 4, base - 3]
+						: [base, Math.min(231, base + 8), Math.min(231, base + 4), Math.min(231, base + 6)];
+				codes = [ANSI.bold, fg(cycleColor(tick, ramp, hashStr(zone.agentId) % ramp.length))];
 			} else {
 				codes = [ANSI.bold, fg(layerColor(zone.layer))];
 			}
@@ -1663,11 +1749,10 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 // Right pane: AGENT MAP / ROUND TABLE
 // ---------------------------------------------------------------------------
 
-function sectionHeader(title: string, right: string | null, w: number, color: number, tick = 0): string {
-	// The `◆` brand mark pulses; the section title keeps its own colour. The
-	// plain text is still exactly `◆ <title>`.
-	const left =
-		paint("◆", [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))]) + paint(` ${title}`, [ANSI.bold, fg(color)]);
+function sectionHeader(title: string, right: string | null, w: number, color: number, _tick = 0): string {
+	// The `◆` brand mark is steady slate (R4 — no pulsing); the section title
+	// keeps its own colour. The plain text is still exactly `◆ <title>`.
+	const left = paint("◆", [ANSI.bold, fg(110)]) + paint(` ${title}`, [ANSI.bold, fg(color)]);
 	const lw = strWidth(left);
 	const rightStr = right ? paint(right, [fg(242)]) : "";
 	const rw = rightStr ? strWidth(rightStr) : 0;
@@ -1698,10 +1783,9 @@ function mapSpanCodes(span: MapSpan, selected: boolean, tick = 0): string[] {
 		case "wire":
 			return [fg(240)];
 		case "dot":
-			// The travelling `●` pulses; the `⇄` direction marker breathes more gently.
-			return span.text === "⇄"
-				? [ANSI.bold, fg(breatheColor(tick, 109, 110, 8))]
-				: [ANSI.bold, fg(cycleColor(tick, DOT_PULSE))];
+			// Steady colours (R4): the `●` still travels cell by cell with the tick,
+			// but neither it nor the `⇄` marker flickers.
+			return span.text === "⇄" ? [ANSI.bold, fg(109)] : [ANSI.bold, fg(110)];
 		case "peer":
 			return [ANSI.bold, fg(110)];
 		case "task":
@@ -1762,22 +1846,19 @@ function wireLine(msg: WireMessage, w: number, tick = 0, newest = false): string
 	const used = fixed + plainWidth(from) + plainWidth(to);
 	const previewW = w - used;
 
+	// R4: every round-table row is steady — no shimmering "newest" row; the
+	// newest entry is simply the last one at the bottom.
 	const segs: Seg[] = [
-		// The newest entry is alive: its clock, arrow and preview shimmer with the
-		// tick while the older rows stay dim. Text and width are unchanged.
-		{ text: ts, codes: [fg(newest ? breatheColor(tick, 240, 248, 8) : 240)] },
+		{ text: ts, codes: [fg(240)] },
 		{ text: from, codes: [ANSI.bold, fg(layerColor(fl))] },
 	];
 	if (showChips) segs.push({ text: `[L${fl}]`, codes: [fg(242)] });
-	segs.push({
-		text: " → ",
-		codes: newest ? [ANSI.bold, fg(cycleColor(tick, [110, 111, 111, 110]))] : [fg(244)],
-	});
+	segs.push({ text: " → ", codes: [fg(244)] });
 	segs.push({ text: to, codes: [ANSI.bold, fg(layerColor(tl))] });
 	if (showChips) segs.push({ text: `[L${tl}]`, codes: [fg(242)] });
 	if (previewW >= 2) {
 		const pv = oneLine(clean(msg.preview ?? ""), previewW);
-		if (pv) segs.push({ text: `: ${pv}`, codes: [fg(newest ? breatheColor(tick, 245, 252, 8) : 245)] });
+		if (pv) segs.push({ text: `: ${pv}`, codes: [fg(245)] });
 	}
 	return fitLine(renderSegs(segs), w);
 }
@@ -1981,19 +2062,28 @@ function renderRule(W: number): string {
  * line starts with the word that overflowed); if the line holds no space the
  * break is hard, at the width boundary. Always returns at least one line.
  */
-function wrapInputLines(raw: string, width: number): string[] {
+interface WrappedInputRow {
+	/** The row's display text, exactly as it is shown (no prompt, no indent). */
+	text: string;
+	/** UTF-16 offset in the wrapped string of this row's first character. */
+	start: number;
+}
+
+function wrapInputLines(raw: string, width: number): WrappedInputRow[] {
 	const W = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1));
 	const text = String(raw ?? "");
-	const out: string[] = [];
+	const out: WrappedInputRow[] = [];
 	let cur = "";
 	let curW = 0;
+	let curStart = 0; // UTF-16 offset in `text` of `cur[0]`
 	let lastSpaceIdx = -1; // index in `cur` of the last space character
 	let lastSpaceW = 0; // display width of `cur` up to and including that space
 
 	const flushAtLastSpace = () => {
 		const head = cur.slice(0, lastSpaceIdx + 1); // the space stays at the END
 		const tail = cur.slice(lastSpaceIdx + 1);
-		out.push(head);
+		out.push({ text: head, start: curStart });
+		curStart += lastSpaceIdx + 1;
 		cur = tail;
 		curW -= lastSpaceW;
 		lastSpaceIdx = -1;
@@ -2007,10 +2097,14 @@ function wrapInputLines(raw: string, width: number): string[] {
 		}
 	};
 
+	let pos = 0; // UTF-16 offset in `text` of the character being consumed
 	for (const ch of text) {
+		const chLen = ch.length; // 1, or 2 for an astral code point
 		if (ch === "\n" || ch === "\r") {
 			// Explicit newline: hard break, the newline itself is not content.
-			out.push(cur);
+			out.push({ text: cur, start: curStart });
+			pos += chLen;
+			curStart = pos;
 			cur = "";
 			curW = 0;
 			lastSpaceIdx = -1;
@@ -2022,7 +2116,8 @@ function wrapInputLines(raw: string, width: number): string[] {
 			if (lastSpaceIdx >= 0) {
 				flushAtLastSpace();
 			} else if (cur.length > 0) {
-				out.push(cur);
+				out.push({ text: cur, start: curStart });
+				curStart = pos;
 				cur = "";
 				curW = 0;
 				lastSpaceIdx = -1;
@@ -2030,27 +2125,65 @@ function wrapInputLines(raw: string, width: number): string[] {
 			}
 			// A single glyph wider than the line still has to go somewhere.
 			if (cw > W) {
-				out.push(ch);
+				out.push({ text: ch, start: pos });
+				pos += chLen;
+				curStart = pos;
 				continue;
 			}
 		}
 		cur += ch;
 		curW += cw;
+		pos += chLen;
 		if (ch === " ") {
 			lastSpaceIdx = cur.length - 1;
 			lastSpaceW = curW;
 		}
 	}
-	out.push(cur);
-	return out.length > 0 ? out : [""];
+	out.push({ text: cur, start: curStart });
+	return out.length > 0 ? out : [{ text: "", start: 0 }];
+}
+
+/** ClientState plus the optional caret field (a CODEPOINT index into the CLEANED input). */
+type InputCursorCarrier = { inputCursor?: number };
+
+/**
+ * The caret index to draw, in CODEPOINTS over the cleaned input, clamped to
+ * `0..len`. A missing / non-finite / out-of-range value means "at the end".
+ *
+ * The field lives on ClientState (`inputCursor?: number`, owned by src/tui.ts);
+ * it is optional so every state that never sets it renders exactly as before.
+ */
+function inputCaretIndex(state: ClientState, len: number): number {
+	const raw = (state as ClientState & InputCursorCarrier).inputCursor;
+	const n = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : len;
+	if (n < 0) return 0;
+	if (n > len) return len;
+	return n;
+}
+
+/** UTF-16 offset in the cleaned input of code-point `index` (0 <= index <= cps.length). */
+function utf16IndexOfCodePoint(cps: readonly string[], index: number): number {
+	const n = Math.min(Math.max(0, index), cps.length);
+	let off = 0;
+	for (let i = 0; i < n; i++) off += cps[i]!.length;
+	return off;
 }
 
 /**
- * Render the input box as 1..`INPUT_MAX_LINES` wrapped lines. The prompt `"> "`
- * (3 columns) sits on the first shown line, continuation lines are indented by
- * 3 spaces and the cursor block `█` follows the last character of the last
- * line. When the wrapped input is taller than the cap, the TAIL is shown so the
- * caret is always visible.
+ * Render the input box as 1..`INPUT_MAX_LINES` wrapped lines.
+ *
+ * Layout: the prompt `"> "` (3 columns) sits on the first SHOWN line, every
+ * other shown line is indented by `INPUT_PROMPT_W` (3) spaces. The cursor block
+ * `█` is drawn at the caret's INSERTION POINT: the text before it stays left of
+ * the block, the text after it moves right of it. When the wrapped input is
+ * taller than the cap, a window of at most `INPUT_MAX_LINES` rows is shown that
+ * CONTAINS the caret row (which degenerates to the old tail window whenever the
+ * caret sits at the end, the default).
+ *
+ * The caret comes from `state.inputCursor` — a codepoint index into the CLEANED
+ * input; `undefined` == at the end. Nothing here reads the clock or
+ * `state.tick`: the block is steady (it does not blink) so the frame stays a pure
+ * function of state.
  *
  * Wrapping uses `wrapInputLines`, which preserves every character including
  * trailing spaces, so pressing space visibly advances the cursor.
@@ -2067,26 +2200,49 @@ export function renderInputLines(state: ClientState, W: number): string[] {
 
 	const inputW = Math.max(1, W - INPUT_PROMPT_W);
 	const raw = cleanInput(state.input ?? "");
-	const wrapped = wrapInputLines(raw, inputW);
-	const shown =
-		wrapped.length > INPUT_MAX_LINES ? wrapped.slice(wrapped.length - INPUT_MAX_LINES) : wrapped.slice();
+	const rows = wrapInputLines(raw, inputW);
+
+	// Caret -> (row, column), both in UTF-16 units against the wrapped rows.
+	const cps = Array.from(raw);
+	const caretCp = inputCaretIndex(state, cps.length);
+	const caretOff = utf16IndexOfCodePoint(cps, caretCp);
+	let caretRow = rows.length - 1;
+	for (let r = 0; r < rows.length; r++) {
+		const row = rows[r]!;
+		if (caretOff <= row.start + row.text.length) {
+			caretRow = r;
+			break;
+		}
+	}
+	const caretCol = Math.max(0, Math.min(caretOff - rows[caretRow]!.start, rows[caretRow]!.text.length));
+
+	// Window follows the caret: at most INPUT_MAX_LINES rows that include it.
+	// With the caret on the last row this is exactly the old tail window.
+	const maxStart = Math.max(0, rows.length - INPUT_MAX_LINES);
+	const windowStart = Math.max(0, Math.min(caretRow - INPUT_MAX_LINES + 1, maxStart));
+	const shown = rows.slice(windowStart, windowStart + INPUT_MAX_LINES);
 
 	const out: string[] = [];
 	for (let i = 0; i < shown.length; i++) {
-		const textPart = shown[i] ?? "";
-		const last = i === shown.length - 1;
+		const row = shown[i]!;
 		const segs: Seg[] = [];
 		if (i === 0) segs.push({ text: "> ", codes: promptCodes });
 		else segs.push({ text: " ".repeat(INPUT_PROMPT_W), codes: [] });
-		if (last) {
-			// The cursor block needs one free column after the last character, so
-			// the TEXT (never the cursor) is trimmed by exactly the overflow.
-			let body = textPart;
-			if (plainWidth(body) + 1 > inputW) body = truncatePlain(body, Math.max(0, inputW - 1), "");
-			if (body) segs.push({ text: body, codes: [fg(255)] });
+		if (windowStart + i === caretRow) {
+			// The caret row: the block occupies one column, so the text budget
+			// for that row shrinks by exactly one. Trim the text (never the
+			// block) by the overflow: first the part BEFORE the caret if the
+			// caret itself is past the edge, then the part after it.
+			let before = row.text.slice(0, caretCol);
+			let after = row.text.slice(caretCol);
+			if (plainWidth(before) + 1 > inputW) before = truncatePlain(before, Math.max(0, inputW - 1), "");
+			const avail = Math.max(0, inputW - plainWidth(before) - 1);
+			if (plainWidth(after) > avail) after = truncatePlain(after, avail, "");
+			if (before) segs.push({ text: before, codes: [fg(255)] });
 			segs.push({ text: INPUT_CURSOR, codes: cursorCodes });
-		} else if (textPart) {
-			segs.push({ text: textPart, codes: [fg(255)] });
+			if (after) segs.push({ text: after, codes: [fg(255)] });
+		} else if (row.text) {
+			segs.push({ text: row.text, codes: [fg(255)] });
 		}
 		out.push(fitLine(renderSegs(segs), W));
 	}
@@ -2218,7 +2374,7 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 	const countText = items.length ? `${selected + 1}/${items.length}` : "0";
 	const headerLeft: Seg[] = [
 		{ text: " ", codes: [] },
-		{ text: "◆", codes: [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))] },
+		{ text: "◆", codes: [ANSI.bold, fg(110)] },
 		{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
 		{ text: "↑/↓ select", codes: [ANSI.bold, fg(250)] },
 		{ text: " · ", codes: [fg(240)] },
@@ -2247,7 +2403,7 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 		header = fullWidthLine(
 			[
 				{ text: " ", codes: [] },
-				{ text: "◆", codes: [ANSI.bold, fg(cycleColor(tick, BRAND_PULSE))] },
+				{ text: "◆", codes: [ANSI.bold, fg(110)] },
 				{ text: " COMMANDS ", codes: [ANSI.bold, fg(231)] },
 				{ text: `${countText}`, codes: [ANSI.bold, fg(110)] },
 			],

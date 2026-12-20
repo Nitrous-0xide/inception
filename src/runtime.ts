@@ -40,6 +40,7 @@ import {
 	ORCHESTRATION_TOOL_NAMES,
 	truncateOutput,
 } from "./tools";
+import { RagIndexer, formatRecallResult, ragSearch, recordCompaction } from "./rag";
 import {
 	findLayer1Ancestor,
 	getAncestors,
@@ -115,6 +116,7 @@ const RESERVED_TOOLS = new Set([
 	"write",
 	"shell",
 	"web_search",
+	"recall",
 	"read_agent_md",
 	"update_agent_md",
 ]);
@@ -561,6 +563,12 @@ export class InceptionRuntime {
 	private shuttingDown = false;
 	/** Agents currently being compacted (re-entrancy guard). */
 	private compacting = new Set<string>();
+	/**
+	 * R6 lossless-RAG archive: the buffered writer for the log-append path.
+	 * `compact()` writes the message prefix synchronously (see ./rag), this is
+	 * only for log lines that scrolled off the ring.
+	 */
+	private rag = new RagIndexer();
 
 	constructor(opts: RuntimeOptions = {}) {
 		if (opts.home) process.env.INCEPTION_HOME = opts.home;
@@ -673,6 +681,13 @@ export class InceptionRuntime {
 			sessionId: agent.def.sessionId,
 			data: { agentId: agent.def.id, entry: full },
 		});
+		// R6: archive the entry for recall. Buffered — never a sync write on
+		// this hot path; the indexer arms its own unref'd flush timer.
+		try {
+			this.rag.pushLog(agent.def.sessionId, agent.def.id, agent.def.name, full);
+		} catch {
+			// the archive must never break the agent loop
+		}
 		this.persist(agent.def.sessionId);
 		return full;
 	}
@@ -839,6 +854,21 @@ export class InceptionRuntime {
 
 		const tailStart = computeTailStart(agent.messages, compactKeepCount());
 		if (tailStart <= 0) return noop;
+		// R6 (MANDATORY): archive EVERY message about to be dropped, verbatim and
+		// durably, BEFORE the history is replaced by the summary. Without this the
+		// compaction is lossy. Synchronous on purpose — compaction is rare and the
+		// payload must be on disk by the time the prefix is gone.
+		try {
+			recordCompaction({
+				sessionId: agent.def.sessionId,
+				agentId: agent.def.id,
+				agentName: agent.def.name,
+				messages: agent.messages,
+				tailStart,
+			});
+		} catch {
+			// the archive must never break compaction
+		}
 		const prefix = agent.messages.slice(0, tailStart);
 		if (!prefix.length) return noop;
 
@@ -1157,8 +1187,47 @@ export class InceptionRuntime {
 	}
 
 	async flush(): Promise<void> {
+		try {
+			this.rag.flush();
+		} catch {
+			// ignore
+		}
 		for (const sid of this.sessions.keys()) this.persistNow(sid);
 		await this.store.flush();
+	}
+
+	// -----------------------------------------------------------------------
+	// R6 — built-in lossless RAG (see ./rag)
+	// -----------------------------------------------------------------------
+
+	/**
+	 * RPC `rag.search` / the `recall` tool seam: search this session's archive
+	 * for a query. Never throws — a disabled switch or a missing/corrupt index
+	 * yields `{ ok: true, enabled, total: 0, hits: [] }`.
+	 */
+	ragSearch(sessionId: string, query: string, opts: { limit?: number; agent?: string; before?: number } = {}) {
+		return ragSearch(sessionId, query, opts);
+	}
+
+	/** Write anything the buffered log indexer is holding (also called by flush/shutdown). */
+	async ragFlush(): Promise<number> {
+		try {
+			return this.rag.flush();
+		} catch {
+			return 0;
+		}
+	}
+
+	/** The `recall` tool body: scoped to the calling agent's own session. */
+	private handleRecall(agent: AgentState, args: any): string {
+		const query = String(args?.query ?? "");
+		const before = typeof args?.before === "number" && Number.isFinite(args.before) ? args.before : undefined;
+		const res = ragSearch(agent.def.sessionId, query, {
+			limit: typeof args?.limit === "number" ? args.limit : undefined,
+			agent: typeof args?.agent === "string" && args.agent.trim() ? args.agent : undefined,
+			before,
+		});
+		return formatRecallResult(res);
 	}
 
 	// -----------------------------------------------------------------------
@@ -2095,6 +2164,9 @@ export class InceptionRuntime {
 				const text = await execWebSearch(safeArgs, signal);
 				return { output: text, ok: true };
 			}
+			case "recall": {
+				return { output: this.handleRecall(agent, safeArgs), ok: true };
+			}
 			case "spawn_agent": {
 				const text = this.handleSpawn(agent, safeArgs);
 				return { output: text, ok: true };
@@ -2684,6 +2756,12 @@ export class InceptionRuntime {
 			agent.abort = null;
 		}
 		this.running.clear();
+		try {
+			this.rag.flush();
+			this.rag.dispose();
+		} catch {
+			// ignore
+		}
 		for (const sid of this.sessions.keys()) this.persistNow(sid);
 		await this.store.flush();
 	}

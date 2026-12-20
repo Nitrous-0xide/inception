@@ -10,6 +10,7 @@ import { ensureDirs, getPaths } from "./config";
 import { randomToken, removeEndpointFile, useTcpTransport, writeEndpointFile } from "./endpoint";
 import { RpcServer, type RpcRequest } from "./protocol";
 import { InceptionRuntime } from "./runtime";
+import { formatRecallResult } from "./rag";
 import { VERSION } from "./version";
 import type { RuntimeEvent } from "./types";
 
@@ -237,6 +238,22 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 				const sessionId = requireSessionId(params, "agent.compact");
 				const ref = params.agent ?? params.agentRef ?? params.name;
 				return await runtime.compactAgent(sessionId, typeof ref === "string" && ref.trim() ? ref : undefined);
+			}
+
+			case "rag.search": {
+				const sessionId = requireSessionId(params, "rag.search");
+				const query = typeof params.query === "string" ? params.query : String(params.q ?? "");
+				const ref = params.agent ?? params.agentRef ?? params.name;
+				const limit =
+					params.limit !== undefined && Number.isFinite(Number(params.limit)) ? Number(params.limit) : undefined;
+				const before =
+					params.before !== undefined && Number.isFinite(Number(params.before)) ? Number(params.before) : undefined;
+				const res = runtime.ragSearch(sessionId, query, {
+					...(limit !== undefined ? { limit } : {}),
+					...(typeof ref === "string" && ref.trim() ? { agent: ref.trim() } : {}),
+					...(before !== undefined ? { before } : {}),
+				});
+				return { ...res, text: formatRecallResult(res) };
 			}
 
 			case "daemon.stop": {

@@ -3109,3 +3109,70 @@ describe("round map — the hub label is always at hub.y + 3 (Render-Rewrite's a
 		expect(canvases).toBeGreaterThan(1000); // the sweep really ran
 	});
 });
+
+// ---------------------------------------------------------------------------
+// R3 — agent-map names: wider label budgets + step-down ladders
+// ---------------------------------------------------------------------------
+
+describe("R3 — agent map shows fuller agent names", () => {
+	test("a long face name and a long orbit name survive on a modest canvas", () => {
+		const agents: AgentDef[] = [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "c1", name: "Coordinator", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+			makeAgent({ id: "d1", name: "Researcher", layer: 2, parentId: "c1", status: "running", createdAt: 20 }),
+		];
+		const r = renderRoundMap({
+			width: 48,
+			height: 22,
+			tick: 0,
+			selectedAgentId: "r",
+			rootAgentId: "r",
+			showTask: true,
+			links: [],
+			agents,
+		});
+		expect(r.fallback).toBe(false);
+		const text = r.lines.join("\n");
+		// both names used to be cut at the old 8-ish-column caps on a canvas this size
+		expect(text).toContain("Coordinator");
+		expect(text).toContain("Researcher");
+	});
+
+	test("the full long names are drawn on a roomy canvas without collisions", () => {
+		const agents: AgentDef[] = [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "c1", name: "Coordinator", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+			makeAgent({ id: "c2", name: "Implementer", layer: 1, parentId: "r", status: "running", createdAt: 11 }),
+			makeAgent({ id: "d1", name: "Researcher", layer: 2, parentId: "c1", status: "running", createdAt: 20 }),
+			makeAgent({ id: "d2", name: "Verifier", layer: 2, parentId: "c2", status: "running", createdAt: 21 }),
+		];
+		const r = renderRoundMap({
+			width: 120,
+			height: 34,
+			tick: 0,
+			selectedAgentId: "r",
+			rootAgentId: "r",
+			showTask: true,
+			links: [],
+			agents,
+		});
+		expect(r.fallback).toBe(false);
+		const text = r.lines.join("\n");
+		for (const name of ["Coordinator", "Implementer", "Researcher", "Verifier"]) {
+			expect(text).toContain(name);
+		}
+		// still deterministic
+		expect(
+			renderRoundMap({
+				width: 120,
+				height: 34,
+				tick: 0,
+				selectedAgentId: "r",
+				rootAgentId: "r",
+				showTask: true,
+				links: [],
+				agents,
+			}).lines,
+		).toEqual(r.lines);
+	});
+});

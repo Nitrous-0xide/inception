@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { SLASH_COMMANDS } from "../src/commands";
+import { DICTATION_ENV, resetDictation, setDictationRunner } from "../src/dictation";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +16,7 @@ import {
 	dispatchSlashCommand,
 	findAgentByName,
 	imageBaseName,
+	inputCaretIndex,
 	parseKeys,
 	pendingAttachments,
 	pruneLinks,
@@ -26,6 +28,7 @@ import {
 	pasteClipboard,
 	queueImageAttachment,
 	scrollTranscript,
+	setInputCaret,
 	submitInput,
 	syncCommandPalette,
 	toggleCollapsed,
@@ -559,6 +562,24 @@ describe("key parsing", () => {
 		expect(parseKeys("\x1b[Z")).toEqual([{ type: "tab", shift: true }]);
 		expect(parseKeys("\x1b[5~")).toEqual([{ type: "pgup" }]);
 		expect(parseKeys("\x1b[6~")).toEqual([{ type: "pgdn" }]);
+		// Caret keys (R5): Left/Right/Home/End/Delete, in both the CSI and
+		// the SS3 / "~" spellings terminals actually emit. All five are pure
+		// key tokens — the caret itself lives in state, not in the parser.
+		expect(parseKeys("\x1b[D")).toEqual([{ type: "left" }]);
+		expect(parseKeys("\x1bOD")).toEqual([{ type: "left" }]);
+		expect(parseKeys("\x1b[C")).toEqual([{ type: "right" }]);
+		expect(parseKeys("\x1bOC")).toEqual([{ type: "right" }]);
+		expect(parseKeys("\x1b[H")).toEqual([{ type: "home" }]);
+		expect(parseKeys("\x1bOH")).toEqual([{ type: "home" }]);
+		expect(parseKeys("\x1b[1~")).toEqual([{ type: "home" }]);
+		expect(parseKeys("\x1b[F")).toEqual([{ type: "end" }]);
+		expect(parseKeys("\x1bOF")).toEqual([{ type: "end" }]);
+		expect(parseKeys("\x1b[4~")).toEqual([{ type: "end" }]);
+		expect(parseKeys("\x1b[3~")).toEqual([{ type: "delete" }]);
+		// Up / Down keep their old meaning: the caret keys must not have
+		// displaced the transcript scroll.
+		expect(parseKeys("\x1b[A")).toEqual([{ type: "up" }]);
+		expect(parseKeys("\x1b[B")).toEqual([{ type: "down" }]);
 		// Unknown CSI and Alt+key are ignored.
 		expect(parseKeys("\x1b[1;5C")).toEqual([]);
 		expect(parseKeys("\x1ba")).toEqual([]);
@@ -1193,6 +1214,76 @@ describe("submitInput prompt path", () => {
 	});
 });
 
+
+// ---------------------------------------------------------------------------
+// R5 — the input caret must never outlive the text it indexes
+// ---------------------------------------------------------------------------
+
+describe("inputCursor resets wherever state.input is cleared", () => {
+	/** Move the caret into the middle of a non-empty prompt. */
+	function withCaret(state: ClientState, input: string) {
+		state.input = input;
+		setInputCaret(state, 1);
+		expect(state.inputCursor).toBe(1);
+		expect(inputCaretIndex(state)).toBe(1);
+	}
+
+	test("submitInput clears it on a successful prompt", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.prompt", () => ({ ok: true }));
+		withCaret(state, "hello");
+		await submitInput(ctx, " hello ");
+		expect(state.input).toBe("");
+		expect(state.inputCursor).toBeUndefined();
+		expect(inputCaretIndex(state)).toBe(0);
+	});
+
+	test("submitInput clears it even when the prompt is rejected locally", async () => {
+		const { ctx, state } = makeCtx();
+		withCaret(state, "/nope");
+		await submitInput(ctx, "/nope");
+		expect(state.input).toBe("");
+		expect(state.inputCursor).toBeUndefined();
+	});
+
+	test("submitInput clears it on an empty (no-op) submit too", async () => {
+		const { ctx, state } = makeCtx();
+		withCaret(state, "ab");
+		await submitInput(ctx, "   ");
+		expect(state.input).toBe("");
+		expect(state.inputCursor).toBeUndefined();
+	});
+
+	test("submitInput clears it when the RPC throws", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("session.prompt", () => {
+			throw new Error("socket closed");
+		});
+		withCaret(state, "abc");
+		await submitInput(ctx, "abc");
+		expect(state.input).toBe("");
+		expect(state.inputCursor).toBeUndefined();
+	});
+
+	test("clearComposer (Ctrl+U / Esc clear) drops it", () => {
+		const { state } = makeCtx();
+		withCaret(state, "abc");
+		expect(clearComposer(state)).toBe(true);
+		expect(state.input).toBe("");
+		expect(state.inputCursor).toBeUndefined();
+		expect(inputCaretIndex(state)).toBe(0);
+	});
+
+	test("a fresh prompt typed after a reset appends at the end", () => {
+		const { state } = makeCtx();
+		withCaret(state, "abc");
+		clearComposer(state);
+		state.input = "xy";
+		// undefined means "at the end" — the old append-only behaviour
+		expect(inputCaretIndex(state)).toBe(2);
+	});
+});
+
 // ---------------------------------------------------------------------------
 // Collapsed details (Ctrl+T)
 // ---------------------------------------------------------------------------
@@ -1361,6 +1452,28 @@ describe("/paste", () => {
 // Image attachments (/image)
 // ---------------------------------------------------------------------------
 
+/**
+ * Every temp dir makeImageDir() creates in this process. The fixture writes a
+ * 6 MB big.png plus six small files per call and there are ~25 call sites, so
+ * without this the suite leaks >150 MB into %TEMP% per run (676 orphaned
+ * inception-tui-img-* dirs had accumulated before this was added). Cleaned in
+ * the afterAll below — by explicit path, never by glob, because a glob would
+ * also delete dirs belonging to a concurrently running test process.
+ */
+const imageDirs: string[] = [];
+
+// Idempotent: force + recursive tolerates a dir that is already gone.
+afterAll(() => {
+	for (const d of imageDirs) {
+		try {
+			rmSync(d, { recursive: true, force: true });
+		} catch {
+			// best effort — a locked file on Windows must not fail the suite
+		}
+	}
+	imageDirs.length = 0;
+});
+
 /** Real temp image files: the /image path check stat()s them. */
 function makeImageDir(): {
 	dir: string;
@@ -1374,6 +1487,7 @@ function makeImageDir(): {
 	folderPng: string;
 } {
 	const dir = mkdtempSync(join(tmpdir(), "inception-tui-img-"));
+	imageDirs.push(dir);
 	const png = join(dir, "one.png");
 	writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 	const jpg = join(dir, "two.jpg");
@@ -2166,6 +2280,100 @@ describe("/compact", () => {
 		await dispatchSlashCommand(ctx, "/compact");
 		expect((state.agents["a-to"] as any).contextTokens).toBe(8400);
 		expect((state.agents["a-to"] as any).contextPercent).toBeUndefined();
+	});
+});
+
+// ---------------------------------------------------------------------------
+// R6 /recall — the slash command reaches the daemon's rag.search RPC
+// ---------------------------------------------------------------------------
+
+describe("/recall (R6 lossless RAG)", () => {
+	test("is registered, sends rag.search and surfaces the formatted result in the banner", async () => {
+		expect(SLASH_COMMANDS.some((c) => c.name === "recall")).toBe(true);
+		const { ctx, state, client } = makeCtx();
+		client.on("rag.search", () => ({
+			ok: true,
+			enabled: true,
+			query: "needle",
+			total: 3,
+			hits: [{ id: "h1" }],
+			text: 'recall: 1 of 3 archived chunks for "needle"\n\n1. [score 1.000 · bm25 · compacted] agent TO\n   >> #2 user: the NEEDLE TEXT verbatim',
+		}));
+		expect(await dispatchSlashCommand(ctx, "/recall needle")).toBe(true);
+		expect(client.calls).toEqual([{ method: "rag.search", params: { sessionId: "s1", query: "needle" } }]);
+		expect(state.banner?.level).toBe("info");
+		expect(state.banner?.text).toContain("recall: 1 of 3 archived chunks");
+		expect(state.banner?.text).toContain("NEEDLE TEXT verbatim");
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+	});
+
+	test("without a query it shows usage and makes no RPC", async () => {
+		const { ctx, state, client } = makeCtx();
+		expect(await dispatchSlashCommand(ctx, "/recall")).toBe(true);
+		expect(client.calls).toHaveLength(0);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("Usage: /recall <query>");
+	});
+
+	test("a daemon error surfaces as an error banner", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("rag.search", () => ({ ok: false, error: "index locked" }));
+		expect(await dispatchSlashCommand(ctx, "/recall needle")).toBe(true);
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("index locked");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// R7 /dictate — the slash-command twin of Ctrl+G
+// ---------------------------------------------------------------------------
+
+describe("/dictate (R7 built-in dictation)", () => {
+	test("is registered in SLASH_COMMANDS and advertised in HELP_TEXT", async () => {
+		expect(SLASH_COMMANDS.some((c) => c.name === "dictate")).toBe(true);
+		const { ctx, state } = makeCtx();
+		await dispatchSlashCommand(ctx, "/help");
+		expect(state.banner?.text).toContain("/recall /dictate");
+		expect(state.banner?.text).toContain("Ctrl+G: dictate");
+	});
+
+	test("off by default: /dictate is consumed and is a complete no-op", async () => {
+		const saved = process.env[DICTATION_ENV];
+		delete process.env[DICTATION_ENV];
+		try {
+			const { ctx, state, client } = makeCtx();
+			expect(await dispatchSlashCommand(ctx, "/dictate")).toBe(true);
+			expect(state.input).toBe("");
+			expect(state.banner ?? null).toBeNull();
+			expect(client.calls).toHaveLength(0);
+		} finally {
+			if (saved === undefined) delete process.env[DICTATION_ENV];
+			else process.env[DICTATION_ENV] = saved;
+		}
+	});
+
+	test("with a fake runner the transcript lands at the caret", async () => {
+		const saved = process.env[DICTATION_ENV];
+		process.env[DICTATION_ENV] = "1";
+		setDictationRunner(async () => ({ code: 0, stdout: "hello from voice", stderr: "" }));
+		try {
+			const { ctx, state } = makeCtx();
+			state.input = "say  please";
+			state.inputCursor = 4;
+			expect(await dispatchSlashCommand(ctx, "/dictate")).toBe(true);
+			// the runner resolves on a microtask; let the fire-and-forget flow finish
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(state.input).toBe("say hello from voice please");
+			expect(state.inputCursor).toBe(20);
+			expect(state.banner ?? null).toBeNull();
+			const host = state as ClientState & { dictating?: boolean };
+			expect(host.dictating).toBe(false);
+		} finally {
+			resetDictation();
+			setDictationRunner(null);
+			if (saved === undefined) delete process.env[DICTATION_ENV];
+			else process.env[DICTATION_ENV] = saved;
+		}
 	});
 });
 

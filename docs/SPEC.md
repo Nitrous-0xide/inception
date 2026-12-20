@@ -322,8 +322,10 @@ format.ts). Layout:
   `height` lines of `width` columns. Read defensively (`state.mapFullscreen === true`),
   so a state without the field simply means off.
 - Left = conversation of `state.selectedAgentId`: title line with agent name, layer,
-  status glyph, `(Tab: switch agent)` (replaced by a `⌄ collapsed (Ctrl+T)` hint while
-  `state.collapsed`); then log entries from `state.logs[id]`
+  status glyph (plus a `⌄ collapsed (Ctrl+T)` hint while `state.collapsed`; the
+  Tab-to-switch hint lives only in the footer — R2 removed the duplicated title hint and
+  the `─` rubric row, so the title is followed directly by the transcript);
+  then log entries from `state.logs[id]`
   (types: user, assistant, tool_call, tool_result, info, error, message_in,
   message_out) with colors/icons. Every user / assistant / message_in / message_out
   entry opens with a speaker label (`YOU` in caps; otherwise the agent, sender or recipient
@@ -338,15 +340,24 @@ format.ts). Layout:
   (`src/markdown.ts`): headings, bold, italic, inline code, fenced code blocks, bullet
   and ordered lists, blockquotes, horizontal rules, links. Live pending stream from
   `state.pending[id]` (reasoning shown dim italic as `… thinking: ...`, content
-  appended with cursor `▍`). When `state.collapsed` is true (Ctrl+T), reasoning folds
+  appended with a steady cursor `▍`). When `state.collapsed` is true (Ctrl+T), reasoning folds
   to a single `… thinking (N chars)` line and tool_call / tool_result rows are capped at
-  one line each (their `⚙`/`↳` prefixes stay). A `user` entry carrying `images` (file
+  one line each (their `⚙`/`↳` prefixes stay). **R1:** in collapsed mode a run of
+  consecutive tool-bucket entries containing **≥ 2 `tool_call` entries** folds into ONE
+  pure summary row — `⚙ N tool calls · <name> ×<n> · …` (first-seen tool order, counts of
+  `tool_call` entries, names clamped like a single tool row, middle-dot separators) — and
+  if any `tool_result` in the run has `ok === false` the row appends ` · M failed` in bold
+  red (the run stays folded). Runs with fewer than 2 calls render per-entry as before; the
+  expanded view is byte-identical to the pre-R1 renderer. The summary is built directly
+  with `blockLines()` (never through the per-entry memo) and reads only entry fields (no
+  `state.tick`). A `user` entry carrying `images` (file
   paths) closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line — same
   speaker bar, same continuation indent, truncated to the pane width. Honor
   `state.scrollOffset` lines up from bottom; show scroll indicator when > 0. An empty transcript (and the no-agent pane) shows the same cat face
-  (`faceSplash()`, centred, the `LOGO_PINK` slate ramp — the constant keeps
+  (`faceSplash()`, centred, steady in `LOGO_PINK[0]` — the constant keeps
   its historical name — `null` when it does not fit) above the hint text;
-  there is no multi-line art.
+  there is no multi-line art. The conversation pane title uses `chrome = 1` (title only, no
+  rubric row), so the transcript receives every remaining body row.
 - The conversation title row also carries the CONTEXT GAUGE for the selected agent
   (`contextGauge(agent, room)`): ` ctx <N>%` plus an 8-cell bar `[███░░░░░]`
   (`CONTEXT_BAR_CELLS` 8, `█`/`░`, rounded from the same number as the label). Colour by fill
@@ -356,9 +367,8 @@ format.ts). Layout:
   `contextLimit` (ground truth, `tokens / limit`) with `contextPercent` as the fallback
   (`contextUseOf`); a snapshot carrying none of them draws no gauge. The gauge is
   tick-stable — it never reads `state.tick`, so it is byte-identical every frame. It is
-  dropped bar-first and then entirely as the row runs out of room, never pushes the
-  switch-agent hint out, and is never drawn below `CONTEXT_GAUGE_MIN_W` (40 columns of
-  conversation pane).
+  dropped bar-first and then entirely as the row runs out of room, and is never drawn
+  below `CONTEXT_GAUGE_MIN_W` (40 columns of conversation pane).
 - Right top = **AGENT MAP** (`◆ AGENT MAP`, the single section that replaces the old AGENT
   TREE + LIVE LINKS pair). Primary is the round canvas from `renderRoundMap()` (described
   in the next bullet); the row view below is the fallback used when the canvas cannot be
@@ -401,6 +411,8 @@ format.ts). Layout:
   (`BLINK_PERIOD` 6, `BLINK_ON_TICKS` 3, `orbitBlinkOn(agentId, tick) = mod(tick +
   hashStr(agentId), 6) < 3`, bright = the angle-selected glyph, dim = `∘`), phase-locked
   with render.ts (`ORBIT_BLINK_PERIOD` 6 / `ORBIT_BLINK_ON` 3, `ORBIT_BLINK_OFF_COLOR` 240).
+  **R3:** during the bright half, cardinal dots (`o` angle) pulse to `•` with period 4
+  (`orbitBrightGlyph`, phase-offset by agent id) — still only glyphs from `{ o, ∘, • }`.
   `nodes: RoundMapNode[]` carries `kind: "face" | "orbit"`, `ring` (0 = the hub, 1 = inner
   ring, …) and `supervisorId?` (the hub itself carries an empty one); `slot` is the
   0-based index on its ring for a face and `-1` for the hub (TO) and the dots — so `slot
@@ -414,8 +426,15 @@ format.ts). Layout:
   with exactly one animated `●` per link, visually distinct from the solid spokes. The
   hub's label (`▸<glyph><Name>`) sits below its box (above when the bottom is tight); a
   ring-1 face's label is under the face; dot names are tried right, left, below, above, then
-  the diagonals and the rows two away, and are truncated step by step (caps 8 → 6 → 5 → 4 → 3,
-  floor 3 columns). `renderRoundMap` returns `fallback: true` (blank canvas, `nodes: []`) when
+  the diagonals and the rows two away, and are truncated step by step (caps 12 → 10 → 8 → 6
+  → 5 → 4 → 3, floor 3 columns). **R3 name budgets:** face labels scale up to 14 columns
+  (`max(LABEL_MIN + 2, min(14, floor(width * 0.3)))`) and step down through 12/10/8/6/5/4
+  caps (selected labels never go below `LABEL_MIN + 2` so `▸` + ≥3 name chars + `…` fit);
+  dot labels start at `DOT_LABEL_MAX` 12. In `render.ts` `colourRoundLine` every
+  non-selected face/hub label run carries a phase-offset 4-tick brightness shimmer (the
+  selected node keeps its fixed bold 231/bg 236 highlight), and the pixel map draws an
+  expanding accent-soft pulse ring (period 6, dividing the 24-tick overlay period) around
+  the selected node. `renderRoundMap` returns `fallback: true` (blank canvas, `nodes: []`) when
   the height is ≤ 0, the width is < 30 or the height < 10 (`ROUND_MIN_W` / `ROUND_MIN_H`),
   there are no agents, no layer-1 face is visible (only TO left, or only layer ≥ 2 agents),
   faces + hub exceed `roundSlotCap`, the rings do not fit (`starRings` null),
@@ -435,22 +454,31 @@ format.ts). Layout:
 - Command palette (while the input starts with `/`): drawn directly above the input
   rule, only when `H >= 10`; its rows come out of the body budget. One header row plus at
   most 11 item rows — `paletteH = Math.min(1 + items.length, Math.max(2, Math.min(12,
-  H - chromeH - inputH - attachH - 2)))` — so with the 16 registered commands the
-  list can never show them all: at the full 12-row cap 5 are hidden (and a shorter
+  H - chromeH - inputH - attachH - 2)))` — so with the 18 registered commands the
+  list can never show them all: at the full 12-row cap several are hidden (and a shorter
   terminal hides more); the list windows with the selection
   (`start = clamp(selected - floor(avail / 2), 0, items.length - avail)`). The header shows
-  the selected index (1-based) and the count in the list (`items.length` — `3/16` for the
+  the selected index (1-based) and the count in the list (`items.length` — `3/18` for the
   unfiltered palette; the denominator is the FILTERED count).
 - Use sensible 256-color styling; reset at line ends. No `Date.now()` dependence for
   determinism except static formatting of timestamps already in entries.
-- Animation is colour-only except for the streaming cursor, and a pure function of
-  `state.tick` (`cycleColor` / `breatheColor` / `animPhase`): the cat face pulsing through
-  `LOGO_PINK`, the `◆` section marks pulsing (`BRAND_PULSE`), breathing `● connected` /
-  `○ offline`, a slots counter that shimmers once `running >= max`, breathing queued and
-  error status colours, the map's orbit dots blinking (`ORBIT_BLINK_PERIOD` 6 /
-  `ORBIT_BLINK_ON` 3), a link's `●` pulse (`DOT_PULSE`) with a ping travelling along the
-  dotted path, a breathing `⇄`, a shimmering newest round-table row, and the streaming
-  cursor `▍` drawn dark for one frame in `CURSOR_BLINK_PERIOD` (6).
+- **Animation (R4 calmer main pane + R3 livelier map)**, pure function of `state.tick`:
+  - Main pane / chrome are steady: the streaming cursor `▍` is always drawn in
+    `STREAM_CURSOR_COLOR` 110 (no blink, no tick colour; `pendingLines` slot fields are
+    constant), the `◆` brand marks are static bold 110, `● connected` / `○ offline` are
+    static fg 108 / 167, a saturated slots counter is static 167, queued/error status
+    colours are static 180 / 167, the unread-inbox badge is static bold 180, the
+    empty-transcript splash face is static `LOGO_PINK[0]`, and round-table rows (including
+    the newest) are static (240 / 244 / 245). Row-wire `⇄` / `●` keep their tick-driven
+    position but use static colours (109 / 110).
+  - Map stays alive: orbit dots blink (glyph + colour, `ORBIT_BLINK_PERIOD` 6 /
+    `ORBIT_BLINK_ON` 3) and pulse their bright glyph (`o` ↔ `•`); non-selected face/hub
+    label runs shimmer on a 4-tick ramp; a link's `●` pulses (`DOT_PULSE`) and the path's
+    two-cell bright wave slides along the dotted path (`animPhase(tick, 8, …)`); the pixel
+    map's selected halo ring expands over 6 ticks (24-tick period preserved).
+  - Still tick-driven and test-pinned: the header cat face walks `LOGO_PINK` (`cycleColor`)
+    and the running status spinner glyph cycles (`statusGlyph`). `CURSOR_BLINK_PERIOD` /
+    `BRAND_PULSE` / `breatheColor` are gone.
 - **Per-entry render memo.** `entryLines()` is a pure function of (the entry's fields, `w`,
   `showTs`, `collapsed`), so the wraps it produces are memoised: a `WeakMap` keyed by the
   entry OBJECT (so the cache dies with the state and cannot leak between tests) holding up
@@ -481,17 +509,28 @@ commands handled locally —
 lists up to 5 model ids from the active provider via `models.list`, then `… (+N more)`;
 `/model <id>` / `/model auto` switch the model), `/models [provider]`, `/providers`,
 `/image <path|clear>` (alias `/img`), `/cleanup`, `/help`, `/cancel <name>`,
-`/sessions`, `/select <name>`, `/new [title]`, `/version`, `/quit`, `/exit`, `/paste` (attaches the OS clipboard
+`/sessions`, `/select <name>`, `/new [title]`, `/version`, `/recall <query>` (R6 — calls
+`rag.search` with `{ sessionId, query }` and shows the formatted recall result in the banner;
+no query → `Usage: /recall <query>`), `/dictate` (R7 — `launchDictation`, the slash twin of
+Ctrl+G; a no-op when dictation is off), `/quit`, `/exit`, `/paste` (attaches the OS clipboard
 image; takes no arguments), `/compact [name]` (summarise that agent's model-facing history;
 no name targets the session's root agent; never falls through to a prompt); other text →
 `client.call("session.prompt", { sessionId, text, images? })` (send `images` only when
 `state.attachments` is non-empty, so a plain prompt's params stay `{ sessionId, text }`);
-clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (three tiers, below), Ctrl+N
+clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (dictation cancel first, then
+the three tiers below), Ctrl+N
 (cycle to the next session tab, forward only), Tab /
 Shift-Tab cycle the selected agent (tree order via `renderTreeRows`), Up/Down scroll the
-transcript `WHEEL_STEP_LINES` (3) lines per press, PgUp/PgDn scroll a page, Ctrl+A toggles
+transcript `WHEEL_STEP_LINES` (3) lines per press, PgUp/PgDn scroll a page, Left/Right move
+the prompt caret one codepoint (`moveInputCaret`), Home/End jump the caret
+(`setInputCaret` 0 / end), Delete removes the codepoint at the caret (`deleteInputAtCaret`),
+Ctrl+A toggles
 `state.mapFullscreen` (full-screen map; see the render.ts contract above), Ctrl+T toggles
-`state.collapsed` (folds reasoning and tool_call / tool_result rows to single lines),
+`state.collapsed` (folds reasoning and tool_call / tool_result rows to single lines; in
+collapsed mode a run of ≥2 consecutive tool calls folds into one counted summary row via
+`toolRunSummary`), Ctrl+G starts dictation (`launchDictation`; no-op unless
+`INCEPTION_DICTATION` is enabled; the two Ctrl+Tab CSI aliases map to the same key
+`{ type: "ctrl", key: "g" }`),
 Ctrl+V pastes the clipboard (`ctrlVPaste` / `pasteClipboard`: an image attaches, text is
 typed into the prompt, an empty clipboard shows `paste: no image on the clipboard`, and the
 transient `READING_CLIPBOARD_BANNER` — `reading the clipboard…` — covers the probe),
@@ -502,13 +541,14 @@ updates links (`LinkState`, pair key = sorted ids joined by `|`, TTL 12s pruned 
 loop), pending streams, and returns true when a redraw is needed. Catch RPC errors and show
 in `state.banner`.
 
-`HELP_TEXT` is a hand-maintained literal of 424 characters: a short prefix
-(`Type / for commands (↑/↓ select · Tab complete · Enter run)`), the 15-token command chain and
-the key help, joined by ` · `. It gained `/new` and `/version` on the chain and two hints on the
-key tail. Both halves, verbatim:
+`HELP_TEXT` is a hand-maintained literal: a short prefix
+(`Type / for commands (↑/↓ select · Tab complete · Enter run)`), the command chain and
+the key help, joined by ` · `. It carries `/new /version /recall /dictate` on the chain,
+the caret hints (`Left / Right / Home / End: move caret · Del: delete at caret`) and
+`Ctrl+G: dictate` on the key tail. Both halves, verbatim:
 
-    /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version
-    Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab
+    /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version /recall /dictate
+    Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate
 
 The literal is
 hand-maintained, NOT derived from `SLASH_COMMANDS`: its order is not the registry order and
@@ -516,9 +556,11 @@ it omits `/exit`. It is shown as a single footer line — the banner takes over 
 and is flattened (`oneLine`) and truncated to `W - 4`, so the tail is cut off with `…` at
 narrow widths.
 
-`Esc` is a three-tier ladder, checked in this order
-(`tui.ts` `case "esc"`, `ESC_INTERRUPT_WINDOW_MS` 600):
+`Esc` ladder, checked in this order (`tui.ts` `case "esc"`, `ESC_INTERRUPT_WINDOW_MS` 600):
 
+0. **Dictation listening** — `cancelDictation(host)` bumps the generation, kills the engine
+   child, drops any late transcript, clears `dictating` and the banner, and breaks. It never
+   touches `state.input` and never interrupts the agent turn.
 1. **Session picker open** — `Esc` closes the picker (`sessionPickerEsc` → `null`) and
    never interrupts. Nothing else happens on that press.
 2. **Input non-empty, or the command palette open** — `Esc` clears `state.input` and
@@ -709,8 +751,10 @@ goes through a try/catch and the default sink is `process.stderr.write`.
 : Promise<{ runtime: InceptionRuntime; server: RpcServer; stop: () => Promise<void> }>`
 and runs when `import.meta.main`. Methods to handle (delegate to runtime; wrap errors):
 `ping`, `session.create`, `session.list`, `session.attach`, `session.prompt`,
-`agent.cancel`, `session.delete`, `wire.clear`, `context.get`, `agent.compact`, `maxagents.get`, `maxagents.set`,
-`daemon.stop`. `session.prompt` accepts an optional `images: string[]` (local file
+`agent.cancel`, `session.delete`, `wire.clear`, `context.get`, `agent.compact`, `rag.search`, `maxagents.get`, `maxagents.set`,
+`daemon.stop`. `rag.search` takes `{ sessionId, query?, q?, limit?, agent?, before? }` and
+returns `{ ...RagSearchResult, text: formatRecallResult(res) }` from `runtime.ragSearch`.
+`session.prompt` accepts an optional `images: string[]` (local file
 paths) and may omit `text` for an image-only prompt — it forwards to
 `runtime.prompt(sessionId, text, params.images)`. `wire.clear` takes `{ sessionId }` and
 returns `{ ok, cleared }` from `runtime.clearWire`.
@@ -743,6 +787,8 @@ class InceptionRuntime {
   clearWire(sessionId: string): Promise<{ ok: boolean; cleared: number }>;
   contextInfo(sessionId: string, agentRef?: string | null): { agent: string; agentId: string; tokens: number; limit: number; percent: number; messages: number; threshold: number };
   compactAgent(sessionId: string, agentRef?: string | null): Promise<{ ok: boolean; agent: string; agentId: string; before: number; after: number; messagesBefore: number; messagesAfter: number; error?: string }>;
+  ragSearch(sessionId: string, query: string, opts?: { limit?: number; agent?: string; before?: number }): RagSearchResult;
+  ragFlush(): Promise<number>;
   getSession(sessionId: string): SessionDef | null;
   flush(): Promise<void>;
   shutdown(): Promise<void>;
@@ -1037,7 +1083,9 @@ export default renderMapOverlay;
   onto a `Canvas` with the shared rasterizer and then quantised to a fixed **16-entry**
   palette before encoding (the palette is private; the encoder's cost is linear in its
   size). The cell size is clamped to 4–64 px per side (`DEFAULT_CELL` 10 × 20), and
-  animation is phase-locked to `state.tick`.
+  animation is phase-locked to `state.tick`; the selected node additionally carries an
+  expanding accent-soft pulse ring on a 6-tick period (`drawFace`, R3), a divisor of the
+  overlay's 24-tick period.
 - **`__mapGfxInternals`** is a test-only escape hatch ("do not use them as API — they are
   an implementation detail of this module"); it is not part of the contract above.
 
@@ -1046,3 +1094,157 @@ export default renderMapOverlay;
 Each module owner writes `test/<module>.test.ts` with fast deterministic tests (mock
 servers/fake chat functions; never require network in tests). Run `bun test
 test/<module>.test.ts`. Report files written, tests run, and any contract deviations.
+
+---
+
+## v0.1.12 pending features — implementation contract (R1–R8)
+
+This section records the shipped design of the pending-request batches (`PENDING-v0.1.12-REQUESTS.md`).
+
+### R1 — collapsed tool-call runs (`src/render.ts`)
+
+- `toolRunSummary(entries, w, showTs)` builds ONE `blockLines()` row per collapsed run of
+  consecutive `"tool"`-bucket entries containing **≥ 2 `tool_call` entries**:
+  `⚙ N tool calls · <name> ×<n> · …` (first-seen order; `×` count per raw tool name,
+  clamped like a single call row; `· M failed` suffix in bold fg 167 when any
+  `tool_result` in the run has `ok === false`; the run stays folded).
+- The run scanner lives in `renderConversationPane` and is gated on `collapsed === true`; a
+  run with fewer than 2 calls renders its entries exactly as before, and `entryLines`
+  (expanded mode) is untouched. The summary never enters `ENTRY_LINES_CACHE`, never reads
+  `state.tick`, and is deterministic for a deep-cloned state. Tests: `test/render.test.ts`
+  `R1 collapsed tool-call runs …`.
+
+### R2 — cleaner conversation frame (`src/render.ts`)
+
+- The duplicated `(Tab: switch agent)` / `(Tab ⇄)` right-hand hint is removed from the
+  conversation title row (both agent and no-agent branches); the footer keeps the single
+  `Tab switch` hint.
+- The `─` rubric row under the title is removed: `chrome = 1` for every `h`, so the title
+  row is followed directly by transcript rows and the conversation gains one row of height.
+  `slice(2, -3)` / `slice(1, -3)` body assertions still see the divider on every body row.
+
+### R3 — agent map names + animation (`src/mapview.ts`, `src/render.ts`, `src/mapgfx.ts`)
+
+- Face labels scale with width: `maxLabel = max(LABEL_MIN + 2, min(14, floor(width * 0.3)))`
+  and step through caps `[maxLabel, 12, 10, 8, 6, 5, 4]` (never below `LABEL_MIN + 2` for a
+  selected label so `▸` + ≥3 name chars + `…` fit). Dot labels start at `DOT_LABEL_MAX = 12`
+  with ladder `[12, 10, 8, 6, 5, 4, 3]`. All collision/one-column-separation/anchor
+  invariants still hold (the full label is always preferred before a shorter cap).
+- Orbit bright glyphs: `orbitBrightGlyph(agentId, th, tick)` pulses cardinal dots (`o`)
+  between `o` and `•` with period 4, phase from the agent-id hash, while the shared
+  `orbitBlinkOn` 6-tick 3-on/3-off schedule and `∘` dim glyph are unchanged; the alphabet
+  stays `{ o, ∘, • }` and the star cells stay fixed.
+- `colourRoundLine`: non-selected face/hub **label** runs (`iz < 0`, `kind === "face"`)
+  shimmer on a 4-value brightness ramp (layer 0 `[255,253,251,252]`; others
+  `[base, base+8, base+4, base+6]` capped at 231), phase-offset by `hashStr(agentId) % 4`.
+  Selected zones keep fixed bold 231 / bg 236. Robot-face boxes stay static.
+- Pixel overlay (`mapgfx.ts` `drawFace`): besides the accent halo ring, a second
+  `COL.accentSoft` ring expands over `mod(tick, 6) / 6` from `haloR` to `1.38 × haloR`.
+  Period 6 divides the overlay's `lcm(6, 8) = 24` period, so `tick` vs `tick+24` stay
+  byte-identical and the memo contract is preserved.
+- Tests: `test/render.test.ts` `R3 map animation with only face nodes`, `test/mapview.test.ts`
+  `R3 — agent map shows fuller agent names`.
+
+### R4 — calmer main pane (`src/render.ts`)
+
+- Steady (no tick dependence): streaming cursor `▍` (`STREAM_CURSOR_COLOR = 110`, always
+  drawn; the pending memo slot's cursor fields are constant), header `● connected` /
+  `○ offline` (static 108 / 167), saturated slots counter (static 167), queued/error
+  status colours (static 180 / 167), title `✉ N` inbox badge (static bold 180),
+  `◆` brand marks in section headers and command palette (static bold 110), the
+  empty-transcript splash face (static `LOGO_PINK[0]`), round-table rows including the
+  newest (static 240 / 244 / 245), and row-wire `⇄` / `●` colours (static 109 / 110 — the
+  dot still steps cell by cell). `BRAND_PULSE`, `breatheColor` and `CURSOR_BLINK_PERIOD`
+  are removed.
+- Still tick-driven: header cat face `cycleColor(tick, LOGO_PINK)` (pinned), running
+  status spinner glyph (`statusGlyph`), round-map orbit blink + colour, link `●` pulse
+  (`DOT_PULSE`), path wave `animPhase(tick, 8, -(col + row * 2))`, and the new R3 map
+  animations.
+- Tests: `test/render.test.ts` `R4 calmer main pane — fewer flashing lights`.
+
+### R5 — prompt input caret (`src/tui.ts`, `src/render.ts`, `src/types.ts`)
+
+- `Key` gains `left | right | home | end | delete`; `mapCsi` accepts CSI/SS3 arrows,
+  Home/End (CSI + SS3 + rxvt `1~`/`4~`) and `\x1b[3~`; modified arrows and Insert stay
+  dropped. `ClientState.inputCursor?: number` is a CODEPOINT index into the cleaned input
+  (`undefined` = end). `inputCaretIndex`, `setInputCaret`, `moveInputCaret`,
+  `insertIntoInput`, `backspaceInput`, `deleteInputAtCaret` are the pure helpers; all
+  text input paths (typed text, bracketed paste, clipboard text, dictation) go through
+  `insertIntoInput`, and every `state.input = ""` reset clears `inputCursor`.
+- `wrapInputLines` now returns `{ text, start }` rows so `renderInputLines` draws the
+  steady `█` block at the insertion point, splits the line around it, and windows the
+  ≤4 rows to include the caret row (tail window when the caret is at the end).
+  `cleanInput` is exported for the shared index math. `HELP_TEXT` documents
+  `Left / Right / Home / End` and `Del`.
+- Tests: `test/input-caret.test.ts`, `test/render.test.ts` `input caret`, `test/tui.test.ts`
+  caret key/reset tests.
+
+### R6 — built-in lossless RAG (`src/rag.ts`, `src/runtime.ts`, `src/tools.ts`, `src/daemon.ts`, `src/commands.ts`, `src/tui.ts`)
+
+- Config `readRagConfig()`: env `INCEPTION_RAG` (off/0/false/no/none/disabled vs
+  on/1/true/yes/force/enabled) > `config.json` `rag` key (boolean/string/`{ enabled }`) >
+  default ON; chunkChars 200–8000 (default 1200), maxResults 1–20 (default 5).
+- `recordCompaction()` archives every message in `[0, tailStart)` verbatim and durably
+  (atomic append via `atomicWriteFile`) before `Runtime.compact()` replaces the history;
+  `RagIndexer.pushLog()` buffers log entries in memory and flushes on an unref'd 5 s timer
+  (never synchronously on `logAgent`), with `Runtime.flush()` / `shutdown()` / `ragFlush()`
+  flushing too. `sanitizeForIndex` strips data URLs / long blobs and image parts become a
+  placeholder; chunking is verbatim (oversize messages split without loss).
+- Storage `$INCEPTION_HOME/rag/<sessionId>.jsonl` (`ragDir()`, `ragIndexPath()`,
+  `appendRagChunks()` dedupe by chunk id, `loadRagChunks()` tolerates missing/corrupt lines).
+- Search `searchRagChunks` / `ragSearch`: BM25 (`K1 = 1.2`, `B = 0.75`) over lowercased
+  `[A-Za-z0-9_]+` tokens; if no BM25 hit, char-3-gram similarity fallback
+  (`TRIGRAM_MIN_SHARED = 1`, `TRIGRAM_MIN_RATIO = 0.34`); deterministic tie-break by
+  tsLast then id; `agent` matches id/name case-insensitively; `before` is an inclusive
+  tsLast bound; `formatRecallResult` renders the verbatim parts with provenance.
+- Wiring: BASE tool `recall(query, limit?, agent?, before?)` (also in `RESERVED_TOOLS`),
+  `executeTool` `case "recall"` → `handleRecall`, `Runtime.ragSearch` / `ragFlush`,
+  daemon RPC `rag.search` returning `{ ...res, text }`, slash `/recall <query>` (registry
+  entry appended after `/exit`, TUI dispatch calls `rag.search` and shows the result in
+  the banner; missing query → usage error).
+- Tests: `test/rag.test.ts`, `test/rag-helpers.ts`, `test/tools.test.ts` base-tool array,
+  `test/tui.test.ts` `/recall (R6 lossless RAG)`.
+
+### R7 — built-in dictation (`src/dictation.ts`, `src/tui.ts`, `src/commands.ts`)
+
+- Kill switch `INCEPTION_DICTATION` default OFF (only `1`/`on`/`true` enable); optional
+  `INCEPTION_DICTATION_CMD` argv override (implies enabled only when the flag is on).
+- Keys: `Ctrl+G` = byte `0x07` → `{ type: "ctrl", key: "g" }`; the two Ctrl+Tab encodings
+  `\x1b[9;5u` and `\x1b[27;5;9~` (`DICTATION_CSI_ALIASES`) are accepted as aliases. Tab
+  remains next-agent; the docs state plainly that Windows Terminal swallows Ctrl+Tab.
+- Engine: Windows SAPI desktop via `powershell.exe -NoProfile -Sta -EncodedCommand`
+  (`sapiDictationPlan()`; UTF-16LE base64 script using `System.Speech.Recognition` +
+  `DictationGrammar`), bounded listen window 15 s / hard timeout 30 s; exit codes in
+  `DICTATION_EXIT` map to truthful banner messages (no recogniser, no microphone, engine,
+  timeout, missing). `cleanTranscript` trims/collapses whitespace, strips ANSI/control
+  bytes and PowerShell CLIXML progress noise. Runner is injectable (`setDictationRunner`).
+- Flow: `dictateIntoInput(host, opts)` returns before touching state when off; otherwise
+  sets `host.dictating = true`, shows `DICTATION_BANNER` (`listening… speak now (Esc
+  cancels)`) in the existing footer banner (no new frame row), awaits the run, and on
+  success inserts the cleaned transcript at the caret via the `insert` option
+  (`launchDictation` passes `insertIntoInput`), clears the banner, and calls `done` (which
+  triggers a redraw). Failure sets an error banner and never inserts. Cancellation
+  (`cancelDictation(host)`) bumps the generation, kills the child, clears `dictating`, and
+  drops late results. Esc in `runTui` checks dictation first and breaks, leaving input and
+  the agent turn alone. `/dictate` is appended to `SLASH_COMMANDS` and shares
+  `launchDictation`; `HELP_TEXT` appends `Ctrl+G: dictate`.
+- Tests: `test/dictation.test.ts`, `test/tui.test.ts` `/dictate (R7 built-in dictation)`.
+
+### R8 — keep-awake while the TUI is open (`src/keepawake.ts`, `src/config.ts`, `src/tui.ts`)
+
+- Constants: env `INCEPTION_KEEP_AWAKE`; `ES_CONTINUOUS = 0x80000000`,
+  `ES_SYSTEM_REQUIRED = 0x1`, `ES_DISPLAY_REQUIRED = 0x2`, SET `0x80000003`, RELEASE
+  `0x80000000`.
+- Resolution `resolveKeepAwake(env, configValue, platform)`: non-win32 always false before
+  any FFI; env falsy words (`0`/`off`/`no`/`none`/`false`) beat everything; env truthy
+  (`1`/`on`/`yes`/`true`) beats config; config `keepAwake` via `readKeepAwakeConfig()`
+  (boolean/string); default ON. FFI via `bun:ffi` `dlopen("kernel32.dll")` +
+  `SetThreadExecutionState` (`keepAwakeRequest(io?)` / `keepAwakeRelease(io?)`, injectable
+  `io.call`, idempotent, try/catch everything, never throws). No timer, tick, render or
+  interval hook.
+- Call sites: `acquireKeepAwake()` ONLY inside `runTui()` right after
+  `probeGraphicsCapability()`; `releaseKeepAwake()` in `cleanup()` and the synchronous
+  `process.on("exit")` handler. One-shot print and the daemon are skipped by construction.
+  Per-thread request dies with the OS thread on hard kill; no helper, registry key or
+  `powercfg` mutation.
+- Tests: `test/keepawake.test.ts` (fake io only; never calls the real API or powercfg).

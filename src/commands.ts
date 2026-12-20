@@ -111,6 +111,18 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 		description: "Alias for /quit",
 		takesArgs: false,
 	},
+	{
+		name: "recall",
+		usage: "/recall <query>",
+		description: "Search the archived transcript for messages compaction dropped",
+		takesArgs: true,
+	},
+	{
+		name: "dictate",
+		usage: "/dictate",
+		description: "Dictate a prompt with your voice (when INCEPTION_DICTATION is enabled)",
+		takesArgs: false,
+	},
 ];
 
 /**

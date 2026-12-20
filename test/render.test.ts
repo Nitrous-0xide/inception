@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	cleanInput,
 	renderFrame,
 	renderInputLines,
 	contextGauge,
@@ -635,6 +636,128 @@ describe("header, input and footer", () => {
 		expect(f).toContain("\x1b[48;5;95m"); // muted disconnected band (was 52)
 	});
 });
+// ---------------------------------------------------------------------------
+// Input caret (editing cursor)
+// ---------------------------------------------------------------------------
+
+describe("input caret", () => {
+	// `renderInputLines` is the pure surface for the caret: the `█` block is the
+	// insertion point and sits at CODEPOINT index `state.inputCursor`.
+	test("with no inputCursor the caret sits at the end of the input", () => {
+		const lines = renderInputLines(mkState({ input: "please run the tests" }), 60);
+		expect(lines.length).toBe(1);
+		expect(plainText(lines[0]!)).toContain("> please run the tests█");
+	});
+
+	test("inputCursor moves the block before the character at that index", () => {
+		const at = (i: number) =>
+			plainText(renderInputLines(mkState({ input: "please run the tests", inputCursor: i }), 60)[0]!);
+		expect(at(0)).toContain("> █please run the tests");
+		expect(at(6)).toContain("> please█ run the tests");
+		expect(at(13)).toContain("> please run th█e tests");
+		// index === length is the same as "at the end"
+		expect(at(21)).toContain("> please run the tests█");
+	});
+
+	test("out-of-range inputCursor is clamped into the input", () => {
+		const st = (i: number) => mkState({ input: "abc", inputCursor: i });
+		expect(plainText(renderInputLines(st(999), 60)[0]!)).toContain("> abc█");
+		expect(plainText(renderInputLines(st(-5), 60)[0]!)).toContain("> █abc");
+		// fractional values floor
+		expect(plainText(renderInputLines(st(1.9), 60)[0]!)).toContain("> a█bc");
+	});
+
+	test("the caret is always exactly one block, even on empty input", () => {
+		for (const inputCursor of [undefined, 0, 3]) {
+			const lines = renderInputLines(mkState({ input: "", inputCursor }), 60);
+			const p = plainText(lines[0]!);
+			expect(p.split("█").length - 1).toBe(1);
+			expect(p).toContain("> █");
+		}
+	});
+
+	test("inputCursor is a codepoint index, not a UTF-16 offset", () => {
+		// "a<emoji>b" is 3 codepoints but 4 UTF-16 units
+		const cp = (i: number) => plainText(renderInputLines(mkState({ input: "a😀b", inputCursor: i }), 60)[0]!);
+		expect(cp(0)).toContain("> █a😀b");
+		expect(cp(1)).toContain("> a█😀b");
+		expect(cp(2)).toContain("> a😀█b");
+		expect(cp(3)).toContain("> a😀b█");
+	});
+
+	test("the caret window follows the caret when it is not at the end", () => {
+		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "END-OF-INPUT";
+		const head = renderInputLines(mkState({ input: longInput, inputCursor: 0 }), 60);
+		expect(head.length).toBeGreaterThan(1);
+		expect(head.length).toBeLessThanOrEqual(4);
+		// the caret is on screen at the very start of the input…
+		expect(plainText(head[0]!)).toContain("> █AAAA");
+		// …so the head is shown instead of the tail
+		expect(head.some((l) => plainText(l).includes("END-OF-INPUT"))).toBe(false);
+
+		// the default (caret at the end) still shows the tail (see the long-input tests)
+		const tail = renderInputLines(mkState({ input: longInput }), 60);
+		expect(plainText(tail[tail.length - 1]!)).toContain("END-OF-INPUT█");
+		expect(tail.some((l) => plainText(l).includes("> █AAAA"))).toBe(false);
+	});
+
+	test("every caret position keeps the input at exact width and height limits", () => {
+		for (const W of [10, 24, 40, 60, 80]) {
+			for (const inputCursor of [0, 1, 3, 11, 400]) {
+				const lines = renderInputLines(mkState({ input: "hello world", inputCursor }), W);
+				expect(lines.length).toBeGreaterThanOrEqual(1);
+				expect(lines.length).toBeLessThanOrEqual(4);
+				for (const l of lines) expect(strWidth(l)).toBe(W);
+				// exactly one caret block across the shown rows
+				expect(plainText(lines.join("")).split("█").length - 1).toBe(1);
+			}
+		}
+	});
+
+	test("a caret mid-input does not break the frame", () => {
+		const f = renderFrame(mkState({ input: "please run the tests", inputCursor: 6 }), 80, 24);
+		assertDims(f, 80, 24);
+		const rows = plainLines(f);
+		expect(rows[rows.length - 2]).toContain("> please█ run the tests");
+		// the caret is an insertion point, not a replacement: the input text is intact
+		expect(plainText(f)).toContain("please");
+		expect(plainText(f)).toContain("run the tests");
+		// the same holds for a long input with the caret at the start
+		const longInput = "A".repeat(200) + "END-OF-INPUT";
+		const g = renderFrame(mkState({ input: longInput, inputCursor: 0 }), 60, 15);
+		assertDims(g, 60, 15);
+		expect(plainLines(g).some((r) => r.includes("> █AAAA"))).toBe(true);
+	});
+
+	test("the caret is steady — no tick reads, identical across ticks", () => {
+		const a = renderInputLines(mkState({ input: "hello world", inputCursor: 4, tick: 0 }), 60);
+		const b = renderInputLines(mkState({ input: "hello world", inputCursor: 4, tick: 7 }), 60);
+		expect(b).toEqual(a);
+		expect(plainText(a[0]!)).toContain("> hell█o world");
+	});
+
+	test("cleanInput is exported and normalises control characters", () => {
+		// the renderer's own sanitiser, shared with the editor so the caret index
+		// and the rendered text are always measured against the same string.
+		expect(cleanInput("plain text")).toBe("plain text");
+		expect(cleanInput(undefined)).toBe("");
+		expect(cleanInput(null)).toBe("");
+		// ANSI is stripped, tabs become two spaces, C0 controls are dropped…
+		expect(cleanInput("\x1b[31mred\x1b[0m")).toBe("red");
+		expect(cleanInput("a\tb")).toBe("a  b");
+		expect(cleanInput("a\x07b")).toBe("ab");
+		// …and a newline survives (wrapInputLines turns it into a hard break)
+		expect(cleanInput("a\nb")).toBe("a\nb");
+	});
+
+	test("newlines in the input start a new row and the caret still lands", () => {
+		const lines = renderInputLines(mkState({ input: "line one\nline two", inputCursor: 12 }), 60);
+		expect(lines.length).toBe(2);
+		for (const l of lines) expect(strWidth(l)).toBe(60);
+		expect(plainText(lines[0]!)).toContain("> line one");
+		expect(plainText(lines[1]!)).toContain("   lin█e two");
+	});
+});
 
 // ---------------------------------------------------------------------------
 // Conversation pane
@@ -646,13 +769,18 @@ describe("conversation pane", () => {
 	const plain = plainText(frame);
 	const flat = collapsed(frame);
 
-	test("title row shows selected agent, layer, status glyph and switch hint", () => {
+	test("title row shows selected agent, layer and status glyph; the switch hint lives only in the footer", () => {
 		const titleRow = rows.find((r) => r.includes("▸ TO") && r.includes("[L0]"))!;
 		expect(titleRow).toBeDefined();
 		expect(titleRow).toContain("▸ TO [L0]");
 		// tick 3 -> spinner frame "◒"
 		expect(titleRow).toContain("◒ running");
-		expect(titleRow).toContain("(Tab: switch agent)");
+		// R2: no duplicated "(Tab: switch agent)" in the title — the footer says it once.
+		expect(titleRow).not.toContain("(Tab: switch agent)");
+		expect(titleRow).not.toContain("(Tab ⇄)");
+		const footer = rows[rows.length - 1]!;
+		expect(footer).toContain("Tab");
+		expect(footer).toContain("switch");
 	});
 
 	test("every log type renders with an icon and its text", () => {
@@ -1195,17 +1323,16 @@ describe("context gauge", () => {
 		expect(contextGauge({}, 80)).toBeNull();
 	});
 
-	test("the title row shows the gauge between the status and the switch hint", () => {
+	test("the title row shows the gauge right after the status and no switch hint", () => {
 		const f = renderFrame(withCtx(4200), 120, 30);
 		assertDims(f, 120, 30);
 		const title = plainLines(f)[1]!;
 		expect(title).toContain("▸ TO [L0]");
 		expect(title).toContain("◒ running");
 		expect(title).toContain(" ctx 42% [███░░░░░]");
-		expect(title).toContain("(Tab: switch agent)");
-		// order: status -> gauge -> switch hint
+		// order: status -> gauge; the duplicated switch hint is gone (R2)
 		expect(title.indexOf("running")).toBeLessThan(title.indexOf("ctx 42%"));
-		expect(title.indexOf("ctx 42%")).toBeLessThan(title.indexOf("(Tab: switch agent)"));
+		expect(title).not.toContain("(Tab: switch agent)");
 	});
 
 	test("the bar fills in proportion to the percentage", () => {
@@ -1257,8 +1384,23 @@ describe("context gauge", () => {
 		const wide = renderFrame(withCtx(4200), 100, 24);
 		assertDims(wide, 100, 24);
 		expect(plainLines(wide)[1]!).toContain("ctx 42% [███░░░░░]");
-		// 80 cols keeps only the bare percentage
-		const mid = renderFrame(withCtx(4200), 80, 24);
+		// R2 freed the title row (no switch hint), so 80 cols now fits the full bar too
+		const roomy = renderFrame(withCtx(4200), 80, 24);
+		assertDims(roomy, 80, 24);
+		expect(plainLines(roomy)[1]!).toContain("ctx 42% [███░░░░░]");
+		// with a long agent name the bar is dropped first and only the bare percentage stays
+		const longNamed = mkState({
+			agents: {
+				...STATE.agents,
+				a0: {
+					...STATE.agents.a0!,
+					name: "Coordinator-Long-Name",
+					contextTokens: 4200,
+					contextLimit: 10000,
+				} as AgentSnapshot,
+			},
+		});
+		const mid = renderFrame(longNamed, 80, 24);
 		assertDims(mid, 80, 24);
 		expect(plainLines(mid)[1]!).toContain("ctx 42%");
 		expect(plainLines(mid)[1]!).not.toContain("[███");
@@ -2666,5 +2808,265 @@ describe("empty-transcript cat face", () => {
 		expect(seen.size).toBe(LOGO_PINK.length);
 		// different ticks do produce different bytes (the animation is live)
 		expect(new Set(frames).size).toBeGreaterThan(1);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Pending v0.1.12 features — R1 (tool-call folding), R2 (cleaner frame),
+// R3 (map names / animation), R4 (calmer main pane)
+// ---------------------------------------------------------------------------
+
+describe("R1 collapsed tool-call runs fold into one counted line", () => {
+	const call = (id: string, name: string, offset = 0): LogEntry =>
+		mkLog({
+			id,
+			ts: T0 + 1_000 + offset,
+			type: "tool_call",
+			name,
+			args: `{"cmd":"${name}"}`,
+			text: `${name}({"cmd":"${name}"})`,
+		});
+	const result = (id: string, name: string, ok = true, offset = 0): LogEntry =>
+		mkLog({
+			id,
+			ts: T0 + 2_000 + offset,
+			type: "tool_result",
+			name,
+			ok,
+			text: `${name} output ${ok ? "ok" : "failed"}`,
+		});
+	const withLogs = (logs: LogEntry[], collapsed: boolean) =>
+		mkState({ logs: { a0: logs }, pending: {}, collapsed });
+
+	test("a mixed run of >=2 calls collapses to ONE line with per-tool counts; expanded is untouched", () => {
+		const logs: LogEntry[] = [
+			mkLog({ id: "r1-a", ts: T0 + 1, type: "assistant", text: "Working on it." }),
+			call("r1-c1", "shell", 1),
+			result("r1-r1", "shell", true, 1),
+			call("r1-c2", "shell", 2),
+			result("r1-r2", "shell", true, 2),
+			call("r1-c3", "read", 3),
+			result("r1-r3", "read", true, 3),
+			call("r1-c4", "shell", 4),
+			result("r1-r4", "shell", true, 4),
+			mkLog({ id: "r1-z", ts: T0 + 9, type: "assistant", text: "Done." }),
+		];
+		const shut = renderFrame(withLogs(logs, true), 120, 40);
+		assertDims(shut, 120, 40);
+		const left = leftText(shut, 120);
+		expect(left).toContain("4 tool calls");
+		expect(left).toContain("shell ×3 · read ×1");
+		const rows = plainLines(shut);
+		const summaryRows = rows.filter((r) => r.includes("4 tool calls"));
+		expect(summaryRows.length).toBe(1);
+		expect(summaryRows[0]).toContain("⚙");
+		// the per-call / per-result rows are all folded away
+		expect(left).not.toContain("↳");
+		expect(rows.filter((r) => r.includes("⚙ ") && !r.includes("4 tool calls")).length).toBe(0);
+
+		// expanded mode keeps every row and never shows the counted summary
+		const open = renderFrame(withLogs(logs, false), 120, 40);
+		const openLeft = leftText(open, 120);
+		expect(openLeft).not.toContain("tool calls");
+		expect(plainLines(open).filter((r) => r.includes("⚙ ")).length).toBeGreaterThanOrEqual(4);
+		expect(openLeft).toContain("↳");
+	});
+
+	test("a failed call stays folded and appends a failed count", () => {
+		const logs: LogEntry[] = [
+			call("rf-c1", "shell", 1),
+			result("rf-r1", "shell", true, 1),
+			call("rf-c2", "read", 2),
+			result("rf-r2", "read", false, 2),
+		];
+		const shut = renderFrame(withLogs(logs, true), 120, 40);
+		assertDims(shut, 120, 40);
+		const left = leftText(shut, 120);
+		expect(left).toContain("2 tool calls");
+		expect(left).toContain("shell ×1 · read ×1");
+		expect(left).toContain("1 failed");
+		expect(plainLines(shut).filter((r) => r.includes("2 tool calls")).length).toBe(1);
+		expect(left).not.toContain("✗");
+	});
+
+	test("a lone call is still rendered per-entry, and separate runs fold separately", () => {
+		const single = [call("rs-c1", "shell", 1), result("rs-r1", "shell", true, 1)];
+		const singleLeft = leftText(renderFrame(withLogs(single, true), 120, 40), 120);
+		expect(singleLeft).not.toContain("tool calls");
+		expect(singleLeft).toContain("⚙ shell");
+
+		const twoRuns: LogEntry[] = [
+			call("rt-c1", "shell", 1),
+			result("rt-r1", "shell", true, 1),
+			call("rt-c2", "shell", 2),
+			result("rt-r2", "shell", true, 2),
+			mkLog({ id: "rt-mid", ts: T0 + 5, type: "assistant", text: "Between the runs." }),
+			call("rt-c3", "read", 3),
+			result("rt-r3", "read", true, 3),
+			call("rt-c4", "grep", 4),
+			result("rt-r4", "grep", true, 4),
+		];
+		const two = renderFrame(withLogs(twoRuns, true), 120, 40);
+		assertDims(two, 120, 40);
+		const summaryRows = plainLines(two).filter((r) => r.includes("2 tool calls"));
+		expect(summaryRows.length).toBe(2);
+		const twoLeft = leftText(two, 120);
+		expect(twoLeft).toContain("shell ×2");
+		expect(twoLeft).toContain("read ×1 · grep ×1");
+	});
+
+	test("the folded row is deterministic and keeps exact geometry at every size", () => {
+		const longName = "extremely_long_tool_name_used_for_geometry";
+		const logs: LogEntry[] = [
+			call("rg-c1", longName, 1),
+			result("rg-r1", longName, true, 1),
+			call("rg-c2", longName, 2),
+			result("rg-r2", longName, true, 2),
+			call("rg-c3", "x", 3),
+			result("rg-r3", "x", false, 3),
+			call("rg-c4", "x", 4),
+			result("rg-r4", "x", true, 4),
+		];
+		const state = withLogs(logs, true);
+		for (const [w, h] of [
+			[120, 40],
+			[80, 24],
+			[60, 15],
+			[40, 10],
+			[24, 16],
+		] as const) {
+			assertDims(renderFrame(state, w, h), w, h);
+		}
+		const clone = JSON.parse(JSON.stringify(state)) as ClientState;
+		expect(renderFrame(state, 120, 40)).toBe(renderFrame(clone, 120, 40));
+	});
+});
+
+describe("R2 cleaner conversation frame", () => {
+	test("the duplicated switch hint and the title rubric are gone; the footer owns the hint once", () => {
+		const frame = renderFrame(
+			mkState({ logs: { a0: [mkLog({ id: "r2-u", type: "user", text: "hello there" })] }, pending: {} }),
+			120,
+			40,
+		);
+		assertDims(frame, 120, 40);
+		const plain = plainText(frame);
+		expect(plain).not.toContain("(Tab: switch agent)");
+		expect(plain).not.toContain("(Tab ⇄)");
+		const rows = plainLines(frame);
+		const lw = Math.floor(120 * LEFT_FRACTION);
+		expect(rows[1]).toContain("▸ TO [L0]");
+		// No left-pane row in the body is a bare `─` rubric: the title is followed
+		// directly by transcript rows (the full-width input rule at -3 is outside).
+		const leftBody = rows.slice(1, -3).map((r) => r.slice(0, lw).trim());
+		expect(leftBody.some((r) => /^─+$/.test(r))).toBe(false);
+		const footer = rows[rows.length - 1]!;
+		expect(footer).toContain("Tab");
+		expect(footer).toContain("switch");
+	});
+});
+
+describe("R4 calmer main pane — fewer flashing lights", () => {
+	test("the streaming cursor is steady on every tick (no blink, no tick colour)", () => {
+		const state = mkState({
+			logs: { a0: [] },
+			pending: { a0: { content: "Streaming answer", reasoning: "" } },
+		});
+		const frames = [0, 1, 2, 3, 4, 5].map((tick) => renderFrame({ ...state, tick }, 120, 40));
+		for (const f of frames) {
+			assertDims(f, 120, 40);
+			expect(plainText(f)).toContain("Streaming answer▍");
+			expect(f).toContain("\x1b[38;5;110m▍");
+		}
+		const tails = frames.map((f) => {
+			const at = f.indexOf("Streaming answer");
+			return f.slice(at, at + 80);
+		});
+		expect(new Set(tails).size).toBe(1);
+
+		// a running agent with no tokens yet keeps its cursor block too
+		const waiting = mkState({
+			logs: { a0: [] },
+			pending: { a0: { content: "", reasoning: "" } },
+		});
+		for (const tick of [0, 1, 2, 3, 4, 5, 6]) {
+			expect(plainText(renderFrame({ ...waiting, tick }, 120, 40))).toContain("▍");
+		}
+	});
+
+	test("an error status and the unread-inbox badge are static across ticks", () => {
+		const state = mkState({
+			agents: {
+				...STATE.agents,
+				a0: { ...STATE.agents.a0!, status: "error", inboxCount: 3 } as AgentSnapshot,
+			},
+			logs: { a0: [] },
+			pending: {},
+		});
+		const frames = [0, 1, 2, 3, 5].map((tick) => renderFrame({ ...state, tick }, 120, 40));
+		const titleRaw = frames.map((f) => f.split("\n")[1]!);
+		expect(new Set(titleRaw).size).toBe(1);
+		expect(stripAnsi(titleRaw[0]!)).toContain("✉ 3");
+	});
+
+	test("the AGENT MAP section header is static across ticks", () => {
+		const frames = [0, 1, 2, 3, 5].map((tick) => renderFrame({ ...STATE, tick }, 120, 40));
+		const rightHeader = frames.map((f) => {
+			const raw = f.split("\n").find((l) => stripAnsi(l).includes("AGENT MAP"))!;
+			const cut = raw.indexOf("│");
+			return raw.slice(cut);
+		});
+		expect(new Set(rightHeader).size).toBe(1);
+	});
+
+	test("the newest round-table row no longer shimmers", () => {
+		const frames = [0, 1, 2, 3, 4].map((tick) => renderFrame({ ...STATE, tick }, 280, 40));
+		const previews = frames.map((f) => {
+			const rows = f.split("\n");
+			const target = STATE.wire[STATE.wire.length - 1]!.preview;
+			return rows.find((l) => stripAnsi(l).includes(target))!;
+		});
+		expect(new Set(previews).size).toBe(1);
+	});
+
+	test("the empty-transcript splash face does not pulse with the tick", () => {
+		const empty = mkState({ logs: { a0: [] }, pending: {}, tick: 1 });
+		const f1 = renderFrame(empty, 120, 40);
+		// header mark walks the palette at tick 1; the splash stays on LOGO_PINK[0]
+		expect(f1).toContain(`\x1b[38;5;${LOGO_PINK[0]}m${CAT_FACE_ONE_LINE}`);
+	});
+});
+
+describe("R3 map animation with only face nodes", () => {
+	test("the map pane still animates across ticks when no links or orbit dots exist", () => {
+		const state = mkState({
+			agents: {
+				a0: mkAgent({ id: "a0", name: "TO", layer: 0, status: "idle" }),
+				a1: mkAgent({ id: "a1", name: "Scout", layer: 1, parentId: "a0", status: "queued" }),
+			},
+			logs: { a0: [] },
+			pending: {},
+			links: {},
+			wire: [],
+		});
+		const f0 = renderFrame({ ...state, tick: 0 }, 120, 40);
+		const f2 = renderFrame({ ...state, tick: 2 }, 120, 40);
+		assertDims(f0, 120, 40);
+		assertDims(f2, 120, 40);
+		// mapPane() is plain text, so compare the RAW map rows: the label shimmer is
+		// colour-only — the plain canvas stays exact while the ANSI bytes animate.
+		const rawMapRows = (frame: string): string[] => {
+			const lines = frame.split("\n");
+			const start = lines.findIndex((l) => stripAnsi(l).includes("◆ AGENT MAP"));
+			const end = lines.findIndex((l) => stripAnsi(l).includes("◆ ROUND TABLE"));
+			expect(start).toBeGreaterThanOrEqual(0);
+			return lines.slice(start + 1, end > start ? end : undefined);
+		};
+		const r0 = rawMapRows(f0);
+		const r2 = rawMapRows(f2);
+		expect(r0.length).toBeGreaterThan(0);
+		expect(r0.join("\n")).not.toBe(r2.join("\n"));
+		expect(mapPane(f0, 120)).toBe(mapPane(f2, 120)); // plain text is unchanged
+		expect(mapPane(f0, 120)).toContain("Scout");
 	});
 });

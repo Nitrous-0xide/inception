@@ -183,6 +183,7 @@ describe("baseToolDefs", () => {
 		"escalate_to_to",
 		"wait_for_agents",
 		"cancel_agent",
+		"recall",
 	];
 	const names = (layer: number, custom: ChatToolDef[] = []) =>
 		baseToolDefs(layer, custom).map((d) => d.function.name);

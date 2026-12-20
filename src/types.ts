@@ -386,6 +386,13 @@ export interface ClientState {
 	/** Agent whose conversation is shown on the left (defaults to the TO agent id). */
 	selectedAgentId: string;
 	input: string;
+	/**
+	 * Caret position inside the prompt input: a CODEPOINT index (Array.from) into
+	 * the CLEANED input string (render.ts `cleanInput`, i.e. tabs already expanded
+	 * to two spaces). `undefined` means "at the end", which is what every fixture
+	 * and every pre-caret caller gets for free.
+	 */
+	inputCursor?: number;
 	/** Active/recent talking links keyed by pair key. */
 	links: Record<string, LinkState>;
 	/** Streaming assistant text per agent, not yet committed to logs. */

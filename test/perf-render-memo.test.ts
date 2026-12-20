@@ -153,6 +153,10 @@ describe("perf: render.ts memo — output equivalence", () => {
 			["selectedAgentId", (s) => void (s.selectedAgentId = "a2")],
 			["scrollOffset", (s) => void (s.scrollOffset = 3)],
 			["input", (s) => void (s.input = "a different composer line")],
+			// The editing caret is an insertion point drawn INSIDE the input line: it
+			// moves the block and the visible window without touching the transcript,
+			// so the memo must not serve a stale input row either.
+			["inputCursor", (s) => void (s.inputCursor = 6)],
 			["collapsed", (s) => void (s.collapsed = true)],
 			["banner", (s) => void (s.banner = { level: "info", text: "a banner", ts: PERF_T0 })],
 			["agent.status", (s) => void (s.agents["a1"]!.status = "idle")],

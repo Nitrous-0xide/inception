@@ -60,6 +60,30 @@ export function readGraphicsConfig(): unknown {
 	}
 }
 
+/**
+ * Read the raw `keepAwake` value out of config.json, or undefined when it is
+ * absent or the config cannot be read.
+ *
+ * Keep-awake (the TUI holding off Windows idle sleep / display blanking) is ON
+ * by default; this key, and the `INCEPTION_KEEP_AWAKE` environment variable,
+ * exist only to turn it off. PRECEDENCE: env > config > default ON — see
+ * `resolveKeepAwake` in ./keepawake. The value may be a JSON boolean or one of
+ * the same words the env var accepts ("off"/"no"/"none"/"false"/"0",
+ * "on"/"yes"/"true"/"1"); anything unrecognised means "absent", i.e. default ON.
+ *
+ * Like `graphics` above, the key is intentionally NOT declared on
+ * `InceptionConfig` in ./types: one narrow cast at the point of use, and
+ * `loadConfig()`'s `{ ...raw }` spread round-trips it through saveConfig
+ * untouched.
+ */
+export function readKeepAwakeConfig(): unknown {
+	try {
+		return (loadConfig() as unknown as { keepAwake?: unknown }).keepAwake;
+	} catch {
+		return undefined;
+	}
+}
+
 export interface InceptionPaths {
 	home: string;
 	configFile: string;

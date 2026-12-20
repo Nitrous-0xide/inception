@@ -10,6 +10,7 @@ import { mkdir, readFile, writeFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import type { ChatToolDef, LibraryTool } from "./types";
+import { formatRecallResult, ragSearch } from "./rag";
 
 export const OUTPUT_LIMIT = 30_000;
 export const SHELL_OUTPUT_LIMIT = 24_000;
@@ -198,6 +199,24 @@ const BASE_TOOLS: ChatToolDef[] = [
 					dismiss: { type: "boolean", description: "Also remove the agent from the live agent map once it is cancelled (use when a subagent is finished or no longer needed)." },
 				},
 				required: ["target"],
+			},
+		},
+	},
+	{
+		type: "function",
+		function: {
+			name: "recall",
+			description:
+				"Search the session's archived transcript (R6 lossless RAG): everything compaction dropped and every log entry that scrolled off the ring is stored verbatim and is retrievable here. Lexical BM25 search with a char-3-gram fallback, offline and deterministic. Returns the verbatim archived text with speaker, message index range and timestamps.",
+			parameters: {
+				type: "object",
+				properties: {
+					query: { type: "string", description: "What to look for (terms, a phrase, a file name, an id)." },
+					limit: { type: "integer", description: "Maximum hits to return (1-20, default 5)." },
+					agent: { type: "string", description: "Restrict to one agent: its name or its id (case-insensitive). Omit for the whole session." },
+					before: { type: "integer", description: "Only hits whose newest timestamp is at or before this unix-ms value." },
+				},
+				required: ["query"],
 			},
 		},
 	},
@@ -436,6 +455,27 @@ function whichInEnv(name: string, env: NodeJS.ProcessEnv): string | null {
 	} catch {
 		return null;
 	}
+}
+
+export interface RecallArgs {
+	query?: string;
+	limit?: number;
+	agent?: string;
+	before?: number;
+}
+
+/**
+ * Execute the `recall` tool against a session's archive. Pure wrapper around
+ * `ragSearch` + `formatRecallResult`; never throws.
+ */
+export function execRecall(args: RecallArgs, sessionId: string): string {
+	const query = String(args?.query ?? "");
+	const out = ragSearch(sessionId, query, {
+		limit: args?.limit,
+		agent: args?.agent,
+		before: args?.before,
+	});
+	return formatRecallResult(out);
 }
 
 /** Build the argv used to run a custom library tool with its declared interpreter. */

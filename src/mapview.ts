@@ -933,8 +933,13 @@ const ROUND_SLOT_CAP_MAX = 20;
 const LABEL_MIN = 4;
 /** Rows a face's label may occupy under it (reserved when fitting the rings). */
 const LABEL_H = 1;
-/** Name label of an orbit dot: never longer than this. */
-const DOT_LABEL_MAX = 8;
+/**
+ * Name label of an orbit dot: the preferred longest form. The label ladder
+ * tries this first and steps down (12 -> 10 -> 8 -> 6 -> 5 -> 4 -> 3) when the
+ * ring is tight, so roomy canvases show the full agent name while cramped ones
+ * still keep at least three characters of it.
+ */
+const DOT_LABEL_MAX = 12;
 /**
  * MINIMUM SEPARATION between two face boxes: 5x3 faces must be at least
  * GAP_COLS columns apart (2 clear columns between the boxes) OR at least
@@ -1480,6 +1485,20 @@ function orbitGlyph(th: number): string {
 	return ORBIT_GLYPHS[(east ? 0 : 1) + (south ? 0 : 2)] ?? "•";
 }
 
+/**
+ * R3 — the bright-phase glyph of an orbit dot. Diagonal dots keep their
+ * quadrant glyph and cardinal dots gently pulse between `o` and `•` during the
+ * bright half of the blink (phase-offset per agent, period 4, inside the
+ * allowed `{ o, ∘, • }` orbit alphabet). The dim phase is still `ORBIT_DIM_GLYPH`
+ * so the shared blink arithmetic and per-agent phase stay exactly the same.
+ */
+function orbitBrightGlyph(agentId: string, th: number, tick: number): string {
+	const g = orbitGlyph(th);
+	if (g !== "o") return g;
+	const phase = hashStr(String(agentId ?? "")) % BLINK_PERIOD;
+	return mod(tick + phase, 4) === 0 ? "•" : "o";
+}
+
 /** Draw the 3-row robot face at (x, y) with the given cell kind. */
 function drawFace(c: Canvas, x: number, y: number, kind: string): void {
 	for (let i = 0; i < ROBOT_H; i++) {
@@ -1662,7 +1681,9 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		const a = dotAgents[i]!;
 		const it = dotItems[i]!;
 		const th = Math.atan2(it.y - cy, (it.x - cx) * 2); // undo the 2:1 cell aspect
-		const glyph = orbitBlinkOn(String(a.id), tick) ? orbitGlyph(th) : ORBIT_DIM_GLYPH;
+		const glyph = orbitBlinkOn(String(a.id), tick)
+			? orbitBrightGlyph(String(a.id), th, tick)
+			: ORBIT_DIM_GLYPH;
 		if (!put(c, it.x, it.y, glyph, "orbit", [])) continue;
 		dotGlyphAt.push({ x: it.x, y: it.y, glyph, name: safeName(a.name) });
 		dotNodes.push({
@@ -1789,55 +1810,67 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 	}
 
 	// --- ring-1 face labels: never on a face, never on another label --------
-	const maxLabel = Math.max(LABEL_MIN + 2, Math.min(14, Math.floor(width * 0.22)));
+	// R3: the name budget scales up on wider panes (up to 14 columns), and when
+	// the full label cannot be placed anywhere the label steps down a ladder of
+	// shorter forms (12/10/8/6/5/4) instead of being dropped — so agent names
+	// read as fully as the canvas allows and at least a >=3-char stem survives.
+	const maxLabel = Math.max(LABEL_MIN + 2, Math.min(14, Math.floor(width * 0.3)));
 	for (const n of faceNodes) {
 		const mark = n.selected ? "▸" : "";
 		const glyph = statusGlyph(n.status, tick);
 		const markW = plainWidth(mark);
-		let text: string;
-		if (plainWidth(mark + glyph + n.name) <= maxLabel) {
-			text = mark + glyph + n.name;
-		} else if (plainWidth(mark + n.name) <= maxLabel) {
-			text = mark + n.name; // drop the glyph, keep the whole name
-		} else {
-			text = mark + truncatePlain(n.name, Math.max(LABEL_MIN - markW, maxLabel - markW));
-		}
-		text = truncatePlain(text, Math.max(LABEL_MIN, plainWidth(text)));
-		const w = plainWidth(text);
-		const want = n.x + Math.floor(ROBOT_W / 2) - Math.floor(w / 2);
-		const lx = clampInt(want, 1, Math.max(1, width - 2 - w));
-		const candidates: number[] = [n.y + ROBOT_H, n.y - 1, n.y + ROBOT_H + 1, n.y - 2, n.y + ROBOT_H + 2];
+		// A selected label carries `▸`; keep room for >=3 name chars + `…`.
+		const minCap = markW > 0 ? LABEL_MIN + 2 : LABEL_MIN;
+		const faceCaps = [maxLabel, 12, 10, 8, 6, 5, 4].filter(
+			(c, idx, arr) => c >= minCap && c <= maxLabel && arr.indexOf(c) === idx,
+		);
 		let placedLabel = false;
-		for (const ly of candidates) {
-			if (ly < 0 || ly > height - 1) continue;
-			if (!freeNameRun(c, lx, ly, w, STRUCTURE)) continue;
-			if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
-				placedLabel = true;
-				break;
+		for (const cap of faceCaps) {
+			if (placedLabel) break;
+			let text: string;
+			if (plainWidth(mark + glyph + n.name) <= cap) {
+				text = mark + glyph + n.name;
+			} else if (plainWidth(mark + n.name) <= cap) {
+				text = mark + n.name; // drop the glyph, keep the whole name
+			} else {
+				text = mark + truncatePlain(n.name, Math.max(LABEL_MIN - markW, cap - markW));
 			}
-		}
-		if (!placedLabel) {
+			text = truncatePlain(text, Math.max(LABEL_MIN, plainWidth(text)));
+			const w = plainWidth(text);
+			const want = n.x + Math.floor(ROBOT_W / 2) - Math.floor(w / 2);
+			const lx = clampInt(want, 1, Math.max(1, width - 2 - w));
+			const candidates: number[] = [n.y + ROBOT_H, n.y - 1, n.y + ROBOT_H + 1, n.y - 2, n.y + ROBOT_H + 2];
 			for (const ly of candidates) {
 				if (ly < 0 || ly > height - 1) continue;
-				if (!freeRun(c, lx, ly, w, STRUCTURE)) continue;
+				if (!freeNameRun(c, lx, ly, w, STRUCTURE)) continue;
 				if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
 					placedLabel = true;
 					break;
 				}
 			}
-		}
-		if (!placedLabel) {
-			const sideLanes: Array<[number, number]> = [
-				[n.x + ROBOT_W + 1, Math.max(0, width - (n.x + ROBOT_W + 1))],
-				[Math.max(0, n.x - w - 1), Math.max(0, n.x - 1)],
-			];
-			for (const [sx, room] of sideLanes) {
-				if (placedLabel) break;
-				if (room < Math.min(w, LABEL_MIN)) continue;
-				for (let ly = n.y; ly < n.y + ROBOT_H && !placedLabel; ly++) {
+			if (!placedLabel) {
+				for (const ly of candidates) {
 					if (ly < 0 || ly > height - 1) continue;
-					if (!freeRun(c, sx, ly, w, STRUCTURE)) continue;
-					if (putText(c, sx, ly, text, "label", w, STRUCTURE) === w) placedLabel = true;
+					if (!freeRun(c, lx, ly, w, STRUCTURE)) continue;
+					if (putText(c, lx, ly, text, "label", w, STRUCTURE) === w) {
+						placedLabel = true;
+						break;
+					}
+				}
+			}
+			if (!placedLabel) {
+				const sideLanes: Array<[number, number]> = [
+					[n.x + ROBOT_W + 1, Math.max(0, width - (n.x + ROBOT_W + 1))],
+					[Math.max(0, n.x - w - 1), Math.max(0, n.x - 1)],
+				];
+				for (const [sx, room] of sideLanes) {
+					if (placedLabel) break;
+					if (room < Math.min(w, LABEL_MIN)) continue;
+					for (let ly = n.y; ly < n.y + ROBOT_H && !placedLabel; ly++) {
+						if (ly < 0 || ly > height - 1) continue;
+						if (!freeRun(c, sx, ly, w, STRUCTURE)) continue;
+						if (putText(c, sx, ly, text, "label", w, STRUCTURE) === w) placedLabel = true;
+					}
 				}
 			}
 		}
@@ -1855,7 +1888,7 @@ function buildRoundMap(opts: MapOptions): RoundMapResult {
 		if (!full || full === "?") continue;
 		let placed = false;
 		// try the full name (capped), then shorter forms down to the 3-column floor
-		for (const cap of [DOT_LABEL_MAX, 6, 5, 4, 3]) {
+		for (const cap of [DOT_LABEL_MAX, 10, 8, 6, 5, 4, 3]) {
 			if (placed) break;
 			const text = truncatePlain(full, cap);
 			const w = plainWidth(text);

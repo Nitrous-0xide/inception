@@ -657,10 +657,15 @@ function drawFace(ctx: Ctx, node: RoundMapNode, isHub: boolean): void {
 		drawDisc(canvas, bx + bw - badgeR * 1.2, by + badgeR * 1.2, badgeR, COL.neutral);
 	}
 
-	// Selection: a halo ring around the box.
+	// Selection: a halo ring around the box, plus a gentle expanding pulse ring
+	// (R3 — more map animation). The pulse period is 6 ticks, a divisor of the
+	// pixel overlay's 24-tick period (lcm(6, 8)), so the memo/cadence contract
+	// in perf-mapgfx-memo is unchanged.
 	if (node.selected) {
 		const haloR = Math.max(bw, bh) * 0.62;
 		drawCircle(canvas, midX, by + bh / 2, haloR, COL.accent);
+		const pulse = mod(ctx.tick, 6) / 6;
+		drawCircle(canvas, midX, by + bh / 2, haloR * (1 + pulse * 0.38), COL.accentSoft);
 	}
 }
 
