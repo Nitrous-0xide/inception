@@ -34,16 +34,20 @@
  * language is empty on this machine, so its grammars would never load.
  *
  * ── The kill switch ───────────────────────────────────────────────────────
- * `INCEPTION_DICTATION` — DEFAULT OFF. Only `1` / `on` / `true` enable it.
+ * `INCEPTION_DICTATION` — DEFAULT ON (Windows SAPI built-in; Ctrl+G works out
+ * of the box). Set it to `0` / `off` / `no` / `none` / `false` / `disabled` to
+ * turn dictation off; `1` / `on` / `true` / `yes` / `force` / `enabled` keep it
+ * on. An unrecognised value or an absent variable falls back to the default.
  * `INCEPTION_DICTATION_CMD` — optional: an argv string that replaces the
  * engine command entirely (used by tests and by anyone plugging in another
- * backend). Env only: there is no config key in this slice.
+ * backend). When set and dictation is not explicitly disabled, it also works
+ * on non-Windows platforms. Env only: there is no config key in this slice.
  *
  * Nothing here throws. A missing microphone, a missing recogniser or a missing
  * `powershell.exe` all degrade to a message the caller shows as a banner.
  */
 
-/** Enable switch. Default OFF — set to `1`, `on` or `true` to turn dictation on. */
+/** Kill switch. Default ON — set to `off` / `0` / `false` / `no` to disable. */
 export const DICTATION_ENV = "INCEPTION_DICTATION";
 /** Optional argv override that replaces the SAPI command (tests / alt backend). */
 export const DICTATION_CMD_ENV = "INCEPTION_DICTATION_CMD";
@@ -113,12 +117,19 @@ export interface DictationResolution {
 	reason: "off" | "on" | "override" | "unsupported-platform";
 }
 
-const TRUTHY = new Set(["1", "on", "true"]);
+const TRUTHY = new Set(["1", "on", "true", "yes", "force", "enabled"]);
+const FALSY = new Set(["0", "off", "false", "no", "none", "disabled"]);
 
-/** `1` / `on` / `true` (case-insensitive) enable it; everything else does not. */
+/** `1` / `on` / `true` (etc., case-insensitive) explicitly enable it. */
 export function isTruthyFlag(v: string | undefined | null): boolean {
 	if (typeof v !== "string") return false;
 	return TRUTHY.has(v.trim().toLowerCase());
+}
+
+/** `0` / `off` / `false` / `no` / `none` / `disabled` explicitly disable it. */
+export function isFalsyFlag(v: string | undefined | null): boolean {
+	if (typeof v !== "string") return false;
+	return FALSY.has(v.trim().toLowerCase());
 }
 
 /**
@@ -155,17 +166,20 @@ export function splitArgv(cmd: string): string[] {
 /**
  * Decide whether dictation is on, from the environment alone.
  *
- * DEFAULT OFF: with neither variable set this returns `{ enabled: false }`.
- * `INCEPTION_DICTATION_CMD` implies enabled when the flag is on, and wins over
- * the built-in SAPI command; on a non-Windows platform with no override there
- * is no engine to run, so it stays off and says why.
+ * DEFAULT ON: with neither variable set, Windows uses the built-in SAPI engine
+ * (`Ctrl+G` works for everyone out of the box). Explicit falsy values in
+ * `INCEPTION_DICTATION` (`off`/`0`/`false`/`no`/`none`/`disabled`) are the
+ * only way to turn it off. `INCEPTION_DICTATION_CMD` replaces the built-in
+ * SAPI command and, unless dictation is explicitly disabled, also enables a
+ * custom backend on non-Windows platforms; on a non-Windows platform with no
+ * override there is no engine to run, so it reports `unsupported-platform`.
  */
 export function resolveDictation(
 	env: DictationEnv = process.env as DictationEnv,
 	platform: string = process.platform,
 ): DictationResolution {
-	const flag = isTruthyFlag(env?.[DICTATION_ENV]);
-	if (!flag) return { enabled: false, reason: "off" };
+	const rawFlag = env?.[DICTATION_ENV];
+	if (isFalsyFlag(rawFlag)) return { enabled: false, reason: "off" };
 	const rawCmd = env?.[DICTATION_CMD_ENV];
 	const command = typeof rawCmd === "string" ? splitArgv(rawCmd) : [];
 	if (command.length > 0) return { enabled: true, command, reason: "override" };
@@ -622,7 +636,8 @@ export interface DictateIntoInputOptions extends StartDictationOptions {
  * engine runs off the key loop, then on success the transcript is inserted
  * into the composer (at the caret when there is one) and the banner is
  * cleared — the landed text is its own feedback, exactly like Ctrl+V. On
- * failure the banner carries the reason.
+ * failure the banner carries the reason. With dictation explicitly disabled
+ * (`INCEPTION_DICTATION=off`) this returns before touching anything.
  */
 export async function dictateIntoInput(
 	host: DictationStateLike,
@@ -636,8 +651,8 @@ export async function dictateIntoInput(
 			// ignore
 		}
 	};
-	// Kill switch first: with dictation off (the default) Ctrl+G must be a
-	// complete no-op — no flag, no banner, no child.
+	// Kill switch first: with dictation explicitly disabled (INCEPTION_DICTATION=off)
+	// Ctrl+G must be a complete no-op — no flag, no banner, no child.
 	const resolved = resolveDictation(opts.env ?? (process.env as DictationEnv), opts.platform ?? process.platform);
 	if (!resolved.enabled) return { ok: false, code: "disabled", reason: "dictation is off" };
 	if (active || host.dictating) return { ok: false, code: "cancelled", reason: "dictation is already listening" };

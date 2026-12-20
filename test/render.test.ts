@@ -8,6 +8,7 @@ import {
 	contextUseOf,
 } from "../src/render";
 import { markdownToPlain } from "../src/markdown";
+import { openModelPickerState } from "../src/modelpick";
 import { charWidth, plainWidth, stripAnsi, strWidth, formatShortClock } from "../src/format";
 import {
 	CAT_FACE_ONE_LINE,
@@ -475,9 +476,10 @@ describe("pane split", () => {
 		const row = plainLines(frame).find((r) => r.includes("WIDEPANECHECK"))!;
 		expect(row).toBeDefined();
 		expect(row.slice(0, lw)).toContain("consectetur");
-		// the word after the wrap point starts beyond the old 44% slice (52 columns),
-		// which proves the transcript is laid out for the wider pane
-		expect(row.indexOf("consectetur")).toBeGreaterThan(Math.floor(120 * 0.44));
+		// the line carries content past the old 44% slice (52 columns), which proves
+		// the transcript is laid out for the wider pane (the clean transcript has no
+		// timestamp gutter, so text starts 6 columns earlier than it used to)
+		expect(row.slice(0, lw).replace(/\s+$/, "").length).toBeGreaterThan(Math.floor(120 * 0.44));
 	});
 
 	test("narrow terminals stack the panes instead of splitting them", () => {
@@ -527,26 +529,29 @@ describe("header, input and footer", () => {
 		expect(frame).toContain("█");
 	});
 
-	test("footer shows key help and send → TO", () => {
+	test("footer shows concise key help and send → TO", () => {
 		const footer = plainLines(frame)[plainLines(frame).length - 1]!;
 		expect(footer).toContain("Tab");
-		expect(footer).toContain("PgUp/PgDn");
+		expect(footer).toContain("^T");
 		expect(footer).toContain("/help");
 		expect(footer).toContain("send → TO");
+		// clean footer: scroll/quit noise is moved to /help and HELP_TEXT
+		expect(footer).not.toContain("PgUp/PgDn");
+		expect(footer).not.toContain("^C quit");
 	});
 
 	test("long input wraps across several full-width lines with the tail visible", () => {
-		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "END-OF-INPUT";
+		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "TAILEND";
 		const f = renderFrame(mkState({ input: longInput }), 60, 15);
 		assertDims(f, 60, 15);
 		const rows = plainLines(f);
 		// the tail of the input is on screen
-		expect(rows.some((r) => r.includes("END-OF-INPUT"))).toBe(true);
+		expect(rows.some((r) => r.includes("TAILEND"))).toBe(true);
 		// the cursor block is present on the row that shows the end of the input
-		const tailRow = rows.find((r) => r.includes("END-OF-INPUT"))!;
+		const tailRow = rows.find((r) => r.includes("TAILEND"))!;
 		expect(tailRow).toContain("█");
 		// the input spans several rendered rows (it wraps instead of scrolling)
-		const inputRows = rows.filter((r) => /A{5,}|B{5,}|MIDDLE|END-OF-INPUT/.test(r));
+		const inputRows = rows.filter((r) => /A{5,}|B{5,}|MIDDLE|TAILEND/.test(r));
 		expect(inputRows.length).toBeGreaterThanOrEqual(2);
 		// continuation rows are indented, the prompt only on the first shown row
 		expect(inputRows.filter((r) => r.includes("> ")).length).toBeLessThanOrEqual(1);
@@ -555,7 +560,7 @@ describe("header, input and footer", () => {
 	});
 
 	test("renderInputLines wraps to at most 4 lines with a prompt, indents and a cursor", () => {
-		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "END-OF-INPUT";
+		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "TAILEND";
 		const lines = renderInputLines(mkState({ input: longInput }), 60);
 		expect(lines.length).toBeGreaterThan(1);
 		expect(lines.length).toBeLessThanOrEqual(4);
@@ -568,7 +573,7 @@ describe("header, input and footer", () => {
 		for (const l of lines.slice(1)) expect(plainText(l).startsWith("   ")).toBe(true);
 		// the cursor block closes the last shown line
 		expect(plainText(lines[lines.length - 1]!)).toContain("█");
-		expect(plainText(lines[lines.length - 1]!)).toContain("END-OF-INPUT█");
+		expect(plainText(lines[lines.length - 1]!)).toContain("TAILEND█");
 		// the head of the input is windowed out, the tail is what is shown
 		expect(plainText(lines.join("\n"))).not.toContain("A".repeat(100));
 		// a short input stays a single line
@@ -578,21 +583,23 @@ describe("header, input and footer", () => {
 	});
 
 	test("wrapped input shrinks the body but keeps the frame exactly height lines", () => {
-		const longInput = "A".repeat(200) + "END-OF-INPUT";
+		const longInput = "A".repeat(200) + "TAILEND";
 		const f = renderFrame(mkState({ input: longInput }), 60, 15);
 		const lines = assertDims(f, 60, 15);
 		expect(lines.length).toBe(15);
-		expect(plainText(f)).toContain("END-OF-INPUT");
+		expect(plainText(f)).toContain("TAILEND");
 		// still exactly one footer at the bottom and one header at the top
 		expect(lines[0]).toContain("INCEPTION");
 		expect(lines[lines.length - 1]).toContain("send → TO");
 		// the wrapped input eats body rows: the same frame with a short input has more transcript rows
 		const shortFrame = renderFrame(mkState({ input: "short" }), 60, 15);
 		assertDims(shortFrame, 60, 15);
+		// Count true body rows by the pane divider at the 66% column, not the
+		// prompt-bar side borders (which are also `│`).
 		const bodyRows = (fr: string) =>
 			plainLines(fr)
 				.slice(1, -1)
-				.filter((r) => r.includes("│")).length;
+				.filter((r) => r[Math.floor(60 * LEFT_FRACTION)] === "│").length;
 		expect(bodyRows(f)).toBeLessThan(bodyRows(shortFrame));
 		// and the same holds for a tiny frame
 		assertDims(renderFrame(mkState({ input: longInput }), 40, 10), 40, 10);
@@ -686,18 +693,18 @@ describe("input caret", () => {
 	});
 
 	test("the caret window follows the caret when it is not at the end", () => {
-		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "END-OF-INPUT";
+		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "TAILEND";
 		const head = renderInputLines(mkState({ input: longInput, inputCursor: 0 }), 60);
 		expect(head.length).toBeGreaterThan(1);
 		expect(head.length).toBeLessThanOrEqual(4);
 		// the caret is on screen at the very start of the input…
 		expect(plainText(head[0]!)).toContain("> █AAAA");
 		// …so the head is shown instead of the tail
-		expect(head.some((l) => plainText(l).includes("END-OF-INPUT"))).toBe(false);
+		expect(head.some((l) => plainText(l).includes("TAILEND"))).toBe(false);
 
 		// the default (caret at the end) still shows the tail (see the long-input tests)
 		const tail = renderInputLines(mkState({ input: longInput }), 60);
-		expect(plainText(tail[tail.length - 1]!)).toContain("END-OF-INPUT█");
+		expect(plainText(tail[tail.length - 1]!)).toContain("TAILEND█");
 		expect(tail.some((l) => plainText(l).includes("> █AAAA"))).toBe(false);
 	});
 
@@ -723,7 +730,7 @@ describe("input caret", () => {
 		expect(plainText(f)).toContain("please");
 		expect(plainText(f)).toContain("run the tests");
 		// the same holds for a long input with the caret at the start
-		const longInput = "A".repeat(200) + "END-OF-INPUT";
+		const longInput = "A".repeat(200) + "TAILEND";
 		const g = renderFrame(mkState({ input: longInput, inputCursor: 0 }), 60, 15);
 		assertDims(g, 60, 15);
 		expect(plainLines(g).some((r) => r.includes("> █AAAA"))).toBe(true);
@@ -842,7 +849,7 @@ describe("conversation pane", () => {
 		}
 	});
 
-	test("consecutive speakers are separated by a blank transcript line", () => {
+	test("consecutive speakers sit tight with no blank separator rows", () => {
 		const logs: LogEntry[] = [
 			mkLog({ id: "b1", type: "user", text: "USERBLOCK one" }),
 			mkLog({ id: "b2", type: "assistant", text: "ASSISTANTBLOCK reply" }),
@@ -865,17 +872,14 @@ describe("conversation pane", () => {
 		expect(i3).toBeGreaterThan(i2);
 		expect(i4).toBeGreaterThan(i3);
 		expect(i5).toBeGreaterThan(i4);
-		// user -> assistant: bucket change -> one blank line
-		expect(i2 - i1).toBe(2);
-		expect(left[i1 + 1]).toBe("");
-		// assistant -> tool_call: bucket change -> one blank line
-		expect(i3 - i2).toBe(2);
-		expect(left[i2 + 1]).toBe("");
-		// tool_call -> tool_result: same bucket -> adjacent, no blank line
+		// clean transcript: every speaker change is adjacent — no blank rows
+		expect(i2 - i1).toBe(1);
+		expect(i3 - i2).toBe(1);
 		expect(i4 - i3).toBe(1);
-		// tool -> user: bucket change -> one blank line
-		expect(i5 - i4).toBe(2);
-		expect(left[i4 + 1]).toBe("");
+		expect(i5 - i4).toBe(1);
+		// and no timestamp gutter prefixes the rows
+		expect(left[i1]).not.toMatch(/^\d\d:\d\d /);
+		expect(left[i3]).not.toMatch(/^\d\d:\d\d /);
 	});
 
 	test("assistant markdown is rendered with styling and keeps the geometry invariant", () => {
@@ -973,7 +977,7 @@ describe("image attachments", () => {
 		const plainRows = plainLines(f);
 		const att = plainRows.findIndex((r) => r.includes("📎"));
 		expect(att).toBeGreaterThan(0);
-		expect(plainRows[att + 1]).toMatch(/^─+$/);
+		expect(plainRows[att + 1]).toMatch(/^╭─+╮$/);
 		expect(plainRows[att + 2]).toContain("> ");
 		// the footer is still the last row (never amputated)
 		expect(lines[lines.length - 1]).toContain("send → TO");
@@ -1069,7 +1073,7 @@ describe("image attachments", () => {
 		const att = plainRows.findIndex((r) => r.includes("📎"));
 		expect(cmd).toBeGreaterThan(0);
 		expect(att).toBeGreaterThan(cmd);
-		expect(plainRows[plainRows.length - 3]).toMatch(/^─+$/);
+		expect(plainRows[plainRows.length - 3]).toMatch(/^╭─+╮$/);
 		expect(plainRows[plainRows.length - 2]).toContain("> ");
 		expect(plainRows[plainRows.length - 1]).toContain("send → TO");
 	});
@@ -1147,10 +1151,9 @@ describe("user log entries with images", () => {
 		const iUser = left.findIndex((l) => l.includes("first"));
 		const iImg = left.findIndex((l) => l.includes("🖼"));
 		const iAsst = left.findIndex((l) => l.includes("second"));
-		// image line is directly after the user line, and exactly one blank row separates user -> assistant
+		// image line is directly after the user line, and the assistant follows with no blank row
 		expect(iImg).toBe(iUser + 1);
-		expect(iAsst).toBe(iImg + 2);
-		expect(left[iImg + 1]).toBe("");
+		expect(iAsst).toBe(iImg + 1);
 		// geometry holds at every size
 		for (const [w, h] of [
 			[120, 40],
@@ -1211,7 +1214,7 @@ describe("full-screen agent map", () => {
 		const lines = plainLines(full);
 		expect(lines[0]).toContain("INCEPTION");
 		expect(lines[0]).toContain("session s1");
-		expect(lines[lines.length - 3]).toMatch(/^─+$/);
+		expect(lines[lines.length - 3]).toMatch(/^╭─+╮$/);
 		expect(lines[lines.length - 2]).toContain("> please run the tests█");
 		expect(lines[lines.length - 1]).toContain("send → TO");
 		expect(lines[lines.length - 1]).toContain("Tab");
@@ -3068,5 +3071,173 @@ describe("R3 map animation with only face nodes", () => {
 		expect(r0.join("\n")).not.toBe(r2.join("\n"));
 		expect(mapPane(f0, 120)).toBe(mapPane(f2, 120)); // plain text is unchanged
 		expect(mapPane(f0, 120)).toContain("Scout");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// OpenCode-style prompt bar + model picker dialog
+// ---------------------------------------------------------------------------
+
+describe("OpenCode-style prompt bar", () => {
+	test("the input is framed in a rounded prompt bar with the model badge in the bottom border", () => {
+		const state = mkState({
+			logs: { a0: [] },
+			pending: {},
+			modelInfo: { provider: "openai", model: "gpt-4o" },
+		});
+		const f = renderFrame(state, 100, 24);
+		assertDims(f, 100, 24);
+		const rows = plainLines(f);
+		const top = rows[rows.length - 3]!;
+		expect(top).toMatch(/^╭─+╮$/);
+		const inputRow = rows[rows.length - 2]!;
+		expect(inputRow.startsWith("│ ")).toBe(true);
+		expect(inputRow.endsWith(" │")).toBe(true);
+		expect(inputRow).toContain("> please run the tests█");
+		const foot = rows[rows.length - 1]!;
+		expect(foot).toMatch(/^╰─.*─╯$/);
+		expect(foot).toContain("Tab switch");
+		expect(foot).toContain("^T details");
+		expect(foot).toContain("/help");
+		expect(foot).toContain("send → TO");
+		expect(foot).toContain("openai/gpt-4o");
+	});
+
+	test("without modelInfo the badge is omitted and the bar stays exact at every size", () => {
+		for (const [w, h] of [
+			[120, 40],
+			[100, 24],
+			[80, 24],
+			[60, 15],
+			[40, 10],
+			[24, 16],
+		] as const) {
+			const f = renderFrame(mkState({ logs: { a0: [] }, pending: {} }), w, h);
+			assertDims(f, w, h);
+			const rows = plainLines(f);
+			const topIdx = rows.findIndex((r, i) => i > 0 && /^╭─+╮$/.test(r));
+			expect(topIdx).toBeGreaterThanOrEqual(1);
+			expect(rows[rows.length - 1]).toMatch(/^╰─.*─╯$/);
+			expect(rows[rows.length - 1]).not.toContain("undefined/undefined");
+			const inputRows = rows.slice(topIdx + 1, -1);
+			expect(inputRows.length).toBeGreaterThanOrEqual(1);
+			for (const r of inputRows) {
+				expect(r.startsWith("│ ")).toBe(true);
+				expect(r.endsWith(" │")).toBe(true);
+			}
+		}
+	});
+
+	test("wrapped input rows are each framed with side borders", () => {
+		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "TAILEND";
+		const f = renderFrame(mkState({ input: longInput }), 60, 15);
+		assertDims(f, 60, 15);
+		const rows = plainLines(f);
+		const inputRows = rows.filter((r) => /^│ [> ]/.test(r));
+		expect(inputRows.length).toBeGreaterThanOrEqual(2);
+		for (const r of inputRows) {
+			expect(r.startsWith("│ ")).toBe(true);
+			expect(r.endsWith(" │")).toBe(true);
+		}
+		expect(inputRows[0]).toContain("> ");
+	});
+
+	test("banners take over the framed bottom border with their alert colour", () => {
+		const info = renderFrame(
+			mkState({
+				logs: { a0: [] },
+				pending: {},
+				banner: { level: "info", text: "model set to gpt-4o", ts: T0 },
+			}),
+			100,
+			24,
+		);
+		assertDims(info, 100, 24);
+		const foot = plainLines(info)[plainLines(info).length - 1]!;
+		expect(foot.startsWith("╰─")).toBe(true);
+		expect(foot.endsWith("─╯")).toBe(true);
+		expect(foot).toContain("model set to gpt-4o");
+		expect(info).toContain("\x1b[48;5;237m");
+	});
+});
+
+describe("OpenCode-style model picker dialog", () => {
+	const ITEMS = [
+		{ provider: "openai", label: "OpenAI", model: "gpt-4o", active: true, source: "live" },
+		{ provider: "openai", label: "OpenAI", model: "gpt-4o-mini", source: "live" },
+		{ provider: "anthropic", label: "Anthropic", model: "claude-sonnet-4", source: "static" },
+		{ provider: "anthropic", label: "Anthropic", model: "claude-opus-4", source: "static" },
+	];
+	const pickerState = (over: Partial<ClientState> = {}) =>
+		mkState({
+			logs: { a0: [] },
+			pending: {},
+			modelInfo: { provider: "openai", model: "gpt-4o" },
+			modelPicker: openModelPickerState(ITEMS as any),
+			...over,
+		});
+
+	test("draws a bordered dialog above the prompt bar with provider/model rows and active marker", () => {
+		const f = renderFrame(pickerState(), 100, 30);
+		assertDims(f, 100, 30);
+		const plain = plainText(f);
+		expect(plain).toContain("Select model");
+		expect(plain).toContain("search…");
+		expect(plain).toContain("openai/gpt-4o");
+		expect(plain).toContain("active");
+		expect(plain).toContain("↑↓ select · Enter switch · type to search · Esc close");
+		expect(plain).toContain("1/4");
+		// dialog is above the prompt bar
+		const rows = plainLines(f);
+		const dialogTop = rows.findIndex((r) => r.includes("Select model"));
+		const promptTop = rows.findIndex((r) => /^╭─+╮$/.test(r));
+		expect(dialogTop).toBeGreaterThan(1);
+		expect(dialogTop).toBeLessThan(promptTop);
+		// the selected row carries the highlight background
+		expect(f).toContain("\x1b[48;5;236m");
+		// the prompt bar remains below with the model badge
+		expect(rows[rows.length - 1]).toContain("openai/gpt-4o");
+	});
+
+	test("the search query filters rows and an empty result explains itself", () => {
+		const filtered = pickerState({
+			modelPicker: { items: ITEMS as any, query: "claude opus", selected: 0 },
+		});
+		const fp = renderFrame(filtered, 100, 30);
+		assertDims(fp, 100, 30);
+		const pp = plainText(fp);
+		expect(pp).toContain("search: claude opus");
+		expect(pp).toContain("anthropic/claude-opus-4");
+		expect(pp).not.toContain("openai/gpt-4o-mini");
+		expect(pp).toContain("1/1");
+
+		const none = pickerState({ modelPicker: { items: ITEMS as any, query: "zzz", selected: 0 } });
+		const fn = renderFrame(none, 100, 30);
+		assertDims(fn, 100, 30);
+		expect(plainText(fn)).toContain('no models match "zzz"');
+	});
+
+	test("selection windows inside the dialog and geometry holds at every size", () => {
+		const many = Array.from({ length: 14 }, (_, i) => ({
+			provider: "openai",
+			model: `model-${i}`,
+			active: i === 0,
+		}));
+		for (const [w, h] of [
+			[120, 40],
+			[80, 24],
+			[60, 15],
+			[40, 10],
+			[24, 16],
+		] as const) {
+			const st = pickerState({ modelPicker: { items: many, query: "", selected: 10 } });
+			const f = renderFrame(st, w, h);
+			assertDims(f, w, h);
+			expect(plainText(f)).toContain("Select model");
+		}
+		const win = renderFrame(pickerState({ modelPicker: { items: many, query: "", selected: 10 } }), 100, 30);
+		const pw = plainText(win);
+		expect(pw).toContain("openai/model-10");
+		expect(pw).toContain("11/14");
 	});
 });

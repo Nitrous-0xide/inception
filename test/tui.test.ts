@@ -9,6 +9,7 @@ import {
 	LINK_TTL_MS,
 	MAX_ATTACHMENTS,
 	applyEvent,
+	applyModelInfo,
 	checkImagePath,
 	clearComposer,
 	createClientState,
@@ -20,7 +21,9 @@ import {
 	parseKeys,
 	pendingAttachments,
 	pruneLinks,
+	refreshModelInfo,
 	sanitizePaste,
+	selectModelFromPicker,
 	READING_CLIPBOARD_BANNER,
 	clipboardTempPath,
 	clipboardTextCommands,
@@ -2337,9 +2340,9 @@ describe("/dictate (R7 built-in dictation)", () => {
 		expect(state.banner?.text).toContain("Ctrl+G: dictate");
 	});
 
-	test("off by default: /dictate is consumed and is a complete no-op", async () => {
+	test("disabled via INCEPTION_DICTATION=off: /dictate is consumed and is a complete no-op", async () => {
 		const saved = process.env[DICTATION_ENV];
-		delete process.env[DICTATION_ENV];
+		process.env[DICTATION_ENV] = "off";
 		try {
 			const { ctx, state, client } = makeCtx();
 			expect(await dispatchSlashCommand(ctx, "/dictate")).toBe(true);
@@ -2352,9 +2355,9 @@ describe("/dictate (R7 built-in dictation)", () => {
 		}
 	});
 
-	test("with a fake runner the transcript lands at the caret", async () => {
+	test("enabled by default: with a fake runner the transcript lands at the caret", async () => {
 		const saved = process.env[DICTATION_ENV];
-		process.env[DICTATION_ENV] = "1";
+		delete process.env[DICTATION_ENV];
 		setDictationRunner(async () => ({ code: 0, stdout: "hello from voice", stderr: "" }));
 		try {
 			const { ctx, state } = makeCtx();
@@ -2376,6 +2379,164 @@ describe("/dictate (R7 built-in dictation)", () => {
 		}
 	});
 });
+
+// ---------------------------------------------------------------------------
+// OpenCode-style model system: /models picker dialog, model info, selection
+// ---------------------------------------------------------------------------
+
+describe("model picker dialog (/models)", () => {
+	const PROVIDERS_RES = {
+		active: { provider: "openai", model: "gpt-4o", baseUrl: "https://api.openai.com/v1", source: "config" },
+		providers: [
+			{
+				name: "openai",
+				label: "OpenAI",
+				configured: true,
+				active: true,
+				kind: "builtin",
+				models: ["gpt-4.1", "gpt-4o"],
+			},
+			{
+				name: "anthropic",
+				label: "Anthropic",
+				configured: true,
+				active: false,
+				kind: "builtin",
+				models: ["claude-sonnet-4", "claude-opus-4"],
+			},
+		],
+	};
+	const LIVE_RES = {
+		provider: "openai",
+		models: ["gpt-4o", "gpt-4o-mini", "o3"],
+		source: "live",
+		recommended: "gpt-4o",
+	};
+
+	test("/models opens the picker over the merged catalog and clears the composer", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("providers.list", () => PROVIDERS_RES);
+		client.on("models.list", () => LIVE_RES);
+		state.input = "/models";
+		state.palette = { items: [], selected: 0 };
+		expect(await submitInput(ctx, "/models")).toBe(false);
+		expect(client.calls.map((c) => c.method).sort()).toEqual(["models.list", "providers.list"]);
+		expect(client.calls.filter((c) => c.method === "session.prompt")).toHaveLength(0);
+		expect(state.modelPicker).not.toBeNull();
+		const picker = state.modelPicker!;
+		expect(picker.query).toBe("");
+		expect(picker.selected).toBe(0);
+		expect(picker.items[0]).toMatchObject({ provider: "openai", model: "gpt-4o", active: true });
+		expect(picker.items.some((i) => i.provider === "anthropic" && i.model === "claude-opus-4")).toBe(true);
+		expect(selectedModelItemForTest(picker)).toMatchObject({ provider: "openai", model: "gpt-4o" });
+		expect(state.input).toBe("");
+		expect(state.palette).toBeNull();
+		expect(state.banner).toBeNull();
+		expect(state.modelInfo).toMatchObject({ provider: "openai", model: "gpt-4o" });
+	});
+
+	test("/models <provider> passes the provider filter and lists only that provider's models", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("providers.list", () => PROVIDERS_RES);
+		client.on("models.list", (p) => {
+			expect(p).toEqual({ provider: "anthropic" });
+			return { provider: "anthropic", models: ["claude-sonnet-4", "claude-haiku-4"], source: "live" };
+		});
+		await submitInput(ctx, "/models anthropic");
+		expect(state.modelPicker).not.toBeNull();
+		expect(state.modelPicker!.items.every((i) => i.provider === "anthropic")).toBe(true);
+		expect(state.modelPicker!.items.map((i) => i.model)).toEqual([
+			"claude-sonnet-4",
+			"claude-haiku-4",
+			"claude-opus-4",
+		]);
+	});
+
+	test("a models.list failure sets an error banner and does not open the picker", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("providers.list", () => PROVIDERS_RES);
+		client.on("models.list", () => {
+			throw new Error("route unreachable");
+		});
+		await submitInput(ctx, "/models");
+		expect(state.modelPicker ?? null).toBeNull();
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("route unreachable");
+	});
+
+	test("/model and /model <id> keep the prompt-bar model badge in sync", async () => {
+		const { ctx, state, client } = makeCtx();
+		client.on("model.get", () => ({
+			provider: "openai",
+			model: "gpt-4o",
+			baseUrl: "https://api.openai.com/v1",
+			source: "config",
+		}));
+		client.on("models.list", () => ({ models: ["gpt-4o"], source: "live" }));
+		await submitInput(ctx, "/model");
+		expect(state.modelInfo).toMatchObject({ provider: "openai", model: "gpt-4o" });
+
+		client.on("model.set", () => ({ provider: "anthropic", model: "claude-x", baseUrl: "https://api.anthropic.com" }));
+		await submitInput(ctx, "/model claude-x");
+		expect(state.modelInfo).toMatchObject({ provider: "anthropic", model: "claude-x" });
+	});
+
+	test("selectModelFromPicker sends {model} on the active provider and {model,provider} across providers", async () => {
+		const { ctx, state, client } = makeCtx();
+		applyModelInfo(state, { provider: "openai", model: "gpt-4o" });
+		client.on("model.set", (p) => ({ provider: p.provider ?? "openai", model: p.model }));
+		expect(await selectModelFromPicker(ctx, { provider: "openai", model: "gpt-4o-mini" })).toBe(true);
+		expect(client.calls[0]).toEqual({ method: "model.set", params: { model: "gpt-4o-mini" } });
+		expect(state.modelInfo).toMatchObject({ provider: "openai", model: "gpt-4o-mini" });
+		expect(state.banner?.text).toContain("model set to gpt-4o-mini");
+
+		expect(await selectModelFromPicker(ctx, { provider: "anthropic", model: "claude-opus-4" })).toBe(true);
+		expect(client.calls[1]).toEqual({
+			method: "model.set",
+			params: { model: "claude-opus-4", provider: "anthropic" },
+		});
+		expect(state.modelInfo).toMatchObject({ provider: "anthropic", model: "claude-opus-4" });
+		expect(state.banner?.text).toContain("model set to claude-opus-4 · anthropic");
+	});
+
+	test("selectModelFromPicker surfaces RPC errors and keeps the previous badge", async () => {
+		const { ctx, state, client } = makeCtx();
+		applyModelInfo(state, { provider: "openai", model: "gpt-4o" });
+		client.on("model.set", () => {
+			throw new Error("provider offline");
+		});
+		expect(await selectModelFromPicker(ctx, { provider: "anthropic", model: "claude-x" })).toBe(false);
+		expect(state.modelInfo).toMatchObject({ provider: "openai", model: "gpt-4o" });
+		expect(state.banner?.level).toBe("error");
+		expect(state.banner?.text).toContain("provider offline");
+	});
+
+	test("refreshModelInfo fetches model.get, updates the badge and requests one redraw", async () => {
+		const { ctx, state, client } = makeCtx();
+		let redraws = 0;
+		ctx.requestRedraw = () => {
+			redraws++;
+		};
+		client.on("model.get", () => ({ provider: "openai", model: "gpt-4o", source: "config" }));
+		expect(await refreshModelInfo(ctx)).toBe(true);
+		expect(state.modelInfo).toMatchObject({ provider: "openai", model: "gpt-4o", source: "config" });
+		expect(redraws).toBe(1);
+		// unchanged answer is a no-op
+		expect(await refreshModelInfo(ctx)).toBe(false);
+		expect(redraws).toBe(1);
+	});
+});
+
+/** Local alias to avoid adding another top-level import in the giant tui test. */
+function selectedModelItemForTest(picker: any) {
+	const q = String(picker?.query ?? "").toLowerCase();
+	const terms = q.split(/\s+/).filter(Boolean);
+	const visible = (picker?.items ?? []).filter((it: any) =>
+		terms.every((t: string) => `${it.provider} ${it.label ?? ""} ${it.model}`.toLowerCase().includes(t)),
+	);
+	const idx = Math.max(0, Math.min(visible.length - 1, Math.trunc(Number(picker?.selected) || 0)));
+	return visible[idx] ?? null;
+}
 
 // Silence unused import lint in editors (LogEntry used in type annotations above).
 const _typeCheck: LogEntry | null = null;

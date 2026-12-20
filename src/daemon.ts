@@ -212,7 +212,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
 				if (params.model === undefined || params.model === null || String(params.model).trim() === "") {
 					throw new Error("model.set requires a non-empty 'model' parameter (use 'auto' to auto-detect)");
 				}
-				return await runtime.setModel(params.model);
+				return await runtime.setModel(params.model, params.provider);
 
 			case "maxagents.get":
 				return { max: runtime.getMaxAgents(), slots: runtime.getSlots() };

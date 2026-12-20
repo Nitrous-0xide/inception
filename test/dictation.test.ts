@@ -77,22 +77,29 @@ describe("dictation keys", () => {
 	});
 });
 
-describe("resolveDictation (the kill switch, default OFF)", () => {
-	test("unset → disabled", () => {
+describe("resolveDictation (default ON, env kill switch)", () => {
+	test("unset → enabled on win32; other platforms have no built-in engine", () => {
 		const r = resolveDictation({}, "win32");
-		expect(r.enabled).toBe(false);
-		expect(r.reason).toBe("off");
+		expect(r.enabled).toBe(true);
+		expect(r.reason).toBe("on");
 		expect(r.command).toBeUndefined();
-		expect(resolveDictation({}, "linux").enabled).toBe(false);
+		const linux = resolveDictation({}, "linux");
+		expect(linux.enabled).toBe(false);
+		expect(linux.reason).toBe("unsupported-platform");
 		expect(resolveDictation({}, "darwin").enabled).toBe(false);
 	});
 
-	test("1 / on / true enable it; anything else does not", () => {
-		for (const v of ["1", "on", "true", "TRUE", "True", " on "]) {
+	test("truthy keeps it on, falsy words disable it, unrecognised falls back to default ON", () => {
+		for (const v of ["1", "on", "true", "TRUE", "True", " on ", "yes", "force", "enabled"]) {
 			expect(resolveDictation({ [DICTATION_ENV]: v }, "win32").enabled).toBe(true);
 		}
-		for (const v of ["", "0", "off", "false", "no", "yes", "2", "enabled", "-1"]) {
-			expect(resolveDictation({ [DICTATION_ENV]: v }, "win32").enabled).toBe(false);
+		for (const v of ["0", "off", "OFF", "false", "no", "none", "disabled"]) {
+			const r = resolveDictation({ [DICTATION_ENV]: v }, "win32");
+			expect(r.enabled).toBe(false);
+			expect(r.reason).toBe("off");
+		}
+		for (const v of ["", "2", "-1", "maybe"]) {
+			expect(resolveDictation({ [DICTATION_ENV]: v }, "win32").enabled).toBe(true);
 		}
 		expect(resolveDictation({ [DICTATION_ENV]: "1" }, "win32").reason).toBe("on");
 	});
@@ -118,10 +125,18 @@ describe("resolveDictation (the kill switch, default OFF)", () => {
 		expect(linux.command).toEqual(["whisper-cli"]);
 	});
 
-	test("the override cannot turn dictation ON by itself", () => {
+	test("the override alone enables the custom backend on any platform unless explicitly disabled", () => {
 		const r = resolveDictation({ [DICTATION_CMD_ENV]: "my-asr" }, "win32");
-		expect(r.enabled).toBe(false);
-		expect(r.reason).toBe("off");
+		expect(r.enabled).toBe(true);
+		expect(r.reason).toBe("override");
+		expect(r.command).toEqual(["my-asr"]);
+		const linux = resolveDictation({ [DICTATION_CMD_ENV]: "whisper-cli" }, "linux");
+		expect(linux.enabled).toBe(true);
+		expect(linux.reason).toBe("override");
+		expect(linux.command).toEqual(["whisper-cli"]);
+		const off = resolveDictation({ [DICTATION_ENV]: "off", [DICTATION_CMD_ENV]: "my-asr" }, "win32");
+		expect(off.enabled).toBe(false);
+		expect(off.reason).toBe("off");
 	});
 
 	test("isTruthyFlag and splitArgv are total functions", () => {
@@ -238,23 +253,33 @@ describe("cleanTranscript (engine output → something safe to type)", () => {
 });
 
 describe("startDictation (injectable runner, no microphone)", () => {
-	test("OFF by default: nothing is spawned and nothing is returned", async () => {
+	test("explicitly disabled (INCEPTION_DICTATION=off): nothing is spawned and nothing is returned", async () => {
+		resetDictation();
 		let called = 0;
 		const run = async (): Promise<DictationRunResult> => {
 			called++;
 			return { code: 0, stdout: "should never happen", stderr: "" };
 		};
-		const off = await startDictation({ env: {}, platform: "win32", run });
+		const off = await startDictation({ env: { [DICTATION_ENV]: "off" }, platform: "win32", run });
 		expect(off.ok).toBe(false);
 		expect(off.code).toBe("disabled");
 		expect(called).toBe(0);
 		expect(dictationActive()).toBe(false);
-		// The real process.env must not accidentally enable it either.
-		if (!process.env[DICTATION_ENV]) {
-			const live = await startDictation({ env: process.env, run });
-			expect(live.code).toBe("disabled");
-			expect(called).toBe(0);
-		}
+	});
+
+	test("default ON: an unset env on win32 runs the engine and yields the transcript", async () => {
+		resetDictation();
+		let called = 0;
+		const out = await startDictation({
+			env: {},
+			platform: "win32",
+			run: async () => {
+				called++;
+				return { code: 0, stdout: "hello by default", stderr: "" };
+			},
+		});
+		expect(called).toBe(1);
+		expect(out).toEqual({ ok: true, text: "hello by default" });
 	});
 
 	test("a fake runner returning `hello world` yields the transcript", async () => {
@@ -568,12 +593,12 @@ describe("insertDictatedText (the ONE transcript→input seam)", () => {
 });
 
 describe("dictateIntoInput (banner + listen + insert, end to end on a fake runner)", () => {
-	test("OFF by default: no banner, no flag, no runner call, no insert", async () => {
+	test("explicitly disabled (INCEPTION_DICTATION=off): no banner, no flag, no runner call, no insert", async () => {
 		resetDictation();
 		let called = 0;
 		const h = host({ input: "keep" });
 		const out = await dictateIntoInput(h, {
-			env: {},
+			env: { [DICTATION_ENV]: "off" },
 			platform: "win32",
 			setBanner: (level, text) => {
 				h.banner = { level, text };
@@ -590,14 +615,14 @@ describe("dictateIntoInput (banner + listen + insert, end to end on a fake runne
 		expect(h.input).toBe("keep");
 	});
 
-	test("happy path: listening banner first, then the transcript in the input", async () => {
+	test("happy path (default ON with an unset env): listening banner first, then the transcript in the input", async () => {
 		resetDictation();
 		const h = host({ input: "please " });
 		const seen: string[] = [];
 		let syncs = 0;
 		let done: DictationOutcome | null = null;
 		const out = await dictateIntoInput(h, {
-			env: { [DICTATION_ENV]: "1" },
+			env: {},
 			platform: "win32",
 			setBanner: (level, text) => {
 				seen.push(`${level}:${text}`);
@@ -811,12 +836,12 @@ describe("TUI wiring (src/tui.ts)", () => {
 		expect(h.input).toBe("fallback");
 	});
 
-	test("dictateIntoInput: insert is never called when dictation is off", async () => {
+	test("dictateIntoInput: insert is never called when dictation is explicitly off", async () => {
 		resetDictation();
 		const h = host();
 		let called = 0;
 		const out = await dictateIntoInput(h, {
-			env: {},
+			env: { [DICTATION_ENV]: "off" },
 			platform: "win32",
 			run: okRunner("nope"),
 			insert: () => {

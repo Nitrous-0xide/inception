@@ -554,6 +554,18 @@ describe("daemon RPC provider management over TCP", () => {
 		expect(modelSet.baseUrl).toBe(`${mock.base}/v1`);
 		expect(readConfigJson().model).toBe("mock-reasoner");
 
+		// OpenCode-style picker selection: model.set accepts an optional provider and
+		// persists the provider+model pair atomically.
+		const modelSetPair = await client.call<any>(
+			"model.set",
+			{ model: "mock-chat", provider: "rpc-mock" },
+			2000,
+		);
+		expect(modelSetPair.provider).toBe("rpc-mock");
+		expect(modelSetPair.model).toBe("mock-chat");
+		expect(readConfigJson().provider).toBe("rpc-mock");
+		expect(readConfigJson().model).toBe("mock-chat");
+
 		const use = await client.call<any>(
 			"providers.use",
 			{ name: "rpc-mock", model: "mock-chat" },

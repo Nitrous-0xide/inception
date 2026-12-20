@@ -333,9 +333,9 @@ format.ts). Layout:
   bar `▌ ` on ALL of its lines, including wrapped continuations (one cool slate accent
   family over a neutral grey ramp: slate 111 for you, slate 110 for agent output, slate 109
   incoming, slate 103 outgoing — the hues are gone); tool_call /
-  tool_result / info / error rows stay bar-less (icons `⚙`, `↳`/`✗`, `·`, `✕`). One blank
-  line separates consecutive entries of different speakers (buckets user / agent /
-  tool / meta); entries of the same speaker stay tight. `assistant` bodies — and the
+  tool_result / info / error rows stay bar-less (icons `⚙`, `↳`/`✗`, `·`, `✕`). Entries sit
+  directly adjacent — no blank separator rows between speakers and no per-row timestamp
+  gutter in the transcript (`showTs` is false there; the round table keeps `HH:MM`). `assistant` bodies — and the
   streaming `pending.content` — are rendered as styled Markdown via `markdownLines()`
   (`src/markdown.ts`): headings, bold, italic, inline code, fenced code blocks, bullet
   and ordered lists, blockquotes, horizontal rules, links. Live pending stream from
@@ -443,14 +443,35 @@ format.ts). Layout:
 - Right bottom = **ROUND TABLE** (`◆ ROUND TABLE`, below the agent map, bottom-anchored):
   recent `state.wire` entries `HH:MM A[L1] → B[L2]: preview`, newest at bottom, fit
   remaining rows.
-- Bottom: horizontal rule, input line `> <state.input>█` (cursor block) wrapped across up
-  to 4 lines and tail-windowed so the caret stays visible, footer with
-  key help and `send → TO`. When `state.attachments` is non-empty one extra row
-  `📎 N attached: a.png, b.jpg  (Ctrl+U clears)` is drawn directly above the input rule
-  and paid for out of the body budget, so the frame stays exactly `height` lines. Show
-  `state.banner.text` prominently (colored by level) in place of / next to footer when
-  present. Show disconnected state if
-  `!state.connected`.
+- Bottom — OpenCode-style prompt bar (when `H >= 4` and `W >= 12`): top border
+  `renderPromptTop(W)` → `╭` + `─`×(W−2) + `╮`; input rows are rendered by
+  `renderInputLines(state, W - 4)` then `frameInputLines()` wraps each as
+  `│ ` + exact-width inner line + ` │`, wrapped across up to 4 lines and
+  tail-windowed around the caret; the footer row is the rounded bottom border
+  (`renderFooter(state, W, true)`): `╰─ Tab switch · ^T details · /help ────
+  send → TO · <provider/model> ─╯`. The model badge (`state.modelInfo`, via
+  `modelBadgeText`) is omitted when unknown; when the border overflows the right side
+  is kept and the left hints are truncated first (`composeBorder`). Banners and the
+  disconnected state take over the same border row with their alert background
+  (`bg(95)` / `bg(237)`) and closing corner at column W (`alertBorder`), keeping the
+  text and geometry; `H < 4` / `W < 12` uses the plain input + footer rows. When
+  `state.attachments` is non-empty one extra row `📎 N attached: a.png, b.jpg  (Ctrl+U
+  clears)` is drawn directly above the prompt bar's top border and paid for out of the
+  body budget, so the frame stays exactly `height` lines.
+- `state.modelPicker` (OpenCode-style model dialog): drawn by `renderModelPicker()`
+  directly above the prompt bar whenever set and `H >= 10`; height is
+  `modelPickerH = min(2 + clamp(visibleCount || 1, 1, 8), max(4, min(12, H - chromeH -
+  inputH - attachH - 2)))`, taken out of the body budget (the command palette is
+  suppressed while the dialog is open). Rows: top border
+  `╭─ Select model ──── search: <query> ─╮` (the search hint is dropped on narrow
+  panes so the title stays whole); one boxed row per visible item
+  `│ ▸ ● openai/gpt-4o  active   │` / `│   openai/gpt-4o-mini  live │` with
+  provider dim, `/` dim, model bright, selected row `bg(236)` full width
+  (`boxContentRow`), the active row marked `●` + `active`; empty results show
+  `no models match "<query>"`; bottom border `╰─ ↑↓ select · Enter switch · type to
+  search · Esc close ──── N/M ─╯` with the position count right-aligned. The list
+  windows around the selection. Every line is exact width W and total rows equal
+  `rows`.
 - Command palette (while the input starts with `/`): drawn directly above the input
   rule, only when `H >= 10`; its rows come out of the body budget. One header row plus at
   most 11 item rows — `paletteH = Math.min(1 + items.length, Math.max(2, Math.min(12,
@@ -507,12 +528,18 @@ handling, clean restore on exit. Keyboard: printable chars → input; Enter send
 commands handled locally —
 `/maxagents [N]`, `/model [id|auto]` (bare `/model` shows the active provider/model and
 lists up to 5 model ids from the active provider via `models.list`, then `… (+N more)`;
-`/model <id>` / `/model auto` switch the model), `/models [provider]`, `/providers`,
+`/model <id>` / `/model auto` switch the model and sync `state.modelInfo`),
+`/models [provider]` (R-opencode — awaits `providers.list` and `models.list` in
+parallel, builds the catalog with `buildModelCatalog({ providersRes, modelsRes,
+active, providerFilter: arg || null })`, updates `state.modelInfo`, clears the composer
+and opens `state.modelPicker = openModelPickerState(items)`; a `models.list` warning is
+shown in the banner, failures set an error banner without opening the picker),
+`/providers`,
 `/image <path|clear>` (alias `/img`), `/cleanup`, `/help`, `/cancel <name>`,
 `/sessions`, `/select <name>`, `/new [title]`, `/version`, `/recall <query>` (R6 — calls
 `rag.search` with `{ sessionId, query }` and shows the formatted recall result in the banner;
 no query → `Usage: /recall <query>`), `/dictate` (R7 — `launchDictation`, the slash twin of
-Ctrl+G; a no-op when dictation is off), `/quit`, `/exit`, `/paste` (attaches the OS clipboard
+Ctrl+G; on by default, a no-op when `INCEPTION_DICTATION=off`), `/quit`, `/exit`, `/paste` (attaches the OS clipboard
 image; takes no arguments), `/compact [name]` (summarise that agent's model-facing history;
 no name targets the session's root agent; never falls through to a prompt); other text →
 `client.call("session.prompt", { sessionId, text, images? })` (send `images` only when
@@ -528,13 +555,29 @@ Ctrl+A toggles
 `state.mapFullscreen` (full-screen map; see the render.ts contract above), Ctrl+T toggles
 `state.collapsed` (folds reasoning and tool_call / tool_result rows to single lines; in
 collapsed mode a run of ≥2 consecutive tool calls folds into one counted summary row via
-`toolRunSummary`), Ctrl+G starts dictation (`launchDictation`; no-op unless
-`INCEPTION_DICTATION` is enabled; the two Ctrl+Tab CSI aliases map to the same key
+`toolRunSummary`), Ctrl+G starts dictation (`launchDictation`; on by default on Windows,
+disabled only by `INCEPTION_DICTATION=off`, custom backend via `INCEPTION_DICTATION_CMD`
+on any platform; the two Ctrl+Tab CSI aliases map to the same key
 `{ type: "ctrl", key: "g" }`),
 Ctrl+V pastes the clipboard (`ctrlVPaste` / `pasteClipboard`: an image attaches, text is
 typed into the prompt, an empty clipboard shows `paste: no image on the clipboard`, and the
 transient `READING_CLIPBOARD_BANNER` — `reading the clipboard…` — covers the probe),
-Ctrl+C exits (detaches; daemon keeps running), Ctrl+L redraw. `applyEvent` mutates state
+Ctrl+C exits (detaches; daemon keeps running), Ctrl+L redraw. While `state.modelPicker`
+is open the dialog owns the keys: text/paste append to the search query
+(`appendModelPickerQuery`), Backspace deletes one codepoint
+(`backspaceModelPickerQuery`), Ctrl+U clears the query (`setModelPickerQuery(picker,
+"")`), Up/Down wrap the selection over visible rows (`moveModelPicker(-1|1)`), Enter
+closes the picker and calls `selectModelFromPicker(ctx, selectedModelItem(picker))` —
+which sends `model.set { model }` when the item is on the already-active provider
+(case-insensitive match with `state.modelInfo.provider`, preserving legacy/pi/openkodo
+routes) or `{ model, provider }` when switching providers, updates `state.modelInfo`,
+moves the picker's active flag via `markActiveModel`, and banners `model set to <model>
+· <provider>` (or the error) — and Esc closes the picker first (after dictation
+cancellation, before the session picker / composer clears); Tab, caret keys, Delete and
+the palette are inert behind it. On startup `runTui` calls `refreshModelInfo(ctx)`
+(fire-and-forget `model.get` with an 800 ms timeout; silent on failure) after the first
+redraw so the prompt bar's model badge appears without blocking input.
+`applyEvent` mutates state
 (`agent.update`, `agent.log`, `agent.delta`, `agent.delta_end`, `message`, `slots`,
 `maxagents`, `session.update`, `notice`), ignores other sessions' session-scoped events,
 updates links (`LinkState`, pair key = sorted ids joined by `|`, TTL 12s pruned by the tick
@@ -751,8 +794,11 @@ goes through a try/catch and the default sink is `process.stderr.write`.
 : Promise<{ runtime: InceptionRuntime; server: RpcServer; stop: () => Promise<void> }>`
 and runs when `import.meta.main`. Methods to handle (delegate to runtime; wrap errors):
 `ping`, `session.create`, `session.list`, `session.attach`, `session.prompt`,
-`agent.cancel`, `session.delete`, `wire.clear`, `context.get`, `agent.compact`, `rag.search`, `maxagents.get`, `maxagents.set`,
-`daemon.stop`. `rag.search` takes `{ sessionId, query?, q?, limit?, agent?, before? }` and
+`agent.cancel`, `session.delete`, `wire.clear`, `context.get`, `agent.compact`, `rag.search`, `models.list`, `model.get`, `model.set`, `maxagents.get`, `maxagents.set`,
+`daemon.stop`. `model.set` requires a non-empty `model` and accepts an optional
+`provider` (`runtime.setModel(params.model, params.provider)`) so the model picker can
+switch provider+model atomically; `models.list`/`model.get` delegate to
+`runtime.listModels(params)` / `runtime.getModelInfo()`. `rag.search` takes `{ sessionId, query?, q?, limit?, agent?, before? }` and
 returns `{ ...RagSearchResult, text: formatRecallResult(res) }` from `runtime.ragSearch`.
 `session.prompt` accepts an optional `images: string[]` (local file
 paths) and may omit `text` for an image-only prompt — it forwards to
@@ -789,6 +835,7 @@ class InceptionRuntime {
   compactAgent(sessionId: string, agentRef?: string | null): Promise<{ ok: boolean; agent: string; agentId: string; before: number; after: number; messagesBefore: number; messagesAfter: number; error?: string }>;
   ragSearch(sessionId: string, query: string, opts?: { limit?: number; agent?: string; before?: number }): RagSearchResult;
   ragFlush(): Promise<number>;
+  setModel(rawModel: any, rawProvider?: any): Promise<{ provider: string; model: string; baseUrl?: string; detected?: number }>;
   getSession(sessionId: string): SessionDef | null;
   flush(): Promise<void>;
   shutdown(): Promise<void>;
@@ -1122,6 +1169,20 @@ This section records the shipped design of the pending-request batches (`PENDING
 - The `─` rubric row under the title is removed: `chrome = 1` for every `h`, so the title
   row is followed directly by transcript rows and the conversation gains one row of height.
   `slice(2, -3)` / `slice(1, -3)` body assertions still see the divider on every body row.
+- **Follow-up declutter pass (v0.1.12 clean frame):**
+  - The conversation transcript renders with `showTs = false` — **no per-row `HH:MM`
+    gutter** (round-table rows keep their timestamps). `EntryCtx.showTs`/`blockLines`
+    still support the gutter for callers/tests, but `renderConversationPane` passes false,
+    freeing the 6 columns for message text.
+  - **No blank separator rows between speakers**: `renderConversationPane` pushes entries
+    (and folded tool summaries) directly adjacent; the `▌ ` speaker bar and speaker label
+    carry the separation, so consecutive speakers are `i2 - i1 === 1` and the transcript
+    holds more content per screen.
+  - `sectionHeader` drops the decorative `────` fill: it draws steady `◆ <title>` on the
+    left and right-aligns the dim metadata (`N agents · M links`, `N msgs` / `empty`) at
+    the pane edge, dropping the metadata only when it cannot fit beside the title.
+  - `renderFooter` shows only `Tab switch · ^T details · /help` on the left plus
+    `send → TO` on the right; `PgUp/PgDn` and `^C quit` live in `/help` / `HELP_TEXT`.
 
 ### R3 — agent map names + animation (`src/mapview.ts`, `src/render.ts`, `src/mapgfx.ts`)
 
@@ -1207,8 +1268,12 @@ This section records the shipped design of the pending-request batches (`PENDING
 
 ### R7 — built-in dictation (`src/dictation.ts`, `src/tui.ts`, `src/commands.ts`)
 
-- Kill switch `INCEPTION_DICTATION` default OFF (only `1`/`on`/`true` enable); optional
-  `INCEPTION_DICTATION_CMD` argv override (implies enabled only when the flag is on).
+- Kill switch `INCEPTION_DICTATION` **default ON** on Windows (Ctrl+G works for everyone
+  out of the box): absent/unrecognised or truthy (`1`/`on`/`true`/`yes`/`force`/`enabled`)
+  keeps it on; falsy words (`0`/`off`/`false`/`no`/`none`/`disabled`) are the only way to
+  turn it off (`isFalsyFlag`). Optional `INCEPTION_DICTATION_CMD` argv override replaces
+  the backend and, unless explicitly disabled, also enables a custom backend on any
+  platform; non-Windows with no override reports `unsupported-platform` and does nothing.
 - Keys: `Ctrl+G` = byte `0x07` → `{ type: "ctrl", key: "g" }`; the two Ctrl+Tab encodings
   `\x1b[9;5u` and `\x1b[27;5;9~` (`DICTATION_CSI_ALIASES`) are accepted as aliases. Tab
   remains next-agent; the docs state plainly that Windows Terminal swallows Ctrl+Tab.
@@ -1248,3 +1313,62 @@ This section records the shipped design of the pending-request batches (`PENDING
   Per-thread request dies with the OS thread on hard kill; no helper, registry key or
   `powercfg` mutation.
 - Tests: `test/keepawake.test.ts` (fake io only; never calls the real API or powercfg).
+
+---
+
+## OpenCode-style model system + prompt bar (follow-up after v0.1.12)
+
+- **`src/modelpick.ts` (new, pure):**
+  - Types in `src/types.ts`: `ModelPickerItem { provider; label?; model; active?; source? }`,
+    `ModelPickerState { items; query; selected }`, `ActiveModelInfo { provider; model; baseUrl?; source? }`;
+    optional `ClientState.modelPicker?: ModelPickerState | null` and
+    `ClientState.modelInfo?: ActiveModelInfo | null` (defaults `null` in
+    `createClientState`, carried across `attachSession` with the picker closed).
+  - `buildModelCatalog({ providersRes, modelsRes, active, providerFilter })` merges the
+    `models.list` live list (first, deduped by provider+model) with `providers.list`
+    rows (configured/active/custom/cached providers only when unfiltered; an explicit
+    filter includes that provider even when unconfigured; `cachedModels` then `models`
+    then `defaultModel`); the active provider group is ordered first and its active
+    model first; only the active provider+model pair gets `active: true`; the active
+    route is added even if providers.list omits it; malformed payloads never throw.
+  - `visibleModelItems(picker)` filters by whitespace-separated AND terms over
+    `provider`, `label`, `model`; `clampModelPickerSelection`, `moveModelPicker`
+    (wrap-around over visible rows), `setModelPickerQuery`, `appendModelPickerQuery`,
+    `backspaceModelPickerQuery` (codepoint-safe), `selectedModelItem`,
+    `openModelPickerState` (starts on the active row), `markActiveModel` (pure copy
+    moving the active flag) are the dialog's complete logic.
+- **TUI integration (`src/tui.ts`):** `applyModelInfo(state, res)` updates the badge from
+  `model.get` / `providers.list.active` / `model.set` payloads and returns whether it
+  changed; `refreshModelInfo(ctx)` fetches `model.get` (800 ms timeout, silent failure,
+  calls `ctx.requestRedraw()` when changed) and is fired once after runTui's first
+  redraw; `selectModelFromPicker(ctx, item)` sends `{ model }` on the active provider or
+  `{ model, provider }` across providers, updates `state.modelInfo`, moves the picker's
+  active flag, banners `model set to <model> · <provider>`, and surfaces errors as
+  `model: <error>`. `/model` keeps its existing banner behaviour and now also calls
+  `applyModelInfo`. `/models [provider]` opens the searchable dialog as described in the
+  render.ts contract above. `DispatchContext` unchanged; `ClientState` gains the two
+  optional fields.
+- **Prompt bar + model dialog (`src/render.ts`):** `renderPromptTop`,
+  `frameInputLines`, `composeBorder`, `boxContentRow`, `renderModelPicker`,
+  `modelBadgeText`, and the boxed `renderFooter(state, W, boxed)` implement the rounded
+  input box with `send → TO · provider/model` in the bottom border and the bordered
+  model picker panel. `renderFrame` computes `modelPickerH` from the visible row count
+  and takes it out of the body budget, suppressing the command palette while the dialog
+  is open. `H < 4` / `W < 12` keeps the plain rows.
+- **Daemon/runtime:** `model.set` passes optional `params.provider` to
+  `runtime.setModel(params.model, params.provider)`; with a provider, non-`auto` setModel
+  persists `{ provider, model }` atomically (without it, the legacy `{ model }` patch is
+  kept for backward compatibility), and `auto` prefers the explicit provider.
+- **Windows shell abort hardening (`src/tools.ts`, incidental):** `killProcessTree` uses
+  synchronous `taskkill /PID <pid> /T /F` on Windows, and after a timeout/abort `execShell`
+  drains stdout/stderr for at most 150 ms once `proc.exited` resolves instead of waiting
+  for an orphaned Git Bash grandchild that inherited the pipes. This keeps timeout/abort
+  paths prompt and deterministic.
+- **Tests:** `test/modelpick.test.ts` (catalog construction, filtering, selection wrap,
+  query edits, active flag), `test/tui.test.ts` `model picker dialog (/models)` (dispatch,
+  filtering, error handling, `/model` badge sync, `selectModelFromPicker`,
+  `refreshModelInfo`), `test/render.test.ts` `OpenCode-style prompt bar` and
+  `OpenCode-style model picker dialog`, `test/providers-runtime.test.ts` (daemon
+  `model.set { model, provider }` round-trip), plus updated dictation-default and clean
+  frame tests. README documents the prompt bar and model picker under "The TUI" and
+  "Model picker & prompt bar (OpenCode-style)".

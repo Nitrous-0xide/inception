@@ -534,7 +534,10 @@ function killProcessTree(proc: ReturnType<typeof Bun.spawn>): void {
 		const pid = (proc as any).pid;
 		if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
 			try {
-				Bun.spawn(["taskkill", "/PID", String(pid), "/T", "/F"], {
+				// Synchronous: the caller is aborting/timing out a command and the
+				// child tree must be gone before we return (a fire-and-forget taskkill
+				// can be dropped or leave the shell running until the command ends).
+				Bun.spawnSync(["taskkill", "/PID", String(pid), "/T", "/F"], {
 					stdin: "ignore",
 					stdout: "ignore",
 					stderr: "ignore",
@@ -593,15 +596,34 @@ export async function execShell(args: ShellArgs, cwd: string, signal?: AbortSign
 	let stdout = "";
 	let stderr = "";
 	let exitCode: number | null = null;
+	const outPromise = new Response(proc.stdout as ReadableStream).text();
+	const errPromise = new Response(proc.stderr as ReadableStream).text();
+	// Avoid unhandled rejections if the streams are abandoned after a kill.
+	outPromise.catch(() => {});
+	errPromise.catch(() => {});
 	try {
-		const [out, err, code] = await Promise.all([
-			new Response(proc.stdout as ReadableStream).text(),
-			new Response(proc.stderr as ReadableStream).text(),
-			proc.exited,
-		]);
-		stdout = out;
-		stderr = err;
-		exitCode = code ?? null;
+		exitCode = (await proc.exited) ?? null;
+		const streams = Promise.all([outPromise, errPromise]);
+		if (timedOut || aborted) {
+			// The direct shell is dead; on Windows an orphaned grandchild (e.g. a
+			// Git Bash `sleep`) can keep the inherited stdout/stderr pipes open until
+			// it finishes. Drain for a short grace window, then return without waiting
+			// for the orphan — an abort/timeout must return promptly.
+			let grace: ReturnType<typeof setTimeout> | null = null;
+			const drained = await Promise.race([
+				streams,
+				new Promise<[string, string]>((resolve) => {
+					grace = setTimeout(() => resolve(["", ""]), 150);
+				}),
+			]);
+			if (grace) clearTimeout(grace);
+			stdout = drained[0];
+			stderr = drained[1];
+		} else {
+			const [out, err] = await streams;
+			stdout = out;
+			stderr = err;
+		}
 	} finally {
 		clearTimeout(timer);
 		signal?.removeEventListener("abort", onAbort);

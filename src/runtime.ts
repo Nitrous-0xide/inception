@@ -3211,13 +3211,20 @@ export class InceptionRuntime {
 		}
 	}
 
-	async setModel(rawModel: any): Promise<any> {
+	/**
+	 * Switch the active model. `rawProvider` is optional: when present (the
+	 * OpenCode-style model picker selects a provider/model pair), the provider
+	 * is persisted together with the model atomically; when omitted the model
+	 * applies to the currently active provider (legacy `model.set { model }`).
+	 */
+	async setModel(rawModel: any, rawProvider?: any): Promise<any> {
 		const model = String(rawModel ?? "").trim();
 		if (!model) throw new Error("Model id is required. Usage: inception model <model-id>");
+		const provider = String(rawProvider ?? "").trim();
 		const cfg = loadConfig();
 		this.config = cfg;
 		if (model === "auto") {
-			let name = cfg.provider || process.env.INCEPTION_PROVIDER || "";
+			let name = provider || cfg.provider || process.env.INCEPTION_PROVIDER || "";
 			if (!name) {
 				try {
 					name = resolveProviderDetailed(cfg, { requireModel: false }).name;
@@ -3238,7 +3245,7 @@ export class InceptionRuntime {
 			this.provider = null;
 			return { provider: name, model: picked, detected: res.models.length };
 		}
-		const next = saveConfig({ model });
+		const next = saveConfig(provider ? { provider, model } : { model });
 		this.config = next;
 		this.provider = null;
 		const info = this.getModelInfo();

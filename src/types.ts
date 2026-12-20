@@ -376,6 +376,35 @@ export interface SessionPickerState {
 	selected: number;
 }
 
+/** One selectable model in the OpenCode-style model picker dialog. */
+export interface ModelPickerItem {
+	/** Provider id used for switching (e.g. "openai", "anthropic", a custom name). */
+	provider: string;
+	/** Optional human-readable provider label. */
+	label?: string;
+	/** Model id (e.g. "gpt-4o"). */
+	model: string;
+	/** True for the currently active provider+model pair. */
+	active?: boolean;
+	/** Where the list came from: live / cache / static / default. */
+	source?: string;
+}
+
+/** The /models picker overlay: the full catalog, the search query, and the selected visible row. */
+export interface ModelPickerState {
+	items: ModelPickerItem[];
+	query: string;
+	selected: number;
+}
+
+/** Active provider/model shown in the prompt bar (from model.get / providers.list). */
+export interface ActiveModelInfo {
+	provider: string;
+	model: string;
+	baseUrl?: string;
+	source?: string;
+}
+
 export interface ClientState {
 	session: SessionDef;
 	agents: Record<string, AgentSnapshot>;
@@ -419,4 +448,8 @@ export interface ClientState {
 	tabs?: SessionTab[];
 	/** Session picker overlay opened by /sessions (null when closed). */
 	sessionPicker?: SessionPickerState | null;
+	/** Model picker overlay opened by /models (null when closed). */
+	modelPicker?: ModelPickerState | null;
+	/** Active provider/model displayed in the prompt bar's bottom border. */
+	modelInfo?: ActiveModelInfo | null;
 }

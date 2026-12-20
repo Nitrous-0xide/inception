@@ -40,16 +40,28 @@ import {
 } from "./dictation";
 import { acquireKeepAwake, releaseKeepAwake } from "./keepawake";
 import { renderMapOverlay } from "./mapgfx";
+import {
+	appendModelPickerQuery,
+	backspaceModelPickerQuery,
+	buildModelCatalog,
+	markActiveModel,
+	moveModelPicker,
+	openModelPickerState,
+	selectedModelItem,
+	setModelPickerQuery,
+} from "./modelpick";
 import { cleanInput, renderFrame } from "./render";
 import type { RpcClient } from "./protocol";
 import { renderTreeRows } from "./tree";
 import { compareSemver, parseSemver } from "./update";
 import { VERSION } from "./version";
 import type {
+	ActiveModelInfo,
 	AgentSnapshot,
 	ClientState,
 	LinkState,
 	LogEntry,
+	ModelPickerItem,
 	SessionPickerState,
 	SessionSnapshot,
 	SessionTab,
@@ -515,6 +527,89 @@ export function sessionPickerEsc(_picker?: SessionPickerState | null): null {
 	return null;
 }
 
+// ---------------------------------------------------------------------------
+// OpenCode-style model system: active model badge + model picker dialog
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply a `model.get` / `providers.list.active` / `model.set` payload to
+ * `state.modelInfo` (the provider/model shown in the prompt bar). Returns true
+ * when the badge changed.
+ */
+export function applyModelInfo(state: ClientState, res: any): boolean {
+	if (!res || typeof res !== "object") return false;
+	const src = res.active && typeof res.active === "object" ? res.active : res;
+	const provider = String(src.provider ?? "").trim();
+	const model = String(src.model ?? "").trim();
+	if (!provider && !model) return false;
+	const next: ActiveModelInfo = { provider, model };
+	if (typeof src.baseUrl === "string" && src.baseUrl.trim()) next.baseUrl = src.baseUrl.trim();
+	if (typeof src.source === "string" && src.source.trim()) next.source = src.source.trim();
+	const prev = state.modelInfo;
+	if (
+		prev &&
+		prev.provider === next.provider &&
+		prev.model === next.model &&
+		prev.baseUrl === next.baseUrl &&
+		prev.source === next.source
+	) {
+		return false;
+	}
+	state.modelInfo = next;
+	return true;
+}
+
+/** Fetch the active provider/model for the prompt bar (silent on failure). */
+export async function refreshModelInfo(ctx: DispatchContext): Promise<boolean> {
+	try {
+		const res: any = await ctx.client.call("model.get", undefined, 800);
+		if (!applyModelInfo(ctx.state, res)) return false;
+		ctx.requestRedraw?.();
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Switch to the item highlighted in the model picker dialog. When the item is
+ * on the already-active provider only `{ model }` is sent (so legacy / pi /
+ * openkodo routes keep working); switching to another provider sends
+ * `{ model, provider }`, which the daemon applies atomically.
+ */
+export async function selectModelFromPicker(ctx: DispatchContext, item: ModelPickerItem): Promise<boolean> {
+	const { state, client } = ctx;
+	const now = () => (ctx.now ? ctx.now() : Date.now());
+	const activeProvider = String(state.modelInfo?.provider ?? "").toLowerCase();
+	const sameProvider = activeProvider.length > 0 && activeProvider === item.provider.toLowerCase();
+	const params: any = sameProvider ? { model: item.model } : { model: item.model, provider: item.provider };
+	try {
+		const res: any = await client.call("model.set", params);
+		if (res && typeof res === "object" && (res.ok === false || res.error)) {
+			setBanner(state, "error", `model: ${res.error ?? "failed"}`, now());
+			return false;
+		}
+		const provider = String(res?.provider ?? item.provider ?? "").trim();
+		const model = String(res?.model ?? item.model ?? "").trim();
+		applyModelInfo(state, {
+			provider,
+			model,
+			...(typeof res?.baseUrl === "string" ? { baseUrl: res.baseUrl } : {}),
+		});
+		if (state.modelPicker) {
+			state.modelPicker = {
+				...state.modelPicker,
+				items: markActiveModel(state.modelPicker.items, provider, model),
+			};
+		}
+		setBanner(state, "info", `model set to ${model}${provider ? ` · ${provider}` : ""}`, now());
+		return true;
+	} catch (err) {
+		setBanner(state, "error", `model: ${errorMessage(err)}`, now());
+		return false;
+	}
+}
+
 /**
  * Attach this client to another session: `session.attach { sessionId }` and, on
  * success, rebuild the client state from the returned snapshot in place.
@@ -541,6 +636,8 @@ async function attachSession(ctx: DispatchContext, id: string): Promise<boolean>
 			// Carry the client-side (non-snapshot) fields across the swap.
 			fresh.tabs = state.tabs;
 			fresh.sessionPicker = state.sessionPicker ?? null;
+			fresh.modelPicker = null;
+			fresh.modelInfo = state.modelInfo ?? null;
 			fresh.connected = state.connected;
 			fresh.collapsed = state.collapsed;
 			fresh.mapFullscreen = state.mapFullscreen;
@@ -693,6 +790,8 @@ export function createClientState(snapshot: SessionSnapshot): ClientState {
 		mapFullscreen: false,
 		tabs: [],
 		sessionPicker: null,
+		modelPicker: null,
+		modelInfo: null,
 	};
 
 	// Reconstruct active links from recent wire history.
@@ -1760,6 +1859,7 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 			try {
 				if (!arg) {
 					const res: any = await client.call("model.get");
+					applyModelInfo(state, res);
 					const head = `model: ${res?.model || "(none)"} · provider: ${res?.provider || "(none)"}`;
 					let tail: string;
 					try {
@@ -1780,6 +1880,7 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 					setBanner(state, "info", `${head} · ${tail}`, now());
 				} else {
 					const res: any = await client.call("model.set", { model: arg });
+					applyModelInfo(state, { ...res, model: res?.model ?? arg });
 					const extra = res?.detected ? ` (auto-detected from ${res.detected} models)` : "";
 					setBanner(
 						state,
@@ -1795,19 +1896,50 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 		}
 
 		case "models": {
+			// OpenCode-style model system: `/models` opens a searchable provider/
+			// model picker dialog. It merges the provider catalog (configured and
+			// active providers) with the live model list for the active route (or
+			// the named provider filter).
 			try {
 				const params: any = {};
 				if (arg) params.provider = arg;
-				const res: any = await client.call("models.list", params);
-				const list: string[] = Array.isArray(res?.models) ? res.models : [];
-				const shown = list.slice(0, 5).join(", ");
-				const more = list.length > 5 ? ` … (+${list.length - 5} more)` : "";
-				setBanner(
-					state,
-					"info",
-					`models ${res?.provider ?? ""} (${list.length}, ${res?.source ?? "?"}): ${shown}${more}`,
-					now(),
-				);
+				const [providersRes, listRes] = await Promise.all([
+					Promise.resolve(client.call("providers.list")).catch(() => null),
+					client.call("models.list", arg ? params : undefined),
+				]);
+				const pr: any = providersRes;
+				const active =
+					pr && typeof pr === "object" && !Array.isArray(pr) && pr.active && typeof pr.active === "object"
+						? pr.active
+						: null;
+				if (active) applyModelInfo(state, active);
+				else if (listRes && typeof listRes === "object" && typeof (listRes as any).provider === "string") {
+					applyModelInfo(state, {
+						provider: (listRes as any).provider,
+						model: state.modelInfo?.model ?? "",
+						source: (listRes as any).source,
+					});
+				}
+				const items = buildModelCatalog({
+					providersRes,
+					modelsRes: listRes,
+					active: active ?? {
+						provider: state.modelInfo?.provider ?? "",
+						model: state.modelInfo?.model ?? "",
+						source: (listRes as any)?.source,
+					},
+					providerFilter: arg || null,
+				});
+				state.modelPicker = openModelPickerState(items);
+				state.palette = null;
+				state.input = "";
+				state.inputCursor = undefined;
+				const warning = (listRes as any)?.warning;
+				if (typeof warning === "string" && warning.trim()) {
+					setBanner(state, "info", `models: ${warning}`, now());
+				} else {
+					state.banner = null;
+				}
 			} catch (err) {
 				setBanner(state, "error", `models: ${errorMessage(err)}`, now());
 			}
@@ -2788,6 +2920,12 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			if (exiting) return;
 			switch (key.type) {
 				case "text": {
+					if (state.modelPicker) {
+						// The picker dialog owns typing: it edits the search query.
+						state.modelPicker = appendModelPickerQuery(state.modelPicker, key.text);
+						needsRedraw = true;
+						break;
+					}
 					// Typed text lands AT the caret: a mid-string caret splits the line.
 					if (insertIntoInput(state, key.text)) needsRedraw = true;
 					break;
@@ -2795,6 +2933,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 				case "paste": {
 					const clean = sanitizePaste(key.text);
 					if (!clean) break;
+					if (state.modelPicker) {
+						state.modelPicker = appendModelPickerQuery(state.modelPicker, clean);
+						needsRedraw = true;
+						break;
+					}
 					// A bracketed paste whose entire payload is ONE existing image file
 					// (a file copied in Explorer, or a path pasted on its own) becomes an
 					// attachment instead of being typed into the composer: a path sitting
@@ -2809,11 +2952,27 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "backspace": {
+					if (state.modelPicker) {
+						state.modelPicker = backspaceModelPickerQuery(state.modelPicker);
+						needsRedraw = true;
+						break;
+					}
 					// Deletes the codepoint BEFORE the caret, which may be mid-string.
 					if (backspaceInput(state)) needsRedraw = true;
 					break;
 				}
 				case "enter": {
+					if (state.modelPicker) {
+						const item = selectedModelItem(state.modelPicker);
+						state.modelPicker = null;
+						needsRedraw = true;
+						if (item) {
+							void selectModelFromPicker(ctx, item).then(() => {
+								if (!exiting) redraw();
+							});
+						}
+						break;
+					}
 					if (state.sessionPicker) {
 						const pickId = sessionPickerEnter(state.sessionPicker);
 						state.sessionPicker = sessionPickerEsc(state.sessionPicker);
@@ -2864,6 +3023,12 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
+					if (state.modelPicker) {
+						// Esc closes the model picker before anything behind it reacts.
+						state.modelPicker = null;
+						needsRedraw = true;
+						break;
+					}
 					if (state.sessionPicker) {
 						// Esc closes the /sessions picker before it can interrupt TO.
 						state.sessionPicker = sessionPickerEsc(state.sessionPicker);
@@ -2889,6 +3054,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "tab": {
+					if (state.modelPicker) break;
 					const pal = state.palette;
 					if (pal) {
 						if (pal.items.length > 0) {
@@ -2903,6 +3069,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "up": {
+					if (state.modelPicker) {
+						state.modelPicker = moveModelPicker(state.modelPicker, -1);
+						needsRedraw = true;
+						break;
+					}
 					if (state.sessionPicker) {
 						state.sessionPicker = moveSessionPicker(state.sessionPicker, -1);
 						needsRedraw = true;
@@ -2924,6 +3095,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "down": {
+					if (state.modelPicker) {
+						state.modelPicker = moveModelPicker(state.modelPicker, 1);
+						needsRedraw = true;
+						break;
+					}
 					if (state.sessionPicker) {
 						state.sessionPicker = moveSessionPicker(state.sessionPicker, 1);
 						needsRedraw = true;
@@ -2953,28 +3129,28 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					// the transcript (Up / Down own the scroll, see WHEEL_STEP_LINES)
 					// and never switch agents (Tab owns that). While the /sessions
 					// picker is open the composer is unreachable, so they are inert.
-					if (state.sessionPicker) break;
+					if (state.sessionPicker || state.modelPicker) break;
 					if (moveInputCaret(state, -1)) needsRedraw = true;
 					break;
 				}
 				case "right": {
-					if (state.sessionPicker) break;
+					if (state.sessionPicker || state.modelPicker) break;
 					if (moveInputCaret(state, 1)) needsRedraw = true;
 					break;
 				}
 				case "home": {
-					if (state.sessionPicker) break;
+					if (state.sessionPicker || state.modelPicker) break;
 					if (setInputCaret(state, 0)) needsRedraw = true;
 					break;
 				}
 				case "end": {
-					if (state.sessionPicker) break;
+					if (state.sessionPicker || state.modelPicker) break;
 					// Clamped to the length, which stores "back at the end".
 					if (setInputCaret(state, Number.MAX_SAFE_INTEGER)) needsRedraw = true;
 					break;
 				}
 				case "delete": {
-					if (state.sessionPicker) break;
+					if (state.sessionPicker || state.modelPicker) break;
 					if (deleteInputAtCaret(state)) needsRedraw = true;
 					break;
 				}
@@ -2984,12 +3160,18 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						return;
 					}
 					if (key.key === "u") {
-						// Ctrl+U clears the whole composer: the typed text, the slash palette
-						// and any attached images (the attachments line says so).
-						const hadImages = pendingAttachments(state).length > 0;
-						if (clearComposer(state)) {
-							if (hadImages) setBanner(state, "info", "cleared attachments", ctx.now?.() ?? Date.now());
+						if (state.modelPicker) {
+							// Inside the picker dialog Ctrl+U clears the search query.
+							state.modelPicker = setModelPickerQuery(state.modelPicker, "");
 							needsRedraw = true;
+						} else {
+							// Ctrl+U clears the whole composer: the typed text, the slash palette
+							// and any attached images (the attachments line says so).
+							const hadImages = pendingAttachments(state).length > 0;
+							if (clearComposer(state)) {
+								if (hadImages) setBanner(state, "info", "cleared attachments", ctx.now?.() ?? Date.now());
+								needsRedraw = true;
+							}
 						}
 					} else if (key.key === "l") {
 						redraw(true);
@@ -3170,6 +3352,10 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 		}
 
 		redraw(true);
+		// OpenCode-style prompt bar: fetch the active provider/model once so the
+		// bottom border shows the model badge from the first moments of the session
+		// (silent + non-blocking; the TUI stays fully usable if the RPC fails).
+		void refreshModelInfo(ctx);
 
 		// A daemon older than this CLI means an update could not restart it (it was
 		// busy): RPCs added since its build (wire.clear, session.prompt images, …)

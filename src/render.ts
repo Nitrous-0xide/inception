@@ -67,6 +67,7 @@ import {
 	type MapSpan,
 	type RoundMapNode,
 } from "./mapview";
+import { clampModelPickerSelection, visibleModelItems } from "./modelpick";
 
 // ---------------------------------------------------------------------------
 // Palette, layout constants & small helpers
@@ -1218,7 +1219,10 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const collapsed = state.collapsed === true;
 	const agentId = state.selectedAgentId;
 	const agent = agentId ? state.agents?.[agentId] : undefined;
-	const showTs = w >= 34;
+	// Clean transcript: no per-row HH:MM gutter. The round table keeps its
+	// timestamps; the conversation reads as a tight stream of bar-marked speakers
+	// and dim tool rows, with the full 6 columns available to the text.
+	const showTs = false;
 	const scrollRaw = Number.isFinite(state.scrollOffset) ? Math.floor(state.scrollOffset) : 0;
 	const scrollOffset = Math.max(0, scrollRaw);
 
@@ -1227,7 +1231,6 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 		const rawEntries = state.logs?.[agentId];
 		const entries = Array.isArray(rawEntries) ? rawEntries : [];
 		const ctx: EntryCtx = { w, showTs, collapsed };
-		let prevBucket: SpeakerBucket | null = null;
 		for (let i = 0; i < entries.length; ) {
 			const entry = entries[i];
 			if (!entry || typeof entry !== "object") {
@@ -1252,17 +1255,15 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 					j++;
 				}
 				if (calls >= 2) {
-					if (prevBucket !== null && prevBucket !== "tool") allLines.push("");
 					allLines.push(...toolRunSummary(entries.slice(i, j), w, showTs));
-					prevBucket = "tool";
 					i = j;
 					continue;
 				}
 			}
-			// One blank line whenever the speaker changes; none inside a burst.
-			if (prevBucket !== null && bucket !== prevBucket) allLines.push("");
+			// Clean transcript: entries sit directly on top of each other. The
+			// speaker bar + label already separate people, so there are no blank
+			// separator rows eating vertical space between speakers.
 			allLines.push(...entryLines(entry, ctx));
-			prevBucket = bucket;
 			i++;
 		}
 		allLines.push(
@@ -1750,22 +1751,17 @@ function colourRoundLine(line: string, row: number, zones: RoundZone[], w: numbe
 // ---------------------------------------------------------------------------
 
 function sectionHeader(title: string, right: string | null, w: number, color: number, _tick = 0): string {
-	// The `◆` brand mark is steady slate (R4 — no pulsing); the section title
-	// keeps its own colour. The plain text is still exactly `◆ <title>`.
+	// Clean section header: steady slate `◆` + the title on the left, and the dim
+	// count metadata right-aligned at the pane edge — no decorative `────` ruler
+	// competing with the map. If the counts do not fit beside the title they are
+	// dropped rather than truncated into noise.
 	const left = paint("◆", [ANSI.bold, fg(110)]) + paint(` ${title}`, [ANSI.bold, fg(color)]);
 	const lw = strWidth(left);
-	const rightStr = right ? paint(right, [fg(242)]) : "";
-	const rw = rightStr ? strWidth(rightStr) : 0;
-	if (lw >= w) return fitLine(left, w);
-	const avail = w - lw;
-	if (rightStr && rw + 2 <= avail) {
-		const lineLen = avail - rw - 2;
-		const mid = lineLen > 0 ? paint("─".repeat(lineLen), [fg(238)]) : "";
-		return fitLine(left + " " + mid + " " + rightStr, w);
-	}
-	const lineLen = avail - 1;
-	const mid = lineLen > 0 ? paint("─".repeat(lineLen), [fg(238)]) : "";
-	return fitLine(left + (lineLen > 0 ? " " + mid : ""), w);
+	if (!right) return fitLine(left, w);
+	const rightStr = paint(right, [fg(242)]);
+	const rw = strWidth(rightStr);
+	if (lw + rw + 2 <= w) return fitLine(left + " ".repeat(w - lw - rw) + rightStr, w);
+	return fitLine(left, w);
 }
 
 /** Map a `MapSpan` role onto ANSI codes (selection-aware). */
@@ -2306,24 +2302,130 @@ function userImagesLine(images: string[], w: number, showTs: boolean): string {
 }
 
 
-function renderFooter(state: ClientState, W: number): string {
+/** `provider/model` badge for the prompt-bar bottom border (empty when unknown). */
+function modelBadgeText(info?: { provider?: string; model?: string } | null): string {
+	if (!info || typeof info !== "object") return "";
+	const provider = oneLine(clean(info.provider ?? ""), 24).trim();
+	const model = oneLine(clean(info.model ?? ""), 48).trim();
+	if (provider && model) return `${provider}/${model}`;
+	return model || provider;
+}
+
+/**
+ * Compose one bordered line: leftCap + left + fill `─` + right + rightCap,
+ * exactly W columns. When content overflows, the right side is kept (it
+ * carries the model/status and send target) and the left side is truncated;
+ * only when right alone cannot fit is it cut too.
+ */
+function composeBorder(
+	leftSegs: Seg[],
+	rightSegs: Seg[],
+	W: number,
+	leftCap: string,
+	rightCap: string,
+): string {
+	const inner = Math.max(0, W - 2);
+	let left = renderSegs(leftSegs);
+	let right = renderSegs(rightSegs);
+	let lw = strWidth(left);
+	let rw = strWidth(right);
+	if (lw + rw + 1 > inner) {
+		if (rw + 1 <= inner) {
+			const keep = inner - rw - 1;
+			left = keep > 0 ? truncateAnsi(left, keep) : "";
+			lw = strWidth(left);
+		} else {
+			left = "";
+			lw = 0;
+			right = inner > 1 ? truncateAnsi(right, inner - 1) : "";
+			rw = strWidth(right);
+		}
+	}
+	const fillW = Math.max(0, inner - lw - rw);
+	const fill = fillW > 0 ? paint("─".repeat(fillW), [fg(238)]) : "";
+	return fitLine(
+		paint(leftCap, [fg(238)]) + left + fill + right + paint(rightCap, [fg(238)]),
+		W,
+	);
+}
+
+/** Top edge of the OpenCode-style prompt bar: `╭────────╮`. */
+function renderPromptTop(W: number): string {
+	if (W <= 1) return fitLine("─", W);
+	return fitLine(paint("╭" + "─".repeat(Math.max(0, W - 2)) + "╮", [fg(238)]), W);
+}
+
+/** Frame already-width-exact input rows inside the prompt bar's side borders. */
+function frameInputLines(lines: string[], W: number): string[] {
+	const left = paint("│ ", [fg(238)]);
+	const right = paint(" │", [fg(238)]);
+	return lines.map((line) => fitLine(left + line + right, W));
+}
+
+/**
+ * Bottom edge of the prompt bar (also the footer row): `╰─ hints ─── model ─╯`.
+ * Carries the concise key hints on the left and `send → TO · provider/model`
+ * on the right; banners and the disconnected state take over the same row.
+ * `boxed=false` is the degenerate tiny-height path (H <= 3) with plain rows.
+ */
+function renderFooter(state: ClientState, W: number, boxed = false): string {
+	const badge = modelBadgeText(state.modelInfo);
+	// Colored bottom-border row for banners / disconnected state: the whole row
+	// keeps the alert background and the closing corner sits at column W.
+	const alertBorder = (leftSegs: Seg[], base: string): string => {
+		const code = [ANSI.bold, fg(231)];
+		const left = renderSegs(leftSegs, base);
+		const right = renderSegs([{ text: "─╯", codes: code }], base);
+		const fillW = Math.max(0, W - strWidth(left) - strWidth(right));
+		const fill = fillW > 0 ? renderSegs([{ text: "─".repeat(fillW), codes: [fg(238)] }], base) : "";
+		return fitLine(left + fill + right, W);
+	};
 	// Banner takes over the footer line when present (colored by level).
 	if (state.banner) {
 		const isErr = state.banner.level === "error";
 		const base = isErr ? bg(95) : bg(237);
 		const icon = isErr ? "✕" : "●";
-		const text = oneLine(clean(state.banner.text ?? ""), Math.max(1, W - 4));
+		const text = oneLine(clean(state.banner.text ?? ""), Math.max(1, W - (boxed ? 4 : 4)));
+		const code = [ANSI.bold, fg(231)];
+		if (boxed) {
+			const alertText = oneLine(clean(state.banner.text ?? ""), Math.max(1, W - 13));
+			return alertBorder(
+				[
+					{ text: "╰─ ", codes: code },
+					{ text: icon, codes: code },
+					{ text: " ", codes: [] },
+					{ text: alertText, codes: code },
+					{ text: " ", codes: [] },
+				],
+				base,
+			);
+		}
 		const segs: Seg[] = [
 			{ text: " ", codes: [] },
-			{ text: icon, codes: [ANSI.bold, fg(231)] },
+			{ text: icon, codes: code },
 			{ text: " ", codes: [] },
-			{ text: text, codes: [ANSI.bold, fg(231)] },
+			{ text: text, codes: code },
 		];
 		return fitLine(renderSegs(segs, base), W);
 	}
 
 	if (!state.connected) {
 		const base = bg(95);
+		if (boxed) {
+			const tailRoom = Math.max(0, W - 21);
+			const tailText =
+				tailRoom > 0 ? truncatePlain("· daemon unreachable — waiting for reconnect", tailRoom) : "";
+			return alertBorder(
+				[
+					{ text: "╰─ ", codes: [ANSI.bold, fg(231)] },
+					{ text: "○", codes: [ANSI.bold, fg(231)] },
+					{ text: " DISCONNECTED ", codes: [ANSI.bold, fg(231)] },
+					{ text: tailText, codes: [fg(252)] },
+					{ text: tailText ? " " : "", codes: [] },
+				],
+				base,
+			);
+		}
 		const segs: Seg[] = [
 			{ text: " ", codes: [] },
 			{ text: "○", codes: [ANSI.bold, fg(231)] },
@@ -2333,21 +2435,37 @@ function renderFooter(state: ClientState, W: number): string {
 		return fitLine(renderSegs(segs, base), W);
 	}
 
-	const left = renderSegs([
-		{ text: " ", codes: [] },
+	// Clean footer: the three hints people actually reach for, plus the send
+	// target and the active model badge. Scroll keys, quit and the rest live in
+	// /help and HELP_TEXT.
+	const hints: Seg[] = [
 		{ text: "Tab", codes: [ANSI.bold, fg(250)] },
-		{ text: " switch · ", codes: [fg(242)] },
-		{ text: "PgUp/PgDn", codes: [ANSI.bold, fg(250)] },
-		{ text: " · ", codes: [fg(242)] },
-		{ text: "/help", codes: [ANSI.bold, fg(250)] },
+		{ text: " switch", codes: [fg(242)] },
 		{ text: " · ", codes: [fg(242)] },
 		{ text: "^T", codes: [ANSI.bold, fg(250)] },
-		{ text: " details · ", codes: [fg(242)] },
-		{ text: "^C", codes: [ANSI.bold, fg(250)] },
-		{ text: " quit ", codes: [fg(242)] },
-	]);
-	const right = paint(" send → TO ", [ANSI.bold, fg(108)]);
-	return fitLine(twoSides(left, right, W, false), W);
+		{ text: " details", codes: [fg(242)] },
+		{ text: " · ", codes: [fg(242)] },
+		{ text: "/help", codes: [ANSI.bold, fg(250)] },
+	];
+	const rightSegs: Seg[] = [{ text: " send → TO", codes: [ANSI.bold, fg(108)] }];
+	if (badge) rightSegs.push({ text: ` · ${badge}`, codes: [ANSI.bold, fg(110)] });
+
+	if (!boxed) {
+		const left = renderSegs([{ text: " ", codes: [] }, ...hints, { text: " ", codes: [] }]);
+		const right = renderSegs([...rightSegs, { text: " ", codes: [] }]);
+		return fitLine(twoSides(left, right, W, false), W);
+	}
+	const leftSegs: Seg[] = [
+		{ text: "─ ", codes: [fg(238)] },
+		...hints,
+		{ text: " ", codes: [] },
+	];
+	const borderRight: Seg[] = [
+		...rightSegs,
+		{ text: " ", codes: [] },
+		{ text: "─", codes: [fg(238)] },
+	];
+	return composeBorder(leftSegs, borderRight, W, "╰", "╯");
 }
 
 // ---------------------------------------------------------------------------
@@ -2452,6 +2570,132 @@ function renderCommandPalette(state: ClientState, W: number, rows: number): stri
 }
 
 // ---------------------------------------------------------------------------
+// OpenCode-style model picker dialog
+// ---------------------------------------------------------------------------
+
+/** One row inside the picker dialog's side borders, padded to exact width W. */
+function boxContentRow(segs: Seg[], base: string, W: number): string {
+	const innerW = Math.max(0, W - 4);
+	let used = 0;
+	const fitted: Seg[] = [];
+	for (const s of segs) {
+		const text = String(s?.text ?? "");
+		if (!text) continue;
+		const sw = plainWidth(text);
+		if (used + sw <= innerW) {
+			fitted.push({ text, codes: Array.isArray(s.codes) ? s.codes : [] });
+			used += sw;
+			continue;
+		}
+		const room = innerW - used;
+		if (room > 0) {
+			const t = truncatePlain(text, room);
+			fitted.push({ text: t, codes: Array.isArray(s.codes) ? s.codes : [] });
+			used += plainWidth(t);
+		}
+		break;
+	}
+	const pad = " ".repeat(Math.max(0, innerW - used));
+	return fullWidthLine(
+		[
+			{ text: "│ ", codes: [fg(238)] },
+			...fitted,
+			{ text: pad + " ", codes: [] },
+			{ text: "│", codes: [fg(238)] },
+		],
+		base,
+		W,
+	);
+}
+
+/**
+ * The searchable model dialog (inspired by OpenCode's model picker): a rounded
+ * panel above the prompt bar with a title/search border, one row per
+ * provider/model (`provider/model` with the active one marked `● … active`),
+ * a windowed selection with full-width highlight, and a bottom hint border with
+ * the visible position count. Exactly `rows` lines, every line W columns.
+ */
+function renderModelPicker(state: ClientState, W: number, rows: number): string[] {
+	const picker = state.modelPicker;
+	if (!picker || rows <= 0 || W <= 0) return [];
+	const visible = visibleModelItems(picker);
+	const selected = clampModelPickerSelection(picker);
+	const query = oneLine(clean(picker.query ?? ""), 40).trim();
+	const out: string[] = [];
+
+	const titleSegs: Seg[] = [
+		{ text: "─ ", codes: [fg(238)] },
+		{ text: "Select model", codes: [ANSI.bold, fg(110)] },
+		{ text: " ", codes: [] },
+	];
+	const searchSegs: Seg[] = [
+		{ text: query ? ` search: ${query} ` : " search… ", codes: [query ? fg(255) : fg(240)] },
+		{ text: "─", codes: [fg(238)] },
+	];
+	const titleW = titleSegs.reduce((a, s) => a + plainWidth(s.text), 0);
+	const searchW = searchSegs.reduce((a, s) => a + plainWidth(s.text), 0);
+	// On narrow panes keep the full "Select model" title and drop the search hint
+	// rather than truncating the title.
+	out.push(composeBorder(titleSegs, titleW + searchW + 1 <= W - 2 ? searchSegs : [], W, "╭", "╮"));
+
+	const itemRows = Math.max(1, rows - 2);
+	if (visible.length === 0) {
+		out.push(
+			boxContentRow(
+				[
+					{
+						text: query ? `  no models match "${query}"` : "  no models available",
+						codes: [fg(244), ANSI.italic],
+					},
+				],
+				"",
+				W,
+			),
+		);
+		for (let i = 1; i < itemRows; i++) out.push(boxContentRow([], "", W));
+	} else {
+		const start = Math.max(
+			0,
+			Math.min(Math.max(0, visible.length - itemRows), selected - Math.floor(itemRows / 2)),
+		);
+		const shown = visible.slice(start, start + itemRows);
+		const providerCap = Math.max(4, Math.min(18, Math.floor(W / 4)));
+		for (let k = 0; k < shown.length; k++) {
+			const item = shown[k]!;
+			const isSel = start + k === selected;
+			const base = isSel ? bg(236) : "";
+			const providerTxt = truncatePlain(clean(item.provider), providerCap);
+			const segs: Seg[] = [
+				{ text: isSel ? "▸ " : "  ", codes: [ANSI.bold, fg(isSel ? 111 : 240)] },
+				{ text: item.active ? "● " : "  ", codes: [ANSI.bold, fg(item.active ? 108 : 240)] },
+				{ text: providerTxt, codes: [fg(isSel ? 245 : 242)] },
+				{ text: "/", codes: [fg(240)] },
+				{ text: clean(item.model), codes: [ANSI.bold, fg(isSel ? 231 : 255)] },
+			];
+			if (item.active) segs.push({ text: "  active", codes: [fg(108)] });
+			else if (item.source) segs.push({ text: `  ${item.source}`, codes: [fg(240)] });
+			out.push(boxContentRow(segs, base, W));
+		}
+		for (let k = shown.length; k < itemRows; k++) out.push(boxContentRow([], "", W));
+	}
+
+	const total = visible.length;
+	const pos = total ? `${selected + 1}/${total}` : "0/0";
+	const hintText =
+		W >= 72 ? "↑↓ select · Enter switch · type to search · Esc close" : "↑↓ · Enter · Esc";
+	const hintSegs: Seg[] = [
+		{ text: "─ ", codes: [fg(238)] },
+		{ text: `${hintText} `, codes: [fg(242)] },
+	];
+	const countSegs: Seg[] = [
+		{ text: ` ${pos} `, codes: [ANSI.bold, fg(110)] },
+		{ text: "─", codes: [fg(238)] },
+	];
+	out.push(composeBorder(hintSegs, countSegs, W, "╰", "╯"));
+	return out.slice(0, rows);
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -2476,7 +2720,13 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	const H = Math.max(0, Math.floor(Number.isFinite(height) ? height : 24));
 	if (H <= 0) return "";
 
-	const inputLines = renderInputLines(state, W);
+	// OpenCode-style prompt bar: rounded top/bottom borders with the input rows
+	// framed between side borders (`│ > … │`). Degenerate tiny frames fall back to
+	// the plain rows so H <= 3 stays sane.
+	const boxedPrompt = H >= 4 && W >= 12;
+	const inputW = boxedPrompt ? Math.max(1, W - 4) : W;
+	const inputLinesRaw = renderInputLines(state, inputW);
+	const inputLines = boxedPrompt ? frameInputLines(inputLinesRaw, W) : inputLinesRaw;
 	// Degenerate tiny heights show only the newest (cursor-bearing) input line.
 	const tailInput = inputLines[inputLines.length - 1] ?? fitLine("", W);
 	// Pending image attachments: ONE line directly above the input rule. It is
@@ -2492,37 +2742,47 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	}
 	if (H === 3) {
 		lines.push(tailInput);
-		lines.push(renderFooter(state, W));
+		lines.push(renderFooter(state, W, false));
 		return lines.join("\n");
 	}
 	if (H === 4) {
-		lines.push(renderRule(W));
+		lines.push(boxedPrompt ? renderPromptTop(W) : renderRule(W));
 		lines.push(tailInput);
-		lines.push(renderFooter(state, W));
+		lines.push(renderFooter(state, W, boxedPrompt));
 		return lines.join("\n");
 	}
 
-	// ---- vertical budget: header(1) + rule(1) + footer(1) + input + palette + body
+	// ---- vertical budget: header(1) + top border(1) + bottom border/footer(1)
+	//      + input + palette/picker + body
 	const chromeH = 3;
 	// The wrapped input may take up to INPUT_MAX_LINES rows, but always leave at
 	// least one body row for the panes.
 	const inputH = Math.max(1, Math.min(inputLines.length, Math.max(1, H - chromeH - attachH - 1)));
 	const shownInput = inputLines.slice(inputLines.length - inputH);
 
+	// Model picker dialog (OpenCode-style) sits directly above the prompt bar,
+	// taking rows out of the body budget; the command palette is closed while it is open.
+	let modelPickerH = 0;
+	if (state.modelPicker && H >= 10) {
+		const visibleCount = visibleModelItems(state.modelPicker).length;
+		const wanted = 2 + Math.max(1, Math.min(visibleCount || 1, 8));
+		const maxPick = Math.max(4, Math.min(12, H - chromeH - inputH - attachH - 2));
+		modelPickerH = Math.min(wanted, maxPick);
+	}
 	// Slash-command palette sits directly above the input line, reducing body height.
 	let paletteH = 0;
-	if (state.palette && H >= 10) {
+	if (state.palette && !state.modelPicker && H >= 10) {
 		const itemCount = Array.isArray(state.palette.items) ? state.palette.items.length : 0;
 		const wanted = 1 + Math.max(1, itemCount);
 		// Show the whole command list when there is room (up to 12 rows); otherwise scroll.
 		const maxPal = Math.max(2, Math.min(12, H - chromeH - inputH - attachH - 2));
 		paletteH = Math.min(wanted, maxPal);
 	}
-	const bodyH = Math.max(0, H - chromeH - inputH - paletteH - attachH);
+	const bodyH = Math.max(0, H - chromeH - inputH - paletteH - modelPickerH - attachH);
 
 	if (isMapFullscreen(state)) {
 		// Ctrl+A: the AGENT MAP takes the entire body — no conversation pane, no
-		// divider, and no ROUND TABLE feed. Header, rule, input, footer and palette
+		// divider, and no ROUND TABLE feed. Header, borders/input/footer and palette
 		// keep their rows, so the frame is still exactly H lines of W columns.
 		for (const l of renderRightPane(state, W, bodyH, true)) lines.push(l);
 	} else if (W < 30) {
@@ -2547,10 +2807,13 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	if (paletteH > 0) {
 		for (const l of renderCommandPalette(state, W, paletteH)) lines.push(l);
 	}
+	if (modelPickerH > 0) {
+		for (const l of renderModelPicker(state, W, modelPickerH)) lines.push(l);
+	}
 	if (attachLine) lines.push(attachLine);
-	lines.push(renderRule(W));
+	lines.push(boxedPrompt ? renderPromptTop(W) : renderRule(W));
 	for (const l of shownInput) lines.push(l);
-	lines.push(renderFooter(state, W));
+	lines.push(renderFooter(state, W, boxedPrompt));
 
 	// Safety net: guarantees exactly `H` lines and exact widths at every size.
 	while (lines.length < H) lines.push(fitLine("", W));
