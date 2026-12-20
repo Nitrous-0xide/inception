@@ -527,8 +527,9 @@ export class KeyParser {
 				// Ctrl+N cycles to the next session tab.
 				keys.push({ type: "ctrl", key: "n" });
 			} else if (cp === 0x07) {
-				// Ctrl+G opens one dictation pass (see ./dictation). With
-				// dictation off — the default — the handler is a pure no-op.
+				// Ctrl+G opens one dictation pass (see ./dictation). Dictation
+				// is ON by default; with `INCEPTION_DICTATION=off` the handler is
+				// a pure no-op.
 				keys.push({ type: "ctrl", key: "g" });
 			} else if (cp === 0x16) {
 				// Ctrl+V. A real terminal usually delivers a paste as a
@@ -2666,9 +2667,10 @@ export function deleteInputAtCaret(state: ClientState): boolean {
 
 /**
  * Start one dictation pass for the interactive TUI (the Ctrl+G key and the
- * `/dictate` slash command share this). With dictation disabled (the default)
- * `dictateIntoInput` returns before touching the state, so this is a no-op and
- * returns false. When a listen window opens it returns true and the caller
+ * `/dictate` slash command share this). Dictation is ON by default; with
+ * `INCEPTION_DICTATION=off` `dictateIntoInput` returns before touching the
+ * state, so this is a no-op and returns false. When a listen window opens it
+ * returns true and the caller
  * repaints once the transcript has landed (or an error banner is set).
  */
 export function launchDictation(

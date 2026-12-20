@@ -166,11 +166,27 @@ describe("perimeterCells", () => {
 // ---------------------------------------------------------------------------
 
 describe("trailCells", () => {
-	test("defaults: a couple of squares, modest trail", () => {
-		expect(BORDER_FX_COUNT).toBeGreaterThanOrEqual(2);
-		expect(BORDER_FX_TRAIL).toBeGreaterThanOrEqual(2);
-		expect(BORDER_FX_TRAIL).toBeLessThanOrEqual(4);
-		expect(BORDER_FX_ADVANCE).toBe(1);
+	test("defaults: two squares, a long trail, a brisk advance", () => {
+		// Two squares, 8 lit cells each (head included) and 2 cells per 100 ms
+		// tick = 20 cells/second. These are the retuned values: a long trail that
+		// moves fast enough to read as motion rather than drift.
+		expect(BORDER_FX_COUNT).toBe(2);
+		expect(BORDER_FX_TRAIL).toBe(8);
+		expect(BORDER_FX_ADVANCE).toBe(2);
+
+		// The colour ramp must have a step for every trail level, so the tail
+		// fades through COLOUR (the glyph ramp is only 4 long and clamps).
+		expect(BORDER_FX_COLORS.length).toBeGreaterThanOrEqual(BORDER_FX_TRAIL);
+		// Head colour is unchanged by the retune.
+		expect(BORDER_FX_COLORS[0]!).toBe(39);
+		// A de-saturated blue ramp that darkens monotonically: in this ramp a
+		// lower 256-colour index is a darker shade of blue.
+		for (let i = 1; i < BORDER_FX_COLORS.length; i++) {
+			expect(BORDER_FX_COLORS[i]!).toBeLessThan(BORDER_FX_COLORS[i - 1]!);
+		}
+		// The glyph ramp stays at 4 entries; the clamp at its last entry is what
+		// makes levels 4..7 render `░`.
+		expect(BORDER_FX_GLYPHS.length).toBe(4);
 	});
 
 	test("returns the requested number of squares, phase-offset around the loop", () => {
@@ -209,7 +225,13 @@ describe("trailCells", () => {
 			const cells = trailCells(tick, L, { count: 2, trail: 4 });
 			const heads = cells.filter((c) => c.level === 0).map((c) => c.index).sort((a, b) => a - b);
 			expect(heads.length).toBe(2);
-			expect(heads).toEqual([tick % L, (tick + L / 2) % L].sort((a, b) => a - b));
+			// Each head advances BORDER_FX_ADVANCE cells per tick (2), and the two
+			// squares stay half a perimeter apart.
+			expect(heads).toEqual(
+				[(tick * BORDER_FX_ADVANCE) % L, (tick * BORDER_FX_ADVANCE + L / 2) % L].sort(
+					(a, b) => a - b,
+				),
+			);
 			for (const c of cells) {
 				expect(c.index).toBeGreaterThanOrEqual(0);
 				expect(c.index).toBeLessThan(L);
@@ -221,17 +243,23 @@ describe("trailCells", () => {
 		}
 	});
 
-	test("advancing tick by 1 advances every head by exactly 1 modulo the perimeter", () => {
+	test("advancing tick by 1 advances every head by BORDER_FX_ADVANCE modulo the perimeter", () => {
 		// This is the smoothness guarantee: motion is continuous, never a jump/stall.
+		// One tick moves each head by exactly BORDER_FX_ADVANCE cells (2 since the
+		// retune, i.e. 20 cells/second at the TUI's 100 ms tick).
 		const L = 17; // odd on purpose, so the two heads are not evenly spaced
 		const count = 3;
 		for (let tick = -3; tick < 60; tick++) {
 			const a = trailCells(tick, L, { count, trail: 2 });
-			const b = trailCells(tick + BORDER_FX_ADVANCE, L, { count, trail: 2 });
+			const b = trailCells(tick + 1, L, { count, trail: 2 });
 			const headsA = a.filter((c) => c.level === 0).map((c) => c.index).sort((x, y) => x - y);
 			const headsB = b.filter((c) => c.level === 0).map((c) => c.index).sort((x, y) => x - y);
-			const shifted = headsA.map((h) => (h + 1) % L).sort((x, y) => x - y);
+			const shifted = headsA
+				.map((h) => (h + BORDER_FX_ADVANCE) % L)
+				.sort((x, y) => x - y);
 			expect(headsB).toEqual(shifted);
+			// never a stall: consecutive frames always differ
+			expect(b).not.toEqual(a);
 		}
 	});
 
@@ -334,7 +362,10 @@ describe("decorateFrameBorder", () => {
 	test("the lit set is the same size at every tick (nothing blinks out)", () => {
 		const lines = makeFrame(W, H);
 		const sizes = new Set<number>();
-		// perimeter length for 20x6 = 2*(20+6)-4 = 48; two trails of 4 never overlap
+		// Rail track for 20x6 = 2*(20+6)-4 - 4 corners = 44 cells; two trails of 8
+		// (16 cells) are 22 cells apart, so they never overlap and the lit count
+		// stays exactly BORDER_FX_COUNT * BORDER_FX_TRAIL at every tick.
+		expect(perimeterCells(W, H).length - 4).toBe(44);
 		for (let tick = 0; tick < 48; tick++) {
 			const out = decorateFrameBorder(lines, W, { tick, active: true });
 			sizes.add(out.flatMap((r) => litGlyphs(r)).length);
@@ -456,6 +487,32 @@ describe("decorateFrameBorder", () => {
 		expect(out.join("")).toContain(ANSI.bold);
 		// trailing cells are dimmer levels, never the head glyph
 		expect(lit.filter((g) => g === BORDER_FX_GLYPHS[0]).length).toBe(BORDER_FX_COUNT);
+	});
+
+	test("levels 4..7 clamp to the last glyph, so the tail fades through colour", () => {
+		// The glyph ramp is 4 long but the trail is 8 cells: levels 0..3 render
+		// █ ▓ ▒ ░ and levels 4..7 all render ░ (the clamp). The tail still decays
+		// because each level gets its own, darker entry in the colour ramp.
+		const lines = makeFrame(W, H);
+		const out = decorateFrameBorder(lines, W, { tick: 0, active: true });
+		const joined = out.join("");
+		const counts = new Map<string, number>();
+		for (const g of out.flatMap((r) => litGlyphs(r))) counts.set(g, (counts.get(g) ?? 0) + 1);
+		// one head glyph per square; the other 7 cells of each trail are the
+		// three remaining glyphs plus the clamped tail.
+		expect(counts.get(BORDER_FX_GLYPHS[0]!)).toBe(BORDER_FX_COUNT);
+		expect(counts.get(BORDER_FX_GLYPHS[1]!)).toBe(BORDER_FX_COUNT);
+		expect(counts.get(BORDER_FX_GLYPHS[2]!)).toBe(BORDER_FX_COUNT);
+		// levels 3, 4, 5, 6 and 7 all clamp to the last glyph: 5 cells per square
+		expect(counts.get(BORDER_FX_GLYPHS[3]!)).toBe(
+			BORDER_FX_COUNT * (BORDER_FX_TRAIL - (BORDER_FX_GLYPHS.length - 1)),
+		);
+		// every level of the trail has its own colour, and the tail's colour is
+		// the darkest entry of the ramp (the fade the glyph clamp gives up).
+		for (const c of BORDER_FX_COLORS.slice(0, BORDER_FX_TRAIL)) {
+			expect(joined).toContain(fg(c));
+		}
+		expect(joined).toContain(fg(BORDER_FX_COLORS[BORDER_FX_TRAIL - 1]!));
 	});
 
 	test("uses the default blue ramp when no colours are supplied", () => {

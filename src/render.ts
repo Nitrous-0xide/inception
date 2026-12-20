@@ -38,8 +38,10 @@
  */
 
 import type {
+	AgentSnapshot,
 	AgentStatus,
 	ClientState,
+	LinkState,
 	LogEntry,
 	PendingStream,
 	ThemePickerItem,
@@ -103,7 +105,7 @@ export function isWorkingState(state: ClientState): boolean {
 }
 
 // Trail colours for the border animation stay a fixed de-saturated blue ramp
-// (BORDER_FX_COLORS: 39 → 24, brightest leading square first) in every theme.
+// (BORDER_FX_COLORS: 39 → 19, brightest leading square first) in every theme.
 // Deliberately NOT the theme's `layer` ramp: those are agent-identity colours,
 // so reusing them would read as "this border cell is agent L3". The border
 // redraw exists to signal activity, so it gets its own blue everywhere.
@@ -2028,19 +2030,31 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 		if (fallbackTo) toId = String(fallbackTo.id ?? "");
 	}
 	const selectedId = String(state.selectedAgentId ?? "");
-	const agents = allAgents.filter((a) => {
-		const id = String(a.id ?? "");
-		if (id !== "" && id === toId) return true; // never hide TO
-		if (a.status === "cancelled") return false; // dismissed: gone, selected or not
-		if (a.status === "running" || a.status === "queued" || a.status === "error") return true;
-		if (id !== "" && id === selectedId) return true; // the agent on screen stays
-		return false;
-	});
-	const visibleIds = new Set(agents.map((a) => String(a.id ?? "")));
-	// A link to a hidden agent would draw a dangling path/dot: drop it too.
-	const links = allLinks.filter(
-		(l) => visibleIds.has(String(l.aId ?? "")) && visibleIds.has(String(l.bId ?? "")),
-	);
+	// FULL SCREEN (Ctrl+A) draws the WHOLE family: every agent in the session
+	// snapshot gets a row — idle, cancelled and dismissed included — and every
+	// link is kept, so the hierarchy the user expanded the map to read is the one
+	// they actually see. The status filter below stays the split pane's compact
+	// live-only view, byte-identical to before.
+	let agents: AgentSnapshot[];
+	let links: LinkState[];
+	if (fullscreen) {
+		agents = allAgents;
+		links = allLinks;
+	} else {
+		agents = allAgents.filter((a) => {
+			const id = String(a.id ?? "");
+			if (id !== "" && id === toId) return true; // never hide TO
+			if (a.status === "cancelled") return false; // dismissed: gone, selected or not
+			if (a.status === "running" || a.status === "queued" || a.status === "error") return true;
+			if (id !== "" && id === selectedId) return true; // the agent on screen stays
+			return false;
+		});
+		const visibleIds = new Set(agents.map((a) => String(a.id ?? "")));
+		// A link to a hidden agent would draw a dangling path/dot: drop it too.
+		links = allLinks.filter(
+			(l) => visibleIds.has(String(l.aId ?? "")) && visibleIds.has(String(l.bId ?? "")),
+		);
+	}
 
 	const wire = [...(Array.isArray(state.wire) ? state.wire : [])]
 		.filter(Boolean)
@@ -2078,6 +2092,9 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 					selectedAgentId: String(state.selectedAgentId ?? ""),
 					rootAgentId: rootId,
 					showTask: true,
+					// Full screen draws the WHOLE family; the split pane keeps the
+					// compact live-work filter (`agents`/`links` are already filtered).
+					includeAll: fullscreen,
 					links,
 					agents,
 				};

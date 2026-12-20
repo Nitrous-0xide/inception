@@ -1,4 +1,4 @@
-# INCEPTION — internal build spec
+﻿# INCEPTION — internal build spec
 
 INCEPTION is a standalone CLI agent harness (Bun/TypeScript, zero runtime deps) for
 high-concurrency, fully autonomous, layered agents.
@@ -58,14 +58,18 @@ high-concurrency, fully autonomous, layered agents.
 - `src/markdown.ts` — `markdownLines`, `markdownToPlain`, `MdSeg`: Markdown → styled
   terminal lines (headings, bold, italic, inline code, fenced code blocks, bullet and
   ordered lists, blockquotes, horizontal rules, links, strikethrough).
-- `src/mapview.ts` — `renderAgentMap`, `mapRowText`, `mapLinkCount`, `MapRow`, `MapSpan`:
-  pure layout of the AGENT MAP rows (hierarchy + inline link connectors `══●══⇄══`,
-  animated dot, peer name, message preview). The module-private `visibleAgents` /
-  `visibleLinks` filter both entry points (`renderAgentMap`, `renderRoundMap`) to live
-  work: TO is always shown; any other agent only while it is `running` / `queued` /
-  `error`, plus the currently selected agent while `idle`; `idle` (unselected) and
-  `cancelled` (dismissed agents stay in the snapshot) are hidden, cancelled winning
-  over selected; any link touching a hidden agent is dropped.
+- `src/mapview.ts` — `planFamilyTree`, `renderFamilyTree`, `mapRowText`, `mapLinkCount`,
+  `MapRole`, `MapSpan`, `MapRow`, `MapLinkLike`, `MapOptions`, `TreePlan`: pure layout of
+  the AGENT MAP — ONE renderer, `renderFamilyTree`, a plain-CLI top-down **family tree**
+  (connectors `├─ `, `└─ `, `│  `, `   `; row text `[L<n>] name  <glyph> status  — task`;
+  one `⇄ <peer>` marker per visible link on its sender's row). It never clocks, never
+  reads disk and never touches ANSI. The module-private `visibleAgents` / `visibleLinks`
+  filter to live work by default: TO is always shown; any other agent only while it is
+  `running` / `queued` / `error`, plus the currently selected agent while `idle`; `idle`
+  (unselected) and `cancelled` (dismissed agents stay in the snapshot) are hidden,
+  cancelled winning over selected; any link touching a hidden agent is dropped.
+  `MapOptions.includeAll: true` (the full-screen map) bypasses that filter completely —
+  every agent passed in gets a row and no link is dropped.
 - `docs/SPEC.md` — this file.
 
 Read these before coding. Every module imports types from `./types` (relative paths).
@@ -339,7 +343,12 @@ format.ts). Layout:
   whole body — no conversation pane, no `│` divider, no ROUND TABLE feed.
   `renderRightPane(state, innerW, bodyH, true)` gets every body row (`mapH = h`,
   `wireH = 0`), wrapped between the outer rails, and its section header reads
-  `◆ AGENT MAP — full screen (Ctrl+A to exit)`. Header, rails/input, footer and palette
+  `◆ AGENT MAP — full screen (Ctrl+A to exit)`. Full screen also **bypasses the live-work
+  filter**: `renderRightPane` passes `includeAll: fullscreen` in the `MapOptions` and
+  hands `planFamilyTree` the unfiltered `allAgents` / `allLinks`, so the tree shows the
+  WHOLE family — every depth, `idle`, `cancelled` and dismissed agents included — and the
+  header counts (`N agents · N links`) are the true totals. The split pane keeps the
+  compact live-work view. Header, rails/input, footer and palette
   keep their rows, so the frame is still exactly `height` lines of `width` columns. Read
   defensively (`state.mapFullscreen === true`), so a state without the field simply
   means off.
@@ -393,76 +402,67 @@ format.ts). Layout:
   dropped bar-first and then entirely as the row runs out of room, and is never drawn
   below `CONTEXT_GAUGE_MIN_W` (40 columns of conversation pane).
 - Right top = **AGENT MAP** (`◆ AGENT MAP`, the single section that replaces the old AGENT
-  TREE + LIVE LINKS pair). Primary is the round canvas from `renderRoundMap()` (described
-  in the next bullet); the row view below is the fallback used when the canvas cannot be
-  laid out — rows from
-  `renderAgentMap()` (`src/mapview.ts`), built on `renderTreeRows` with `showTask: true`,
-  `tick: state.tick` and `talkingPeers` derived from `state.links` (both directions);
-  color by layer, one cool slate ramp brightest at the root (L0 neutral
-  near-white bold 255, L1 111, L2 110, L3 109, L4 103, L5+ 60); selected agent row
-  highlighted (`▸ ` marker + bg 236/bold); rows with an active link highlighted (bg 235).
-  Each active link (in `state.links` order) is drawn inline on its sender's row as a
-  connector `══●══⇄══` with a dot animated toward the receiver (use `state.tick` and
-  `link.lastFrom`), followed by the peer's `Name[L2]` and the message
-  `"preview"` — the connector never leaves the sender's own row: on a narrow pane it
-  degrades in place (dropped preview, shorter wire, clipped peer label, dropped layer
-  chip). Extra links from the same sender each get a continuation row under that node.
-  If more rows than fit, window so the selected row is visible. Only VISIBLE agents and
-  links are drawn: `renderRightPane` applies the live-work filter itself and `mapview`
-  (`visibleAgents` / `visibleLinks`) re-applies the same rule in `renderAgentMap` /
-  `renderRoundMap`. TO always; other agents only while `running` / `queued` / `error`,
-  or while selected and not cancelled; `cancelled` never, even when selected; a link
-  touching a hidden agent is dropped. The section header counts what is drawn
-  (`N agents · N links` of the visible agents and surviving links), while the top
-  session header still counts every agent in the session (`slots.totalAgents` — idle
-  and cancelled included).
-- The map canvas itself comes from `renderRoundMap()` (`src/mapview.ts`) — a STAR /
-  hub-and-spoke tree: TO is the HUB, a 5×3 robot face at the CENTRE, and every other
-  visible agent sits on a RING whose radius grows with depth (`ringOf(a) =
-  Math.min(6, Math.max(2, layerOf(a.layer)))` for layer ≥ 2; layer 1 is the inner ring of
-  faces), spread evenly by angle with the first slot at WEST going clockwise. Spokes
-  (`─` / `│` / `╲` / `╱`, kind "spoke", one glyph PER CELL, chosen from the dominant step
-  of the line through that cell — a diagonal step beats a straight one, a horizontal step
-  beats a vertical one, so a diagonal is a run of `╱` and `╲` in the right cells while
-  axis-aligned runs stay a continuous `─` or `│`, and no box-drawing junction glyph is
-  ever emitted — the vocabulary stays exactly {─ │ ╱ ╲}) run from the hub to each ring-1
-  face and from each node's `supervisorId`
-  (its nearest visible FACE ancestor, or the hub when there is none) to it; they are drawn
-  after the faces are stamped and the faces are re-stamped on top, so a spoke can never
-  win a cell. Layer ≥ 2 agents are single-cell dots (`o` / `∘` / `•`, `kind: "orbit"`
-  — the name is historical) whose cell is FIXED on the ring; only the glyph blinks
-  (`BLINK_PERIOD` 6, `BLINK_ON_TICKS` 3, `orbitBlinkOn(agentId, tick) = mod(tick +
-  hashStr(agentId), 6) < 3`, bright = the angle-selected glyph, dim = `∘`), phase-locked
-  with render.ts (`ORBIT_BLINK_PERIOD` 6 / `ORBIT_BLINK_ON` 3, `ORBIT_BLINK_OFF_COLOR` 240).
-  **R3:** during the bright half, cardinal dots (`o` angle) pulse to `•` with period 4
-  (`orbitBrightGlyph`, phase-offset by agent id) — still only glyphs from `{ o, ∘, • }`.
-  `nodes: RoundMapNode[]` carries `kind: "face" | "orbit"`, `ring` (0 = the hub, 1 = inner
-  ring, …) and `supervisorId?` (the hub itself carries an empty one); `slot` is the
-  0-based index on its ring for a face and `-1` for the hub (TO) and the dots — so `slot
-  === -1` no longer means TO, use `kind` / `ring`. Faces must keep a minimum separation
-  (≥ 7 columns or ≥ 5 rows, `GAP_COLS` / `GAP_ROWS`), a dot must not touch a face box and
-  two dots need `DOT_GAP` (2) of air; colliding neighbours are nudged apart along their
-  ring before giving up. `roundSlotCap(w, h)` = `clamp(floor(w * (h - 4) / 220), 8, 20)`
-  counts faces INCLUDING the hub and is only a sanity ceiling — the separation check is
-  the real gate; capacity is smaller than a full ring would be because the hub takes the
-  middle (40×22 → hub + 3 ring-1 faces, 67×22 → 6, 120×34 → 8). Link paths stay dotted `·`
-  with exactly one animated `●` per link, visually distinct from the solid spokes. The
-  hub's label (`▸<glyph><Name>`) sits below its box (above when the bottom is tight); a
-  ring-1 face's label is under the face; dot names are tried right, left, below, above, then
-  the diagonals and the rows two away, and are truncated step by step (caps 12 → 10 → 8 → 6
-  → 5 → 4 → 3, floor 3 columns). **R3 name budgets:** face labels scale up to 14 columns
-  (`max(LABEL_MIN + 2, min(14, floor(width * 0.3)))`) and step down through 12/10/8/6/5/4
-  caps (selected labels never go below `LABEL_MIN + 2` so `▸` + ≥3 name chars + `…` fit);
-  dot labels start at `DOT_LABEL_MAX` 12. In `render.ts` `colourRoundLine` every
-  non-selected face/hub label run carries a phase-offset 4-tick brightness shimmer (the
-  selected node keeps its fixed bold 231/bg 236 highlight), and the pixel map draws an
-  expanding accent-soft pulse ring (period 6, dividing the 24-tick overlay period) around
-  the selected node. `renderRoundMap` returns `fallback: true` (blank canvas, `nodes: []`) when
-  the height is ≤ 0, the width is < 30 or the height < 10 (`ROUND_MIN_W` / `ROUND_MIN_H`),
-  there are no agents, no layer-1 face is visible (only TO left, or only layer ≥ 2 agents),
-  faces + hub exceed `roundSlotCap`, the rings do not fit (`starRings` null),
-  placement/collision fails after the nudges, the final separation re-check fails, or a
-  link's `●` cannot be placed — the caller then draws the row view from `renderAgentMap()`.
+  TREE + LIVE LINKS pair). There is **ONE** map renderer: `renderFamilyTree()` in
+  `src/mapview.ts`, a plain-CLI, top-down family tree — the only map the TUI draws, in
+  the split pane AND full screen. It is pure layout (`MapRow` = role-tagged `MapSpan`s);
+  `render.ts` (`mapRowLine` / `mapSpanCodes`) owns the colouring, the selection band and
+  the width padding.
+  - **Shape.** The root (TO, resolved from `rootAgentId`; falls back to a layer-0 agent
+    with no parent) is the first row, unprefixed. Every other agent is a child of its
+    `parentId`, in agent order, drawn depth-first. The connector vocabulary is ONLY
+    `├─ `, `└─ `, `│  `, `   ` (plus the two-column leading gutter `PAD`): box drawing,
+    never a ring, a robot face or a dot. An agent whose parent is not on the map (hidden,
+    unknown, missing, itself) is attached under the root, and any agent left unreachable
+    by the first walk hangs off the root the same way — a cycle cannot spin (every agent
+    is drawn at most once) and nobody silently disappears.
+  - **Row text.** `[L<n>] name  <glyph> status  — task` — the `[L<n>]` layer chip, the
+    name, the status glyph + status label (`statusGlyph` / `statusLabel` from
+    `src/tree.ts`), and, with `showTask: true` and room to spare, an italic dim
+    `— <task snippet>`. A row that does not fit the pane width is clipped from the
+    RIGHT; a connector prefix that would eat the whole row is elided from the LEFT with
+    `…` (keeping `MIN_BODY_COLS` 14 free for the body), so a deeply nested agent is still
+    named.
+  - **Links.** Each visible link (both endpoints on the map) appends one `⇄ <peer>` marker
+    to its SENDER's row — the marker is steady (never flickers), several peers from one
+    sender are comma-joined, and a link touching a hidden agent is dropped so there is no
+    dangling arrow. `mapLinkCount(rows)` counts the markers.
+  - **Colour / selection.** Colour by layer, one cool slate ramp brightest at the root
+    (L0 near-white bold, L1 111, L2 110, L3 109, L4 103, L5+ 60). The selected agent's
+    row swaps the gutter for `▸ ` and gets the theme's `selectionBg` (midnight: 236) plus
+    `selectionFg` on the name; a row with an active link gets the derived `talkingBg()`
+    (one step darker — midnight: 235). Both come from `CURRENT_ROLES`, so the map follows
+    the active theme.
+  - **Overflow.** When the tree is taller than the pane the rows are WINDOWED around the
+    selected agent so the row being read is always on screen, and the cut is reported
+    with `… N more agents` rows above and/or below (a `more` row carries no agent id and
+    is a hint, not an agent). The row count never exceeds `height`; with the selection in
+    the first window the layout is the first `height - 1` rows plus one trailing overflow
+    row.
+  - **Which agents are drawn.** The **split pane** shows LIVE WORK ONLY: `renderRightPane`
+    filters `state.agents` itself, and `mapview` (`visibleAgents` / `visibleLinks`)
+    re-applies the same rule inside `planFamilyTree` — TO always; other agents only while
+    `running` / `queued` / `error`, or while selected and not cancelled; `cancelled`
+    never, even when selected; a link touching a hidden agent is dropped. `MapOptions.
+    includeAll` is passed as `includeAll: fullscreen`: in **full screen** the filter is
+    bypassed, so the tree draws the WHOLE family — `idle`, `cancelled` and dismissed
+    agents included — and keeps every link. An empty session (`state.agents.length ===
+    0`) shows the `(no agents)` placeholder; a session whose agents were all cancelled
+    still renders the TO-only map.
+  - **Header counts.** The section header counts what is actually drawn (`N agents · N
+    links` of the visible agents and surviving links), while the top session header still
+    counts every agent in the session (`slots.totalAgents` — idle and cancelled
+    included).
+- There is **no canvas, ring, robot face, orbit dot or `══●══` wire** any more: the
+  graphical stack (`src/mapgfx.ts`, the radial `renderRoundMap` canvas, and the row view
+  `renderAgentMap` with its wire connectors) was deleted on purpose. `test/family-tree.
+  test.ts` is the guard that keeps it deleted: `o_o`, `╭`, `╮`, `╰`, `╯`, `●`, `═`, `·`,
+  `◆`, `║`, `◎`, `▣` must never appear in a map row, and the only non-ASCII glyphs a row
+  may carry are the connectors, `⇄`, `…`, `▸`, `—` and the status glyphs. The `◆` in a
+  section header is chrome, not a map row.
+- **Task text is flattened, never trusted.** An agent task can be long and multi-line
+  (real ones run to several KB), so the row builder collapses control characters and
+  newlines to single spaces and clips the snippet to whatever width is left — no
+  newline, tab or escape can ever reach the frame through a task.
 - Right bottom = **ROUND TABLE** (`◆ ROUND TABLE`, below the agent map, bottom-anchored):
   recent `state.wire` entries `HH:MM A[L1] → B[L2]: preview`, newest at bottom, fit
   remaining rows.
@@ -484,7 +484,7 @@ format.ts). Layout:
   `min(queued.length, countPastedImageTokens(state.input))` leading paths and returns
   null when none remain). It is rendered at `innerW = W - 2` and wrapped in
   `frameBodyRow`, paid for out of the body budget, so the frame stays exactly `height`
-  lines; `mapgfx.attachRows` mirrors the same rule.
+  lines.
 - `state.modelPicker` (OpenCode-style model dialog): drawn by `renderModelPicker()`
   directly above the prompt bar whenever set and `H >= 10`; height is
   `modelPickerH = min(2 + clamp(visibleCount || 1, 1, 8), max(4, min(12, H - chromeH -
@@ -500,6 +500,20 @@ format.ts). Layout:
   search · Esc close ──── N/M ─╯` with the position count right-aligned. The list
   windows around the selection. Every line is exact width W and total rows equal
   `rows`.
+- `state.themePicker` (the `/theme` dialog): drawn by `renderThemePicker()` at the same
+  `dialogW = W - 4` / `frameInsetRow` inset as the model picker, with height
+  `themePickerH = min(2 + clamp(visibleThemeRows(picker).length || 1, 1, 8), maxDialog)` where
+  `maxDialog = max(4, min(12, H - chromeH - inputH - attachH - 2))`; it is a thin
+  `renderMenu(spec, W, rows)` call (`title: "Select theme"`, one row per visible theme in
+  registry order with `label` = the theme name and `hint` = its description, `active` → `●` on
+  the live theme, hint `↑↓ select · Enter apply · type to search · Esc close`, empty text
+  `no themes match "<query>"` / `no themes available`, `roles: dialogRoles(state)`), so the
+  dialog follows the active theme. `visibleThemeRows` duplicates `visibleThemeItems` from
+  `src/tui.ts` on purpose (a 5-line predicate duplicated rather than imported, because
+  `src/tui.ts` imports `renderFrame` — importing back would be a runtime cycle).
+  **Dialog precedence in the layout budget** — exactly one overlay is paid for and painted:
+  `modelPicker` > `themePicker` > `sessionPicker` > `palette`; the rest get zero rows (the
+  `else if` chain), so at most one dialog is ever on screen.
 - Command palette (while the input starts with `/`): drawn directly above the input
   rule, only when `H >= 10`; its rows come out of the body budget. **Softer bordered
   dialog** matching the model picker, rendered at `dialogW = W - 4` and wrapped inset in
@@ -511,13 +525,13 @@ format.ts). Layout:
   `╰─ ↑/↓ select · Tab complete · Enter run · Esc close ── N/M ─╯` with the selected
   position (`selected+1/items.length`, or `0`) right-aligned. Height
   `paletteH = Math.min(2 + items.length, Math.max(4, Math.min(12, H - chromeH - inputH -
-  attachH - 2)))` — two border rows plus up to 10 windowed item rows; with the 18
+  attachH - 2)))` — two border rows plus up to 10 windowed item rows; with the 19
   registered commands the list can never show them all: at the full 12-row cap several
   are hidden (and a shorter terminal hides more). `start = clamp(selected - floor(itemRows
   / 2), 0, items.length - itemRows)`; the denominator in `N/M` is the FILTERED count.
 - Use sensible 256-color styling; reset at line ends. No `Date.now()` dependence for
   determinism except static formatting of timestamps already in entries.
-- **Animation (R4 calmer main pane + R3 livelier map)**, pure function of `state.tick`:
+- **Animation (R4 calm frame)**, pure function of `state.tick`:
   - Main pane / chrome are steady: the streaming cursor `▍` is always drawn in
     `STREAM_CURSOR_COLOR` 110 (no blink, no tick colour; `pendingLines` slot fields are
     constant), the `◆` brand marks are static bold 110, `● connected` / `○ offline` are
@@ -526,11 +540,10 @@ format.ts). Layout:
     empty-transcript splash face is static `LOGO_PINK[0]`, and round-table rows (including
     the newest) are static (240 / 244 / 245). Row-wire `⇄` / `●` keep their tick-driven
     position but use static colours (109 / 110).
-  - Map stays alive: orbit dots blink (glyph + colour, `ORBIT_BLINK_PERIOD` 6 /
-    `ORBIT_BLINK_ON` 3) and pulse their bright glyph (`o` ↔ `•`); non-selected face/hub
-    label runs shimmer on a 4-tick ramp; a link's `●` pulses (`DOT_PULSE`) and the path's
-    two-cell bright wave slides along the dotted path (`animPhase(tick, 8, …)`); the pixel
-    map's selected halo ring expands over 6 ticks (24-tick period preserved).
+  - The agent map is steady as well: the tree connectors (`├─ `, `└─ `, `│  `), the
+    `[L<n>]` chips, the `⇄ <peer>` link markers and the selected-row band are all fixed
+    colour — nothing on the map blinks, pulses, shimmers or travels. `renderFamilyTree`
+    does not even take a `tick`.
   - Still tick-driven and test-pinned: the header cat face walks `LOGO_PINK` (`cycleColor`)
     and the running status spinner glyph cycles (`statusGlyph`). `CURSOR_BLINK_PERIOD` /
     `BRAND_PULSE` / `breatheColor` are gone.
@@ -545,6 +558,144 @@ format.ts). Layout:
   to the old path. `renderFrame` still runs on every tick; without the memo the same 271
   entries were re-wrapped 10 times a second. Measured at 271 log entries / 160x45:
   conversation-pane work in `renderFrame` 18.58 ms → 0.07 ms.
+
+### src/theme.ts
+
+```ts
+export interface ThemeRoles {
+  brand: number; accent: number; accentSoft: number;
+  text: number; textDim: number; muted: number; faint: number; rule: number;
+  user: number; assistant: number; messageIn: number; messageOut: number;
+  ok: number; warn: number; error: number; info: number;
+  selectionBg: number; selectionFg: number;
+  layer: readonly number[];          // 6-entry agent-layer ramp, L0..L5+
+}
+export interface Theme { id: string; name: string; description: string; roles: ThemeRoles; }
+export const THEMES: readonly Theme[];       // frozen; /theme display order
+export const DEFAULT_THEME_ID: string;       // "midnight"
+export function themeIds(): string[];        // fresh array, display order
+export function getTheme(id?: string | null): Theme;
+export function isValidThemeId(id: unknown): boolean;
+export function resolveThemeId(id?: unknown): string;
+```
+
+Pure theme registry: **a theme is a flat bag of 256-colour (xterm) palette indices, one per
+render role**. The renderer picks a role, never a raw number, so a `/theme` switch is a pure
+data swap with no render code change. Nothing in the module does I/O, reads the environment or
+depends on another module — every theme is a literal, so `getTheme()` is deterministic and
+side-effect free. Those eight names are the contract; do not rename them.
+
+- **Seven themes, in `THEMES` (== `/theme` display) order:** `midnight` (Midnight — "the classic
+  slate-blue look", the default), `sunset`, `forest`, `violet`, `amber`, `daylight` (high
+  contrast for bright terminals), `mono` (greyscale, no colour). `themeIds()` returns the ids in
+  that order as a fresh array the caller may keep/sort.
+- **`midnight` is the legacy palette.** `DEFAULT_THEME_ID` is `midnight` and it mirrors the
+  pre-theme hard-coded literals in `src/render.ts` one-for-one — brand 110, accent 110,
+  accentSoft 109, text 252, textDim 255, muted 244, faint 240, rule 238, assistant 110,
+  messageIn 109, messageOut 103, ok 108, warn 180, error 167, info 109, selectionBg 236,
+  selectionFg 231, layer `[255, 111, 110, 109, 103, 60]` — so a user who never runs `/theme`
+  sees the identical frame (a default-theme frame and a `theme: "midnight"` frame are
+  byte-identical). The **one** deliberate deviation: `user` is **215** (warm peach), not the
+  legacy 111, because 111 and `assistant` 110 were both bold slate blue — numerically different
+  indices, one perceptual colour — and the user could not tell their own message from TO's.
+- **Invariant (test-pinned for EVERY theme): `user` and `assistant` differ in hue family, or —
+  for an achromatic theme like `mono` (user 255 / assistant 250) — by a large lightness gap.**
+  "Different palette index" is not enough.
+- **Ids are forgiving.** Lookups are matched case-insensitively after trimming
+  (`" Midnight "` == `midnight`). `isValidThemeId()` is true only for a known id after that
+  normalization. `resolveThemeId()` coerces ANY input to a valid id: the normalized id when
+  known, otherwise `DEFAULT_THEME_ID`. `getTheme()` returns the theme when known and the
+  DEFAULT theme for unknown / empty / `null` / `undefined` / wrong-typed input. **No function
+  here ever throws**, and the default is never "no theme".
+- **Immutable.** Every theme, its `roles` bag and its `layer` ramp are deep frozen, as is the
+  `THEMES` array, so `getTheme()` returns the registry's OWN frozen object (no per-call copies
+  to keep in sync) and a caller cannot corrupt the registry through it — a write throws under
+  ESM strict mode. `themeIds()` returns a fresh array every call.
+- **Persistence.** `theme` is a client-side preference, not session data. `InceptionConfig.theme?:
+  string` and `ClientState.theme?: string` (`src/types.ts`) are plain string keys — neither
+  `src/types.ts` nor `src/config.ts` imports `./theme` (a bad id is harmless because
+  `getTheme()` already falls back to the default, and importing would risk a config ↔ theme
+  cycle). `loadConfig()` / `saveConfig()` pass the key through untouched by their
+  `{ ...raw, maxAgents }` / `{ ...current, ...patch }` spreads, so it round-trips with no code
+  in `src/config.ts`. `applyThemeChoice(state, id, now)` writes it with
+  `saveConfig({ theme })`; `seedThemeFromConfig(state)` reads it back at TUI boot.
+- **ClientState.** `theme?: string` (absent/unknown ⇒ `DEFAULT_THEME_ID`) and
+  `themePicker?: ThemePickerState | null` (`{ items: ThemePickerItem[]; query: string; selected:
+  number }`, `ThemePickerItem { id; name; description; active? }`) — `themePicker` starts `null`
+  in `createClientState()`, and `attachSession` carries `theme` across while closing the picker
+  (the theme is the client's, not the session's).
+- **Renderers.** `stateTheme(state)` resolves `state.theme` through
+  `resolveThemeId`/`getTheme`, `stateRoles(state)` is that theme's role bag, and
+  `isDefaultTheme(state)` is true when the resolved id is `DEFAULT_THEME_ID`. `renderFrame`
+  resolves the active theme once per call, publishes the bag for the duration of the frame and
+  restores the previous one in a `finally` (a throw cannot leak a palette into the next frame).
+  Every colour in `src/render.ts` comes from that bag; the module-private `CURRENT_ROLES` /
+  `CURRENT_THEME_ID` are never read from outside.
+- **Tests:** `test/theme.test.ts` (registry contract, fallbacks, immutability, the
+  user-vs-assistant invariant for all seven themes), `test/render-theme.test.ts` (midnight is
+  byte-identical to the legacy look, per-theme render smoke, the 3.0:1 banner-band contrast
+  assertion in every theme), `test/theme-command.test.ts` (`/theme`, the picker, persistence).
+
+### src/menu.ts + src/borderfx.ts
+
+```ts
+export interface MenuItem { label: string; hint?: string; group?: string; active?: boolean; labelAccent?: string; id?: string; }
+export interface MenuRoles extends Partial<ThemeRoles> { hintFg?: number; selectedHintFg?: number;
+  gutterAccentFg?: number; labelAccentFg?: number; labelAccentSelectedFg?: number; }
+export interface MenuSpec { title: string; items: MenuItem[]; selected: number; query?: string;
+  hint?: string; emptyText?: string; searchable?: boolean; roles?: MenuRoles; }
+export function renderMenu(spec: MenuSpec, width: number, rows: number): string[];
+export function clampMenuSelection(selected: number, itemCount: number): number;
+export function menuWindow(itemCount: number, selected: number, itemRows: number): { start: number; end: number };
+export const DEFAULT_MENU_HINT: string;                     // "↑↓ select · Enter choose · type to search · Esc close"
+export const DEFAULT_MENU_HINT_NOSEARCH: string;            // "↑↓ select · Enter choose · Esc close"
+
+export interface BorderFxOptions {
+  tick: number; active: boolean;
+  colors?: readonly number[]; count?: number; trail?: number;
+}
+export function decorateFrameBorder(lines: string[], width: number, options: BorderFxOptions): string[];
+export function perimeterCells(width: number, height: number): Array<{ row: number; col: number }>;
+```
+
+- **`src/menu.ts` is the one shared dialog renderer.** `renderMenu` draws the bordered dialog
+  every overlay uses (`╭─ <title> ──── search: <query> ─╮`, one `boxContentRow` per visible item
+  with a full-width `selectionBg` band on the selected row, `●` + `active` on the active row, the
+  hint on the bottom border with the `N/M` position right-aligned, an empty-result row, and
+  windowing around the selection). `searchable: false` drops the search slot from the border.
+  `MenuRoles extends Partial<ThemeRoles>` (a TYPE-ONLY import, so there is no runtime cycle:
+  `theme.ts` imports nothing), so a full `stateRoles(state)` is assignable as-is and one call
+  themes the whole dialog; the extra `…Fg` pins cover greys the theme has no role for, so a
+  themed dialog reproduces the legacy `renderModelPicker` byte-for-byte. Every row is exact
+  width `width` and the returned array is exactly `rows` long. The model picker, the `/theme`
+  picker, the `/sessions` picker and the command palette are all thin `renderMenu` specs — none
+  of them hand-draws a box.
+- **`src/borderfx.ts` is the "working" border animation.** While work is in flight,
+  `BORDER_FX_COUNT` (2) bright squares travel the frame's outer perimeter, each dragging a
+  `BORDER_FX_TRAIL`-cell (8, head included) decaying trail, advancing `BORDER_FX_ADVANCE` (2)
+  cells per 100 ms tick. `BORDER_FX_COLORS` is a fixed de-saturated blue ramp
+  `[39, 33, 27, 26, 25, 24, 20, 19]` (brightest first) and `BORDER_FX_GLYPHS` is
+  `["█", "▓", "▒", "░"]` — levels past the glyph ramp clamp to `░` and fade through COLOUR.
+  **The animation is deliberately NOT themed** (it is not the `layer` ramp: those are
+  agent-identity colours and reusing them would read as "this border cell is agent L3").
+- **It is pure and deterministic**: the whole animation derives from the single integer `tick`
+  (`state.tick`, bumped every `TICK_MS` 100 ms) — no clock, no RNG, no I/O, no timers — so the
+  same `(lines, width, options)` always renders the same bytes.
+- **It is ANSI-aware and geometry-preserving.** A "column" is a display column, never a string
+  index; rows are re-emitted with every original escape sequence intact, and ONLY cells whose
+  plain glyph is a straight rail (`─` / `│`) or one of the overlay's own trail glyphs may be
+  replaced. Corners (`╭ ╮ ╰ ╯`) and junctions (`├ ┤ ┬ ┴`) are excluded on purpose — they carry the
+  frame's silhouette and the joints where the pane divider meets the borders. Labels sitting on
+  the border (footer hints, dialog titles) are skipped, so no row's display width ever changes.
+  Below `MIN_SIZE` (4), or with `active !== true`, it returns `lines` untouched.
+- **Wiring** is one call at the very end of `renderFrame`, after the exactly-`H`-line safety net:
+  `decorateFrameBorder(frame, W, { tick: tickOf(state), active: isWorkingState(state) })`.
+  `isWorkingState(state)` (`src/render.ts`) is the "work is in flight" predicate — any agent
+  `running` / `queued`, or a streaming `state.pending` reply with content — so idle / error /
+  cancelled frames keep the plain undecorated border and are byte-identical to it.
+- **Tests:** `test/menu.test.ts` (dialog geometry, windowing, roles) and
+  `test/borderfx.test.ts` (perimeter order, trail decay, determinism, ANSI/width preservation,
+  corner/junction exclusion, idle no-op).
 
 ### src/tui.ts
 
@@ -570,6 +721,16 @@ and opens `state.modelPicker = openModelPickerState(items)`; a `models.list` war
 shown in the banner, failures set an error banner without opening the picker),
 `/providers`,
 `/image <path|clear>` (alias `/img`), `/cleanup`, `/help`, `/cancel <name>`,
+`/theme [id]` (the `dispatchSlashCommand` `case "theme":` — **no argument** opens the theme
+picker: `state.themePicker = openThemePickerState(state.theme)` (one row per theme in `THEMES`
+order, the live one marked `●`, the description as the row hint, the active theme selected), and
+the composer is reset exactly as `/models` and `/sessions` do because the dialog owns the
+keyboard — `state.palette = null`, `state.input = ""`, `state.inputCursor = undefined`,
+`state.pastedTexts = []`, and any stale `state.banner` cleared; **with an argument**:
+`isValidThemeId(arg)` ? `applyThemeChoice(state, arg, now())` (applies in-session + persists,
+case/space-insensitive, banners `theme: <id>`) : an error banner
+`unknown theme "<arg>" · try: <themeIds().join(" ")>` with **no change to `state.theme` or to
+`config.json`**),
 `/sessions`, `/select <name>`, `/new [title]`, `/version`, `/recall <query>` (R6 — calls
 `rag.search` with `{ sessionId, query }` and shows the formatted recall result in the banner;
 no query → `Usage: /recall <query>`), `/dictate` (R7 — `launchDictation`, the slash twin of
@@ -586,7 +747,9 @@ transcript `WHEEL_STEP_LINES` (3) lines per press, PgUp/PgDn scroll a page, Left
 the prompt caret one codepoint (`moveInputCaret`), Home/End jump the caret
 (`setInputCaret` 0 / end), Delete removes the codepoint at the caret (`deleteInputAtCaret`),
 Ctrl+A toggles
-`state.mapFullscreen` (full-screen map; see the render.ts contract above), Ctrl+T toggles
+`state.mapFullscreen` (full-screen map — the map takes the whole body and shows the WHOLE
+family tree, all depths with `idle` / `cancelled` agents included, instead of the split
+pane's live-work view; see the render.ts contract above), Ctrl+T toggles
 `state.collapsed` (folds reasoning and tool_call / tool_result rows to single lines; in
 collapsed mode a run of ≥1 consecutive tool calls folds into one counted summary row via
 `toolRunSummary`), Ctrl+G starts dictation (`launchDictation`; on by default on Windows,
@@ -611,6 +774,36 @@ cancellation, before the session picker / composer clears); Tab, caret keys, Del
 the palette are inert behind it. On startup `runTui` calls `refreshModelInfo(ctx)`
 (fire-and-forget `model.get` with an 800 ms timeout; silent on failure) after the first
 redraw so the prompt bar's model badge appears without blocking input.
+
+**The `/theme` picker (`state.themePicker`) has the same keyboard contract**, one tier below
+the model picker. While it is open the dialog owns the keys: text and paste append to its
+filter (`appendThemePickerQuery`), Backspace deletes one codepoint
+(`backspaceThemePickerQuery`), Ctrl+U clears the filter (`setThemePickerQuery(picker, "")`),
+Up/Down move the selection with wrap-around over the visible rows (`moveThemePicker(-1|1)`),
+Enter applies the highlighted theme and closes — `selectedThemeItem(state.themePicker)` →
+`state.themePicker = null` → `applyThemeChoice(state, chosen.id, now)` (an empty result, i.e. a
+query that matched nothing, closes only) — and Esc closes the dialog and changes NOTHING: the
+live theme and the saved config are left exactly as they were. Tab, the caret keys
+(Left/Right/Home/End), Delete, the composer, agent cycling and transcript scrolling are inert
+while it is open. **Dialog precedence is `/models` > `/theme` > `/sessions` > the `/` command
+palette > the composer** (the same order `renderFrame` paints them in); only one overlay is
+open at a time and the ones below it never see the key. The filter is whitespace-separated AND
+terms over `id`, `name` and `description`, case-insensitive (`dark`, `night`, `cy`); the render
+side duplicates that predicate (`visibleThemeRows` in `src/render.ts`) rather than importing it,
+because `src/tui.ts` imports `renderFrame` and importing back would be a runtime cycle.
+
+**Theme seeding and persistence.** `runTui` calls `seedThemeFromConfig(state)` once at boot
+(before the first redraw) so the frame is never painted from an undefined theme: it reads
+`loadConfig().theme`, resolves it through `resolveThemeId` and assigns `state.theme`. A missing
+file, a corrupt config (unreadable or unparseable — `loadConfig` already falls back to `{}`), an
+unknown id and a non-string value all land on `DEFAULT_THEME_ID` (`midnight`); the function
+never throws and the default is never "no theme". Applying a theme goes the other way:
+`applyThemeChoice(state, id, now)` sets `state.theme = resolveThemeId(id)`, writes
+`saveConfig({ theme: themeId })` (a spread patch — every other config key is preserved) and
+banners `theme: <id>`; if the save throws it keeps the in-session theme and banners
+`theme <id> applied but not saved: <error>`. `state.theme` is a CLIENT preference, not session
+data: `attachSession` carries it across and closes `themePicker`, and no daemon RPC is involved.
+
 `applyEvent` mutates state
 (`agent.update`, `agent.log`, `agent.delta`, `agent.delta_end`, `message`, `slots`,
 `maxagents`, `session.update`, `notice`), ignores other sessions' session-scoped events,
@@ -620,11 +813,12 @@ in `state.banner`.
 
 `HELP_TEXT` is a hand-maintained literal: a short prefix
 (`Type / for commands (↑/↓ select · Tab complete · Enter run)`), the command chain and
-the key help, joined by ` · `. It carries `/new /version /recall /dictate` on the chain,
+the key help, joined by ` · `. It carries `/theme` (between `/cancel` and `/sessions`),
+`/new /version /recall /dictate` on the chain,
 the caret hints (`Left / Right / Home / End: move caret · Del: delete at caret`) and
 `Ctrl+G: dictate` on the key tail. Both halves, verbatim:
 
-    /image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version /recall /dictate
+    /image /maxagents /model /models /providers /cleanup /cancel /theme /sessions /select /help /quit /paste /compact /new /version /recall /dictate
     Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate
 
 The literal is
@@ -638,8 +832,11 @@ narrow widths.
 0. **Dictation listening** — `cancelDictation(host)` bumps the generation, kills the engine
    child, drops any late transcript, clears `dictating` and the banner, and breaks. It never
    touches `state.input` and never interrupts the agent turn.
-1. **Session picker open** — `Esc` closes the picker (`sessionPickerEsc` → `null`) and
-   never interrupts. Nothing else happens on that press.
+1. **An overlay dialog is open** — the model picker, then the `/theme` picker, then the session
+   picker: `Esc` closes that one dialog and never interrupts. Nothing else happens on that
+   press. The theme picker's `Esc` in particular changes NOTHING — `state.themePicker = null`,
+   the live theme and the saved `config.json` are untouched. The session picker closes through
+   `sessionPickerEsc` → `null`.
 2. **Input non-empty, or the command palette open** — `Esc` clears `state.input` and
    `state.palette` and RE-ARMS the interrupt detector (`escState = { lastEscAt: null }`), so
    the next `Esc` starts the window over rather than completing a pair.
@@ -1087,9 +1284,17 @@ removes a sixel (its pixels are text-grid cells); for kitty and iTerm2 it is unv
 **Status — what is landed and what is not.** Everything in this contract is now in the
 tree and wired.
 
-- `src/graphics.ts` (1148 lines) — the pure library: detection, the three encoders, the
-  rasterizer, the quantiser.
-- `src/mapgfx.ts` (832 lines) — the pixel renderer for the agent map.
+- `src/graphics.ts` — the pure library: detection, the three encoders, the rasterizer, the
+  quantiser. Still live and still green-tested; `src/tui.ts` is its only importer.
+- **`src/mapgfx.ts` no longer exists** — the pixel renderer for the agent map was deleted
+  together with the radial canvas it painted, and `test/mapgfx.test.ts` went with it. The
+  AGENT MAP is the plain-CLI family tree (`src/mapview.ts`). The overlay plumbing left in
+  `src/tui.ts` (`MapOverlayRenderer`, `setMapOverlayRenderer`, `graphicsOverlayFor`,
+  `currentGraphicsCap`, `setGraphicsCap`, `OVERLAY_MIN_REFRESH_MS`, `frameTickPlan`) is
+  **inert**: `mapOverlayRenderer` starts `null`, no `src/` module installs one, and
+  `graphicsOverlayFor` returns `""` when `render` is not a function — so in production the
+  overlay string is ALWAYS empty and every frame is byte-identical to the text TUI. The
+  pieces are kept because tests import them.
 - `src/config.ts` — `GraphicsSetting = "off" | "force" | "auto"`, `configGraphicsMode(value)`
   and `readGraphicsConfig()` back the `graphics` key in `config.json`. The key is read
   out-of-band (one narrow cast at the point of use) and is deliberately **not** a field of
@@ -1099,15 +1304,18 @@ tree and wired.
 - **`configGraphicsMode` has a caller.** `readGraphicsConfig()` reads the raw value and
   `resolveGraphicsMode()` in `src/tui.ts` runs it through `configGraphicsMode`, so the key
   is live, not a landed-but-unwired surface.
-- **`src/tui.ts` is wired.** `probeGraphicsCapability()` runs at startup **before raw mode
-  and before the alternate screen is entered**, bounded by `GRAPHICS_PROBE_TIMEOUT_MS`
-  (120 ms) and finishing early once the DA1 and `CSI 16t` answers arrive. A non-TTY skips
-  it and writes no query bytes. The overlay is folded into the **single** frame write —
-  `(clearFirst ? ANSI.clear : "")` + `ANSI.home` + `ANSI.syncOn` + `body` + `overlay` +
-  `ANSI.syncOff` — encoded from `state.tick` at the `OVERLAY_MIN_REFRESH_MS` cadence (250 ms
-  — ~3x fewer encodes: in a 1.2 s window at 160x45, 14 → 4 idle and 11 → 4 animated),
-  with the last payload re-sent unchanged in between; a render error is swallowed and the
-  overlay falls back to `""`, so the text frame always survives.
+- **`src/tui.ts` is wired for detection, not for drawing.** `probeGraphicsCapability()` runs
+  at startup **before raw mode and before the alternate screen is entered**, bounded by
+  `GRAPHICS_PROBE_TIMEOUT_MS` (120 ms) and finishing early once the DA1 and `CSI 16t`
+  answers arrive. A non-TTY skips it and writes no query bytes. The result is stored in
+  `overlayCap` and readable through `currentGraphicsCap()`, but **nothing is painted from
+  it**: with no renderer installed `graphicsOverlayFor` returns `""`, so the single frame
+  write is `(clearFirst ? ANSI.clear : "")` + `ANSI.home` + `ANSI.syncOn` + `body` +
+  `ANSI.syncOff`. The machinery for a pixel overlay is still here and still tested —
+  `graphicsOverlayFor` appends the overlay after the body inside the same synchronised
+  write, `frameTickPlan` throttles re-encodes to `OVERLAY_MIN_REFRESH_MS` (250 ms) and
+  re-sends the last payload unchanged in between, and a render error is swallowed so the
+  text frame always survives — it just has no renderer to call.
 - **Teardown needs nothing new.** The image lives in the alternate-screen text buffer and
   the existing cleanup path removes it. **No DECSDM reset is emitted because nothing sets
   mode 80** — no `ESC [ ? 80 h` appears anywhere in `src/` — and the overlay payload
@@ -1123,56 +1331,15 @@ tree and wired.
   160x45 is 109 ms → 46 ms idle and 468 ms → 235 ms animated. And it has **not been verified
   on real terminals** across the sixel / kitty / iTerm2 matrix; the encoders are covered
   byte-level by unit tests, not by end-to-end terminal runs.
-- **Tests.** Three files cover the feature: `test/graphics.test.ts` (77 tests),
-  `test/mapgfx.test.ts` (35) and `test/graphics-wire.test.ts` (21) — 133 in total, green,
-  with `bun run typecheck` clean. Two loose ends worth naming: `readGraphicsConfig` has no
+- **Tests.** Two files cover the library: `test/graphics.test.ts` (77 tests) and
+  `test/graphics-wire.test.ts` (21) — 98 in total, green, with `bun run typecheck` clean.
+  `test/mapgfx.test.ts` was deleted with the module it covered; the map's own guard is
+  `test/family-tree.test.ts` (31 tests). Two loose ends worth naming: `readGraphicsConfig` has no
   test reference (the tests inject `configGraphics` and read the cap back through
   `graphicsOverlayFor`), and no test isolates the
   `width * height > MAX_PIXELS` branch inside the `dim`/`dims` guard. `currentGraphicsCap`,
   by contrast, IS covered by `test/graphics-wire.test.ts` (5 references, including the
   dedicated `currentGraphicsCap reflects what was installed` test at :271).
-
-### src/mapgfx.ts
-
-The pixel renderer for the radial agent map. It is pure — no clock, no RNG, no I/O, no
-`process` — so the same state, size, cell and tick always produce the same string, and it
-**never throws**: every failure path returns `""` (or `null` from `renderMapRaster`).
-
-```ts
-export type UiState = ClientState;
-export interface MapOverlayOpts { protocol: GraphicsProtocol; cell?: { widthPx: number; heightPx: number }; tick?: number; }
-export interface MapPaneGeometry { row: number; col: number; width: number; height: number; } // 1-based row/col, size in cells
-export interface MapRasterResult { raster: RasterImage; geometry: MapPaneGeometry; nodes: RoundMapNode[]; cell: { widthPx: number; heightPx: number }; tick: number; }
-export function mapPaneGeometry(state: ClientState, width: number, height: number): MapPaneGeometry | null;
-export function renderMapOverlay(state: ClientState, width: number, height: number, opts: MapOverlayOpts): string;
-export function renderMapRaster(state: ClientState, width: number, height: number, opts?: { cell?: { widthPx: number; heightPx: number }; tick?: number }): MapRasterResult | null;
-export default renderMapOverlay;
-```
-
-- **Return contract.** `renderMapOverlay` returns exactly `ESC [ <row> ; <col> H` followed
-  by `encodeImage(raster, protocol)` — one CUP to the pane's top-left content cell, then
-  the encoder's complete stream. Nothing else: no trailing home, no reset, no newline. The
-  caller owns the cursor anchor.
-- **`renderMapRaster`** is the same computation *without* the encode: it applies the
-  identical gates and returns `null` wherever `renderMapOverlay` would return `""`.
-- **Gates** — each of these makes the overlay the empty string: a protocol that is not
-  `"sixel"`, `"kitty"` or `"iterm2"` (so `"none"` draws nothing); a geometry of `null`;
-  a pane narrower than `ROUND_MIN_W` (30) columns or shorter than `ROUND_MIN_H` (10) rows;
-  a pane larger than `MAX_PANE_CELLS` (15 000); no visible agents; more layer-0/1 agents
-  than the ring can seat (`roundSlotCap`); the character map itself falling back
-  (`fallback: true`); no nodes; a canvas larger than `MAX_CANVAS_PIXELS` (3 000 000); or a
-  raster whose dimensions disagree with the request. `MAX_CANVAS_PIXELS` is a **separate**
-  gate from `MAX_PANE_CELLS` — cells bound the request, pixels bound the allocation.
-- **Pixels.** The same picture the character map draws — TO's robot face, the ring of
-  faces, spokes, orbit dots, the dotted link paths and their travelling packet — painted
-  onto a `Canvas` with the shared rasterizer and then quantised to a fixed **16-entry**
-  palette before encoding (the palette is private; the encoder's cost is linear in its
-  size). The cell size is clamped to 4–64 px per side (`DEFAULT_CELL` 10 × 20), and
-  animation is phase-locked to `state.tick`; the selected node additionally carries an
-  expanding accent-soft pulse ring on a 6-tick period (`drawFace`, R3), a divisor of the
-  overlay's 24-tick period.
-- **`__mapGfxInternals`** is a test-only escape hatch ("do not use them as API — they are
-  an implementation detail of this module"); it is not part of the contract above.
 
 ## Verification
 
@@ -1224,7 +1391,17 @@ This section records the shipped design of the pending-request batches (`PENDING
   - `renderFooter` shows only `Tab switch · ^T details · /help` on the left plus
     `send → TO` on the right; `PgUp/PgDn` and `^C quit` live in `/help` / `HELP_TEXT`.
 
-### R3 — agent map names + animation (`src/mapview.ts`, `src/render.ts`, `src/mapgfx.ts`)
+### R3 — agent map names + animation (`src/mapview.ts`, `src/render.ts`) — historical — `mapgfx.ts` deleted
+
+> **Superseded (v0.1.17):** `src/mapgfx.ts` and the radial canvas were deleted; the agent
+> map is now the plain-CLI family tree in `src/mapview.ts`. Everything below about robot
+> faces, orbit dots, halos and `mapgfx` geometry is historical and no longer in the tree.
+
+> What survives of R3 in the live tree: a tree row carries the full agent name and the ROW
+> is fitted instead (connector prefix elided left with `…`, row clipped right), the map is
+> steady (no shimmer, no blink, no pulse ring), and the only tick-driven value on a map row
+> is the `running` status spinner glyph from `statusGlyph(status, tick)`. `statusColor` is
+> static. `test/family-tree.test.ts` is the map contract now.
 
 - Face labels scale with width: `maxLabel = max(LABEL_MIN + 2, min(14, floor(width * 0.3)))`
   and step through caps `[maxLabel, 12, 10, 8, 6, 5, 4]` (never below `LABEL_MIN + 2` for a
@@ -1243,8 +1420,11 @@ This section records the shipped design of the pending-request batches (`PENDING
   `COL.accentSoft` ring expands over `mod(tick, 6) / 6` from `haloR` to `1.38 × haloR`.
   Period 6 divides the overlay's `lcm(6, 8) = 24` period, so `tick` vs `tick+24` stay
   byte-identical and the memo contract is preserved.
-- Tests: `test/render.test.ts` `R3 map animation with only face nodes`, `test/mapview.test.ts`
-  `R3 — agent map shows fuller agent names`.
+- *Historical tests:* `test/mapview.test.ts` `R3 — agent map shows fuller agent names` is
+  gone (the map suite is now `test/family-tree.test.ts`). `test/render.test.ts` still
+  carries a `describe("R3 map animation with only face nodes")` block — the block kept its
+  R3 title but now asserts the steady map: a face/agent row renders as a tree row, and the
+  only tick-driven value on a map row is the `running` spinner.
 
 ### R4 — calmer main pane (`src/render.ts`)
 
@@ -1258,9 +1438,10 @@ This section records the shipped design of the pending-request batches (`PENDING
   dot still steps cell by cell). `BRAND_PULSE`, `breatheColor` and `CURSOR_BLINK_PERIOD`
   are removed.
 - Still tick-driven: header cat face `cycleColor(tick, LOGO_PINK)` (pinned), running
-  status spinner glyph (`statusGlyph`), round-map orbit blink + colour, link `●` pulse
-  (`DOT_PULSE`), path wave `animPhase(tick, 8, -(col + row * 2))`, and the new R3 map
-  animations.
+  status spinner glyph (`statusGlyph`), and path wave `animPhase(tick, 8, -(col + row * 2))`.
+  > **Superseded (v0.1.17):** the round-map orbit blink + colour, the link `●` pulse
+  > (`DOT_PULSE`) and the R3 map animations went with `src/mapgfx.ts` and the radial
+  > canvas. The live map row is steady apart from the `running` spinner.
 - Tests: `test/render.test.ts` `R4 calmer main pane — fewer flashing lights`.
 
 ### R5 — prompt input caret (`src/tui.ts`, `src/render.ts`, `src/types.ts`)
@@ -1462,12 +1643,15 @@ This section records the shipped design of the pending-request batches (`PENDING
     `runtime.prompt(sessionId, text, images, displayText)`. `Runtime.prompt` uses
     `displayText` (when non-empty) for the title and logged user `LogEntry.text` while
     queuing `body` (full expanded text) in `pendingUser` for the model.
-- **Render/mapgfx fallback strip (`src/render.ts`, `src/mapgfx.ts`):**
+- **Render fallback strip (`src/render.ts`, historically also `src/mapgfx.ts`):**
+  > **Superseded (v0.1.17):** `src/mapgfx.ts` and the radial canvas were deleted; the agent
+  > map is now the plain-CLI family tree in `src/mapview.ts`. The `mapgfx.attachRows`
+  > mirror described below is historical and no longer in the tree.
   - `renderAttachmentsLine` slices off `min(queued.length, countPastedImageTokens(
     state.input))` leading attachments; if none remain it returns null, so inline-token
     images render no `📎` strip. Leftover/unrepresented paths still get the strip.
-  - `mapgfx.attachRows` mirrors the same rule (`valid.length > inlineTokens ? 1 : 0`) so
-    the pixel-map geometry matches the text frame.
+  - *Historical:* `mapgfx.attachRows` mirrored the same rule (`valid.length > inlineTokens
+    ? 1 : 0`) so the pixel-map geometry matched the text frame. Gone with the module.
 - **Softer whole-UI chrome (`src/render.ts`):**
   - `renderHeader` reuses `composeBorder` as a rounded top bar `╭ ≽^•⩊•^≼ INCEPTION · … ───
     ● connected ╮`, no `bg(236)` fill; muted slate colors (INCEPTION bold 110, sid 250,
@@ -1567,12 +1751,17 @@ This section records the shipped design of the pending-request batches (`PENDING
   wrapped by `frameInsetRow`, so outer rails stay continuous around them
   (`│ ╭─ ◆ COMMANDS ─…╮ │`); the optional attachment strip renders at `innerW` and is
   wrapped by `frameBodyRow`.
-- **`src/mapgfx.ts` geometry mirror:** `mapPaneGeometry` now uses the framed interior:
-  `framed = W >= 12`, `interiorW = W - 2`, `interiorCol0 = 1`, fullscreen/stacked
-  `col = 2`, split `leftW = floor(W * 0.66) - 2`, `col = interiorCol0 + leftW + 2`
-  (1-based), `paneW = interiorW - 1 - leftW`. `paletteRows` also matches the current
-  bordered palette height (`2 + items`, clamped 4..12) and suppresses the palette while
-  `modelPicker` is open.
+- **`src/mapgfx.ts` geometry mirror (historical):**
+  > **Superseded (v0.1.17):** `src/mapgfx.ts` and the radial canvas were deleted; the agent
+  > map is now the plain-CLI family tree in `src/mapview.ts`. Everything below about
+  > `mapPaneGeometry` and `test/mapgfx.test.ts` is historical and no longer in the tree.
+  `mapPaneGeometry` used the framed interior: `framed = W >= 12`, `interiorW = W - 2`,
+  `interiorCol0 = 1`, fullscreen/stacked `col = 2`, split `leftW = floor(W * 0.66) - 2`,
+  `col = interiorCol0 + leftW + 2` (1-based), `paneW = interiorW - 1 - leftW`. The
+  full-screen map still draws into that same framed interior (`col = 2`, `paneW =
+  interiorW - 1`), now asserted from `test/render.test.ts`. `paletteRows` also matches the
+  current bordered palette height (`2 + items`, clamped 4..12) and suppresses the palette
+  while `modelPicker` is open.
 - **Narrow-pane preservation:** the empty-transcript/no-agent placeholder drops its
   two-space indent when the pane is too narrow, so `No transcript yet.` / `No agent
   selected.` stay whole at 20x10 inside the frame.
@@ -1581,6 +1770,7 @@ This section records the shipped design of the pending-request batches (`PENDING
   counters/session id), frame rails/T-border prompt assertions, pane-divider `┬`/`┴`
   junction assertions (and absence in fullscreen), inset palette/model picker markers,
   full-screen interior geometry, narrow-stack placeholder checks;
-  `test/mapgfx.test.ts` fullscreen geometry expects the frame interior (`W - 2`, col 2);
+  *historical:* `test/mapgfx.test.ts` fullscreen geometry expected the frame interior
+  (`W - 2`, col 2) — that file was deleted with the module;
   `test/command-palette.test.ts` passes unchanged with the inset dialog. README and this
   section document the new layout.

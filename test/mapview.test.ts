@@ -415,6 +415,178 @@ describe("family tree — only live work is on the map", () => {
 });
 
 // ---------------------------------------------------------------------------
+// includeAll — the FULL-SCREEN map draws the WHOLE family
+// ---------------------------------------------------------------------------
+
+/**
+ * A four-generation family with `idle` and `cancelled` agents in the MIDDLE of
+ * the tree (not only at the leaves), so the full-screen map has to keep them —
+ * and keep their children underneath them — instead of re-attaching the
+ * grandchildren to TO:
+ *
+ *   TO                 running
+ *   ├─ Alice           running
+ *   │  └─ Gina         IDLE       <- hidden by default, so Zed gets promoted
+ *   │     └─ Zed       running    <- grandchild: stays UNDER Gina
+ *   └─ Bob             running
+ *      └─ Carol        CANCELLED  <- hidden by default, so Dan gets promoted
+ *         └─ Dan        running
+ */
+function mixedFamily(): AgentDef[] {
+	return [
+		makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+		makeAgent({ id: "c1", name: "Alice", layer: 1, parentId: "r", status: "running", createdAt: 10 }),
+		makeAgent({ id: "g1", name: "Gina", layer: 2, parentId: "c1", status: "idle", createdAt: 20 }),
+		makeAgent({ id: "g2", name: "Zed", layer: 3, parentId: "g1", status: "running", createdAt: 30 }),
+		makeAgent({ id: "c2", name: "Bob", layer: 1, parentId: "r", status: "running", createdAt: 40 }),
+		makeAgent({ id: "g3", name: "Carol", layer: 2, parentId: "c2", status: "cancelled", createdAt: 50 }),
+		makeAgent({ id: "g4", name: "Dan", layer: 3, parentId: "g3", status: "running", createdAt: 60 }),
+	];
+}
+
+describe("family tree — includeAll (the full-screen map)", () => {
+	test("includeAll:false is byte-identical to leaving it undefined", () => {
+		const agents = mixedFamily();
+		const links = [makeLink()];
+		const plain = texts(renderFamilyTree(opts({ agents, links, showTask: true })));
+		const explicitFalse = texts(
+			renderFamilyTree(opts({ agents, links, showTask: true, includeAll: false })),
+		);
+		expect(explicitFalse).toEqual(plain);
+		expect(explicitFalse.map((t) => t.trimEnd())).toEqual(plain.map((t) => t.trimEnd()));
+	});
+
+	test("includeAll:true draws EVERY agent — idle and cancelled included", () => {
+		const agents = mixedFamily();
+		const rows = renderFamilyTree(opts({ agents, selectedAgentId: "r", includeAll: true }));
+		expect(rows.map((r) => r.agentId)).toEqual(["r", "c1", "g1", "g2", "c2", "g3", "g4"]);
+		const all = texts(rows).join("\n");
+		expect(all).toContain("Gina");
+		expect(all).toContain("Carol");
+		// …and the default map still hides exactly those two (the compact view)
+		const live = renderFamilyTree(opts({ agents, selectedAgentId: "r" })).map((r) => r.agentId);
+		expect(live).not.toContain("g1");
+		expect(live).not.toContain("g3");
+	});
+
+	test("includeAll:true keeps the hierarchy intact: children stay under their idle/cancelled parent", () => {
+		const plan = planFamilyTree(opts({ agents: mixedFamily(), includeAll: true }));
+		expect(plan.map((p) => p.agent.id)).toEqual(["r", "c1", "g1", "g2", "c2", "g3", "g4"]);
+		expect(plan.map((p) => p.prefix)).toEqual([
+			"",
+			"├─ ",
+			"│  └─ ",
+			"│     └─ ",
+			"└─ ",
+			"   └─ ",
+			"      └─ ",
+		]);
+	});
+
+	test("the default map DOES promote those grandchildren to the root — the contrast", () => {
+		// Same fixture, includeAll off: Gina and Carol are hidden, so their kids
+		// hang off TO. That promotion is the old behaviour and must not change.
+		const plan = planFamilyTree(opts({ agents: mixedFamily(), selectedAgentId: "r" }));
+		expect(plan.map((p) => p.agent.id)).toEqual(["r", "c1", "c2", "g2", "g4"]);
+		expect(plan.map((p) => p.prefix)).toEqual(["", "├─ ", "├─ ", "├─ ", "└─ "]);
+	});
+
+	test("includeAll:true keeps a link whose endpoint the default map hides", () => {
+		const agents = [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running" }),
+			makeAgent({ id: "i", name: "Idle", layer: 1, parentId: "r", status: "idle" }),
+		];
+		const links = [makeLink({ aId: "r", bId: "i", aName: "TO", bName: "Idle" })];
+		// default: the idle peer is hidden, so the link is dropped (no dangling arrow)
+		expect(texts(renderFamilyTree(opts({ agents, links, selectedAgentId: "r" }))).join("\n")).not.toContain("⇄");
+		// full screen: the peer IS on the map, so the arrow stays
+		const full = renderFamilyTree(opts({ agents, links, selectedAgentId: "r", includeAll: true }));
+		expect(mapRowText(rowFor(full, "r"))).toContain("⇄ Idle");
+		expect(mapLinkCount(full)).toBe(1);
+		expect(rowFor(full, "r").talking).toBe(true);
+	});
+
+	test("includeAll:true with a deep 6-level chain still nests every level", () => {
+		const agents = [
+			makeAgent({ id: "l0", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+			makeAgent({ id: "l1", name: "A1", layer: 1, parentId: "l0", status: "running", createdAt: 2 }),
+			makeAgent({ id: "l2", name: "A2", layer: 2, parentId: "l1", status: "idle", createdAt: 3 }),
+			makeAgent({ id: "l3", name: "A3", layer: 3, parentId: "l2", status: "cancelled", createdAt: 4 }),
+			makeAgent({ id: "l4", name: "A4", layer: 4, parentId: "l3", status: "idle", createdAt: 5 }),
+			makeAgent({ id: "l5", name: "A5", layer: 5, parentId: "l4", status: "running", createdAt: 6 }),
+		];
+		const rows = renderFamilyTree(
+			opts({ agents, rootAgentId: "l0", selectedAgentId: "l0", includeAll: true, width: 160 }),
+		);
+		expect(rows.map((r) => r.agentId)).toEqual(["l0", "l1", "l2", "l3", "l4", "l5"]);
+		// a pure chain: every node is its parent's LAST child, so no `│  ` rail
+		// survives — each level just indents by one `   ` block.
+		expect(rows.map((r) => prefixOf(r))).toEqual([
+			"",
+			"└─ ",
+			"   └─ ",
+			"      └─ ",
+			"         └─ ",
+			"            └─ ",
+		]);
+	});
+
+	test("includeAll:true never draws an agent twice, even with a cycle", () => {
+		const agents = [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running" }),
+			makeAgent({ id: "a", name: "A", layer: 1, parentId: "r", status: "idle" }),
+			makeAgent({ id: "b", name: "B", layer: 2, parentId: "a", status: "cancelled" }),
+		];
+		// close the cycle: a's parent is its own child
+		agents[1] = { ...agents[1]!, parentId: "b" };
+		const rows = renderFamilyTree(opts({ agents, includeAll: true }));
+		const ids = rows.map((r) => r.agentId);
+		expect(new Set(ids).size).toBe(ids.length);
+		expect(ids.length).toBe(3);
+	});
+
+	test("includeAll:true respects the row budget and reports the true remainder", () => {
+		// 40 agents (root + 39 idle/cancelled children) in a 10-row pane: the
+		// overflow row must count every agent that did not get a row, so
+		// drawn + more === 40.
+		const agents: AgentDef[] = [
+			makeAgent({ id: "r", name: "TO", layer: 0, status: "running", createdAt: 1 }),
+		];
+		for (let i = 1; i < 40; i++) {
+			agents.push(
+				makeAgent({
+					id: "k" + i,
+					name: "K" + i,
+					layer: 1,
+					parentId: "r",
+					status: i % 2 === 0 ? "idle" : "cancelled",
+					createdAt: 10 + i,
+				}),
+			);
+		}
+		const rows = renderFamilyTree(opts({ agents, selectedAgentId: "r", includeAll: true, height: 10 }));
+		expect(rows.length).toBe(10);
+		const moreText = mapRowText(rows[rows.length - 1]!);
+		expect(moreText).toContain("… 31 more agents");
+		const drawn = rows.filter((r) => r.agentId !== undefined).length;
+		expect(drawn).toBe(9);
+		expect(drawn + 31).toBe(40);
+		// every row still fits the width
+		for (const row of rows) expect(plainWidth(mapRowText(row))).toBeLessThanOrEqual(120);
+	});
+
+	test("includeAll:true is deterministic and never mutates the input", () => {
+		const agents = mixedFamily();
+		const before = agents.map((a) => a.id);
+		const o = opts({ agents, links: [makeLink()], showTask: true, includeAll: true });
+		const a = texts(renderFamilyTree(o));
+		const b = texts(renderFamilyTree(o));
+		expect(a).toEqual(b);
+		expect(agents.map((x) => x.id)).toEqual(before);
+	});
+});
+
+// ---------------------------------------------------------------------------
 // Selection
 // ---------------------------------------------------------------------------
 

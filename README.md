@@ -39,8 +39,8 @@ Source layout:
 | `src/tools.ts`, `src/library.ts`, `src/prompts.ts` | built-in/custom tools, skills, prompt MD files, system prompt composition |
 | `src/llm.ts` | OpenAI-compatible streaming client (SSE, tool calls, retries/backoff), multimodal user content (`buildUserContent`: text + base64 `image_url` parts) |
 | `src/tui.ts`, `src/render.ts`, `src/markdown.ts`, `src/mapview.ts`, `src/logo.ts`, `src/tree.ts`, `src/format.ts` | interactive TUI, deterministic ANSI frame renderer, Markdown → styled lines, agent-map rows, the ASCII cat logo, tree helpers |
+| `src/theme.ts`, `src/menu.ts`, `src/borderfx.ts` | colour theme registry (7 palettes of render roles), the shared rounded dialog/menu component every overlay draws with, the working-state border animation |
 | `src/graphics.ts` | pure terminal-graphics library: capability detection (DA1 / `CSI 16t` / kitty reply), sixel, kitty and iTerm2 encoders, the anti-aliased rasteriser and the 256-colour quantiser |
-| `src/mapgfx.ts` | pixel renderer for the agent map: paints the same picture the character map draws onto a `Canvas` and returns `CUP + image`, or `""` when the text map is used instead |
 | `src/store.ts`, `src/config.ts`, `src/fsutil.ts`, `src/print.ts`, `src/types.ts` | persistence, paths/config, atomic cross-platform file writes, one-shot print mode, shared types |
 
 ---
@@ -105,7 +105,7 @@ Requires [Bun](https://bun.sh). No external runtime dependencies.
 
 ```bash
 cd /path/to/inception
-bun install                 # dev deps only (types + test runner)
+bun install                 # dev deps only (types + type checker)
 bun src/cli.ts              # or: ./bin/inception
 ```
 
@@ -307,10 +307,10 @@ Layout (wide terminals):
 - **Header (clean soft rounded top border):** one rounded row `╭ ≽^•⩊•^≼ INCEPTION · <title> ─── ● connected ╮` — no heavy full-width background fill and no counters/session id; the cat face `≽^•⩊•^≼` (7 columns, walking through the cool slate accent ramp — the same face is the steady empty-transcript splash and the no-agent pane; section headers keep a steady `◆`) leads muted slate text, the session title sits beside it, and the connection state (`● connected` / `○ offline`) sits on the right. Narrow panes drop the title first, then the connection, so the brand survives.
 - **Complete outer frame:** the header's top border flows into `│` side rails down both edges of the screen, enclosing the body, dialogs and attach strip, and meets the prompt bar's top border at `├`/`┤` T connectors: `├──────────────────────────────────────┤`. The conversation/map divider is joined to both horizontal borders too — `┬` on the header and `┴` on the prompt divider — so the panes sit inside a fully connected frame. The prompt box closes the frame with `╰─ … ─╯` at the bottom; `H < 4` / `W < 12` keeps the plain unframed rows.
 - **Left — conversation pane (~66% of the width):** transcript of the selected agent (default TO), with assistant output rendered as styled Markdown (headings, bold, italic, inline code, fenced code blocks, bullet and ordered lists, blockquotes, horizontal rules, links), live streaming text (`▍` cursor), dim italic reasoning (`… thinking:`), and a scroll indicator when scrolled up. Each entry opens with a speaker label (`YOU`, or the agent's / peer's name with `←`/`→`) and every line of a user/assistant/message block carries a colored gutter bar (`▌ `) — one cool slate accent family over a neutral grey ramp (slate for you, slate for agent output, one tone per direction for incoming/outgoing — no hues); tool rows have no bar. The transcript is deliberately tight and clean: entries sit directly on top of each other with **no blank separator rows** and **no per-row timestamp gutter** (the round table keeps its `HH:MM` stamps), so the speaker bar/label does the separating and the full pane width goes to the text. `Ctrl+T` collapses thinking and tool-call/tool-result detail to single compact lines; press again to expand. In collapsed mode even a single tool call folds into ONE counted line — `⚙ 6 tool calls · shell ×4 · read ×2` — with ` · M failed` appended when any call in the run failed (expanded mode keeps every row unchanged). There is no rule row under the conversation title, and the title does not repeat the Tab-to-switch hint (the footer owns it once). The title row carries a **context gauge** for the selected agent — `ctx 42% [███░░░░░]`, coloured dim muted green below 60%, muted amber-grey 60–80%, muted red from 80% and bold muted red from 95% (the bar is an 8-cell `█`/`░` meter, tick-stable, and drops to the bare percentage and then disappears as the pane narrows; it is never drawn below a 40-column conversation pane). A user message that carried attached images closes its `▌ ` block with one dim `🖼 N images: a.png, b.jpg` line. With no transcript yet the pane shows the same cat face, centred above the hint text (the no-agent pane does the same when it fits).
-- **Right — agent map:** a star / hub-and-spoke tree. TO is the **hub** — a 5×3 robot face (`╭───╮` / `│o_o│` / `╰───╯`) at the centre — and every other visible agent sits on a ring whose radius grows with its depth (layer 1 = the inner ring of robot faces, layer 2 = the next ring, layer 3 = the next …), spread evenly by angle. Spokes (`─ │ ╱ ╲`, box-drawing, dim) run from the hub to each layer-1 face and from each supervisor to its deeper agents, so the map reads as a tree radiating from TO; they are drawn after the faces are stamped and then the faces are re-stamped on top, so a spoke never wins a cell. Layer-2+ agents are single-cell dots (`o` / `∘` / `•`) that sit still on their ring and **blink** — 3 ticks bright, 3 dim, each with its own phase — and cardinal dots pulse between `o` and `•` during the bright half; non-selected face/hub labels carry a gentle phase-offset brightness shimmer. Agent names are shown as fully as the canvas allows: face/hub labels use up to 14 columns and dot labels up to 12, each stepping down through shorter forms (down to a 3-column stem) instead of being dropped when the ring is tight; the selected node keeps a fixed highlight. Each active link is a dotted `·` path with one animated `●` and a travelling brightness wave. Capacity is smaller than a full ring would be because the hub takes the middle (a 40×22 canvas fits the hub + 3 ring-1 faces, 67×22 fits 6, 120×34 fits 8). When the pane is too small or too crowded (width < 30, height < 10, no agents, only TO visible, more faces than the area-based slot cap `clamp(floor(w*(h-4)/220), 8, 20)`, faces that cannot keep 7 columns / 5 rows apart, or a link dot that cannot be placed) the map falls back to the hierarchical row view, where the link is drawn inline on its sender's row as a connector (`══●══⇄══`) with the peer's name and a message preview; there the selected row is highlighted and rows window to keep it visible. The map shows **live work only**: TO is always shown; every other agent appears only while its status is `running`, `queued` or `error`, plus the currently selected agent even while `idle`; `cancelled` agents (including dismissed ones) are always hidden — cancelled wins over selected — and links to hidden agents are dropped. The `◆ AGENT MAP` header counts only the visible agents and surviving links (`2 agents · 1 link`), right-aligned in dim text with no decorative `────` ruler. The top bar is intentionally down to brand + session title + connection; total counters stay in the panes and `/providers`. The `◆ ROUND TABLE` header is styled the same way (title left, `N msgs` / `empty` right). `Ctrl+A` expands the map to the full body — the conversation pane, the divider and the round-table feed are hidden while it is on, and the map header reads `◆ AGENT MAP — full screen (Ctrl+A to exit)`.
+- **Right — agent map:** a plain-CLI, top-down **family tree**. TO (the root) is the first row, unprefixed; every other agent is drawn depth-first under its `parentId` with the connector vocabulary `├─ `, `└─ `, `│  ` and `   ` — box drawing only: no canvas, no robot face, no ring, no orbit dot. A row reads `[L<n>] name  <glyph> status  — task` (the task snippet is optional; a row too wide for the pane is clipped from the RIGHT, and a connector prefix that would eat the whole row is elided from the LEFT with `…`, so a deeply nested agent is still named). Who is talking to whom stays visible: each active link whose two endpoints are on the map appends one **steady** `⇄ <peer>` marker to its **sender's** row, so there is no dangling arrow and no travelling dot. The selected agent's row is highlighted (`▸ ` in place of the leading gutter plus the theme's selection background) and rows with an active link get a slightly darker talking band; colour is by layer, one cool slate ramp brightest at the root (L0 near-white bold, L1 111, L2 110, L3 109, L4 103, L5+ 60). When the tree is taller than the pane the rows are **windowed around the selected agent** — the row you are reading is never scrolled out — and the cut is reported with `… N more agents` rows above and/or below, so the row count never exceeds the pane height. An agent whose parent is not on the map (hidden, unknown or missing) is attached under the root, and a cycle cannot spin, so nobody silently disappears. The **split pane** shows **live work only**: TO is always shown; every other agent appears only while its status is `running`, `queued` or `error`, plus the currently selected agent even while `idle`; `cancelled` agents (including dismissed ones) are always hidden — cancelled wins over selected — and a link touching a hidden agent is dropped. The `◆ AGENT MAP` header counts only the agents and links actually drawn (`2 agents · 1 link`), right-aligned in dim text with no decorative `────` ruler. The top bar is intentionally down to brand + session title + connection; total counters stay in the panes and `/providers`. The `◆ ROUND TABLE` header is styled the same way (title left, `N msgs` / `empty` right). `Ctrl+A` expands the map to the **full screen**: the conversation pane, the divider and the round-table feed are hidden while it is on, the map header reads `◆ AGENT MAP — full screen (Ctrl+A to exit)`, and the live-work filter is bypassed — the full-screen tree draws the **whole family**, idle, cancelled and dismissed agents included, with every link kept, so the hierarchy you expanded the map to read is the one you actually see.
 - **Right — round table (below the agent map):** most recent inter-agent messages (`HH:MM A[L1] → B[L2]: preview`), newest at the bottom, all rows steady (no shimmering newest row).
 - **Bottom — prompt bar (OpenCode-style):** a rounded prompt box joined to the outer frame — top border `├───┤` (T connectors against the side rails), input rows framed as `│ > …█ │` (up to 4 wrapped rows, tail-windowed around the caret), and a bottom border `╰─ … ─╯` that carries the concise key hints (`Tab switch · ^T details · /help`) on the left and `send → TO · provider/model` (the active model badge) on the right. The badge is fetched on startup via `model.get` and refreshed after `/model` or a picker switch; banners and the disconnected indicator take over the bottom border with their alert colour. Scroll/quit and the longer key list live in `/help`. Pasted content stays compact inside the input: a long pasted text block collapses to one inline `[Pasted text ~N lines]` token, and a pasted image appears inline as `[Pasted image]` (see [Pasting into the prompt](#pasting-into-the-prompt)). A `📎 N attached: …  (Ctrl+U clears)` line is only a fallback strip above the prompt box for queued images that are **not** represented by an inline token (e.g. after you deleted a token by hand).
-- **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description in the same softer bordered-dialog style as the model picker and prompt bar (`╭─ ◆ COMMANDS ─╮`, boxed rows `│ ▸ /usage  description │`, `╰─ ↑/↓ select · Tab complete · Enter run · Esc close ── N/M ─╯`), inset one cell inside the outer frame rails (`│ ╭─ ◆ COMMANDS ─╮ │`). Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close. The panel is capped at 12 rows (top/bottom borders plus up to 10 command rows) and windows with the selection, so the later commands are scrolled out of view: at the full cap several of the 18 registered commands (such as `/exit`, `/recall`, `/dictate`) are hidden at any time, and a short terminal hides more. The bottom border shows the selected position (`3/18`; the denominator is the filtered count, so typing `/c` narrows it to that subset). `/models` opens the separate OpenCode-style model picker dialog described below instead of the command palette.
+- **Command palette (autocomplete):** type `/` in the input to open a live list of every slash command with usage and description in the same softer bordered-dialog style as the model picker and prompt bar (`╭─ ◆ COMMANDS ─╮`, boxed rows `│ ▸ /usage  description │`, `╰─ ↑/↓ select · Tab complete · Enter run · Esc close ── N/M ─╯`), inset one cell inside the outer frame rails (`│ ╭─ ◆ COMMANDS ─╮ │`). Keep typing to filter by prefix, `↑/↓` to select, `Tab` to complete the selected command into the input, `Enter` to run it when the input exactly matches the selected command (or complete a partial command first), and `Esc` to close. The panel is capped at 12 rows (top/bottom borders plus up to 10 command rows) and windows with the selection, so the later commands are scrolled out of view: at the full cap several of the 19 registered commands (such as `/exit`, `/recall`, `/dictate`) are hidden at any time, and a short terminal hides more. The bottom border shows the selected position (`3/19`; the denominator is the filtered count, so typing `/c` narrows it to that subset). `/models` opens the separate OpenCode-style model picker dialog described below instead of the command palette.
 
 Status glyphs: `◉` running, `○` idle, `◌` queued, `✕` error, `⊘` cancelled. On narrow terminals (<30 cols) the map pane stacks above the conversation.
 
@@ -330,6 +330,7 @@ Type `/` to open the command palette (every command is in the list, filtered as 
 | `/cleanup` | clear the round-table (wire) history for this session |
 | `/help` | list commands and keys in the banner (one flattened, width-truncated footer line) |
 | `/cancel <name>` | cancel an agent (or interrupt TO's current run if you name TO) |
+| `/theme [id]` | change the colour theme: with no argument it opens the theme picker dialog (all 7 themes, the active one marked, filter as you type, `↑↓` select, `Enter` apply, `Esc` close, `Ctrl+U` clear the filter); `/theme <id>` applies and persists directly, and an unknown id shows an error banner without changing anything — see [Themes](#themes) |
 | `/select <name>` | switch the conversation pane to that agent |
 | `/sessions` | list sessions in the banner (current one marked `*`) and record the picker state — the picker is not drawn in this release, see [Session tabs and the session picker](#session-tabs-and-the-session-picker) |
 | `/new [title]` | create a session (optional title) and attach this client to it |
@@ -338,7 +339,7 @@ Type `/` to open the command palette (every command is in the list, filtered as 
 | `/dictate` | start one voice-dictation listen window (the slash-command twin of `Ctrl+G`; on by default, disable with `INCEPTION_DICTATION=off`) |
 | `/quit` / `/exit` | exit the UI — daemon and agents keep running |
 
-`/help` prints `HELP_TEXT` in the banner: the command list (`/image /maxagents /model /models /providers /cleanup /cancel /sessions /select /help /quit /paste /compact /new /version /recall /dictate`) plus the key help (`Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate`). `HELP_TEXT` is a hand-maintained literal, not generated from the command registry, so its order is the order shown above (not the palette order) and it omits `/exit`. The banner is a single footer line that is flattened and truncated at the terminal width, so the tail is cut off with `…` on a narrow terminal.
+`/help` prints `HELP_TEXT` in the banner: the command list (`/image /maxagents /model /models /providers /cleanup /cancel /theme /sessions /select /help /quit /paste /compact /new /version /recall /dictate`) plus the key help (`Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate`). `HELP_TEXT` is a hand-maintained literal, not generated from the command registry, so its order is the order shown above (not the palette order) and it omits `/exit`. The banner is a single footer line that is flattened and truncated at the terminal width, so the tail is cut off with `…` on a narrow terminal.
 
 Bare `/model` prints the active model and provider, then the active provider's model list taken from the `models.list` RPC: `model: <id> · provider: <name> · 42 models (live): <first 5 ids> … (+37 more)`. The source in the model list is `live`, `cache`, or `static` (an empty list renders as `0 models (<source>)` with no ids). If `models.list` fails, the banner keeps the model/provider line and instead shows the active route's base URL and its resolution source (e.g. `(config)`, `(no route)`, `(unknown)`), followed by `models unavailable: <error>`. `/model <id>` and `/model auto` switch the model, and `/models [provider]` still lists a provider's models explicitly.
 
@@ -404,7 +405,7 @@ Pasting is handled like OpenCode: the composer stays a compact line even when th
 
 - **Long pasted text → `[Pasted text ~N lines]`.** A paste of **≥ 4 lines** or **≥ 280 chars** (after normalising CRLF) is stored in `state.pastedTexts` (full sanitised text, newlines preserved) and only one inline token is inserted at the caret — e.g. `[Pasted text ~12 lines]` — plus separating spaces when it lands next to text. Short single-line pastes keep the old flattened plain-text behaviour. On submit the token expands back to the full multi-line text for the model, and the compact token is sent as `displayText` so the transcript logs `[Pasted text ~12 lines]` instead of re-flooding the screen with the whole block. The runtime uses `displayText` only for the user log/title; the model still receives the complete text.
 - **Pasted images → `[Pasted image]`.** An image from the clipboard (`Ctrl+V` when it holds an image), `/paste`, `/image <path>`, or a pasted image file path is queued in `state.attachments` and inserts `[Pasted image]` at the caret (spaced from adjacent text). Duplicate paths add no token. On submit the inline tokens are stripped from the prompt text, and the paths travel in `params.images`; an image-only token prompt sends empty text plus the images. `/image rm` removes the matching token; `/image clear` removes all inline tokens; `Ctrl+U`/Esc clear input + tokens + queue.
-- **Fallback strip.** The `📎 N attached: …  (Ctrl+U clears)` row is now only rendered (and only reserves map rows in the pixel map) for queued images that are not represented by an inline `[Pasted image]` token in the input — e.g. a hand-deleted token or a direct state fixture.
+- **Fallback strip.** The `📎 N attached: …  (Ctrl+U clears)` row is now only rendered (and only paid for out of the body budget) for queued images that are not represented by an inline `[Pasted image]` token in the input — e.g. a hand-deleted token or a direct state fixture.
 - **Pure helpers** live in `src/paste.ts`: `shouldCompressPastedText`, `pastedTextLineCount`, `formatPastedTextToken`, `sanitizePastedBlock`, `expandPastedTexts`, `countPastedImageTokens`, `stripPastedImageTokens`, `removeNthPastedImageToken`.
 - **No startup placeholder bar:** new sessions no longer log the `Session ready in <cwd>. Talk to TO; TO delegates to layer 1 agents.` info entry — the transcript starts clean.
 
@@ -458,13 +459,51 @@ While an interactive INCEPTION TUI is running on Windows, the machine will not i
 
 **`/model`** stays the CLI-style shortcut: bare `/model` prints the active model + provider model list in the banner and syncs the prompt-bar badge; `/model <id>` and `/model auto` switch directly and sync the badge. The CLI `inception model` command is unchanged.
 
+### Themes
+
+The TUI is painted from a **theme registry** (`src/theme.ts`): a theme is a flat bag of 256-colour (xterm) palette indices, one per **render role** — the renderer picks a role, never a raw number, so a `/theme` switch is a pure data swap with no render code change. The roles are `brand`, `accent`, `accentSoft`, `text`, `textDim`, `muted`, `faint`, `rule`, `user`, `assistant`, `messageIn`, `messageOut`, `ok`, `warn`, `error`, `info`, `selectionBg`, `selectionFg` and a six-entry `layer` ramp (L0…L5+). Nothing in the module does I/O, reads the environment or depends on another module: every theme is a literal, so `getTheme()` is deterministic and side-effect free.
+
+Seven themes ship, in `/theme` display order:
+
+| Theme id | Name | Look |
+| --- | --- | --- |
+| `midnight` | Midnight | the classic slate-blue look — **the default** |
+| `sunset` | Sunset | warm dusk oranges and pinks |
+| `forest` | Forest | deep greens and moss |
+| `violet` | Violet | purple twilight |
+| `amber` | Amber | amber CRT glow on black |
+| `daylight` | Daylight | high contrast for bright terminals |
+| `mono` | Mono | greyscale, no colour |
+
+- **The default is unchanged.** `DEFAULT_THEME_ID` is `midnight`, which mirrors the legacy hard-coded palette in `src/render.ts` one-for-one — so a user who never runs `/theme` sees the identical frame (a default-theme frame and a `theme: "midnight"` frame are byte-identical). The **one** deliberate deviation: `user` is 215 (warm peach) instead of the legacy 111, because 111 and `assistant` 110 were both bold slate blue and the user could not tell their own message from TO's.
+- **`user` vs `assistant` are always distinguishable** — in every theme they differ in hue family, or (for the achromatic `mono` theme) by a large lightness gap. "Different palette index" is not enough: 111 and 110 are different indices and one perceptual colour.
+- **Ids are forgiving.** Lookups are case-insensitive after trimming (`" Midnight "` == `midnight`). Unknown, empty, `null`, `undefined` and non-string input all fall back to `midnight`; no function in the module ever throws.
+- **Immutable.** Every theme, its `roles` bag and its `layer` ramp are deep frozen, as is the `THEMES` array. `getTheme()` returns the registry's own frozen object (no per-call copies), so a caller cannot corrupt the registry through it; `themeIds()` returns a fresh array on every call.
+- **Reading a theme in the renderer:** `stateTheme(state)` resolves `state.theme` through `resolveThemeId`/`getTheme` (absent or unknown ⇒ `midnight`), `stateRoles(state)` is just the role bag, and `isDefaultTheme(state)` is true for the legacy look. `renderFrame` resolves the active theme once per call and restores the previous bag in a `finally`, so a throw cannot leak a palette into the next frame.
+- **Banner bands stay legible.** The error / info / disconnected band ink clears a 3.0:1 contrast ratio against its band in all seven themes (asserted per theme in `test/render-theme.test.ts`). The **working border animation is the one thing that is not themed**: its trail colours are a fixed de-saturated blue ramp in every theme, deliberately not the `layer` ramp (those are agent-identity colours, and reusing them would read as "this border cell is agent L3").
+
+**`/theme` — switching.** With no argument it opens the **theme picker dialog** (title `Select theme`): one row per theme in registry order with the live one marked `●`, the description as the row hint, filter-as-you-type (whitespace-separated terms must all match the id, name or description — `dark`, `night`, `cy` all narrow sensibly), `↑↓` move, `Enter` apply, `Esc` close without changing anything, `Ctrl+U` clears the filter. The active theme starts highlighted, so `Enter` on an untouched dialog is a no-op re-selection. While the dialog is open it owns the keyboard: the composer, agent cycling, caret movement and scrolling are inert, and any stale banner is cleared.
+
+`/theme <id>` is the non-interactive form: it applies and persists immediately. An unknown id changes nothing and shows the error banner `unknown theme "<id>" · try: midnight sunset forest violet amber daylight mono`.
+
+**Persistence.** The choice is a client-side preference, not session data: it is saved to `config.json` as the `theme` key and re-read at TUI boot (`seedThemeFromConfig`). A missing, corrupt or unknown persisted value falls back to `midnight` (the default is never "no theme"), and a failed save still applies the theme in-session with the banner `theme <id> applied but not saved: <error>`. Re-attaching to a session keeps the current client's theme.
+
+### The working border
+
+While work is in flight, **two bright square blocks travel the frame's outer border**, each dragging a long decaying trail behind it — `src/borderfx.ts`, wired in one call at the end of `renderFrame`.
+
+- **When it runs.** Only while the agent system is busy: at least one agent is `running` or `queued`, or a streaming reply has pending content. Idle, error and cancelled frames are returned **byte-identical** to the plain render.
+- **What it looks like.** Two heads, 8 lit cells each (the head plus a 7-cell tail), advancing 2 cells per 100 ms tick — 20 cells/second. The head glyph is `█`, then `▓`, `▒`, `░`, and the tail keeps fading through its colour after the glyph ramp clamps (levels 4–7 reuse `░`). The trail colour is a fixed de-saturated blue ramp (`39 → 19`, brightest at the head) in **every** theme.
+- **It never eats the frame's geometry.** Only straight rails (`─`, `│`) and the overlay's own trail glyphs are eligible; corners (`╭ ╮ ╰ ╯`) and junctions (`├ ┤ ┬ ┴`) are excluded on purpose, so the silhouette and the pane-divider joints stay intact, and labels sitting on the border (footer hints, dialog titles) are skipped rather than corrupted. Frames smaller than 4×4 are left alone.
+- **It is pure.** No clock, no randomness, no timers, no I/O: the whole animation is a function of one integer, `state.tick`, so the same `(lines, width, options)` always renders the same bytes. The overlay is ANSI-aware — a "column" is a display column, not a string index — every original escape sequence is re-emitted intact, and no row's display width ever changes.
+
 ### Key bindings
 
 | Key | Action |
 | --- | --- |
 | `Enter` | send to TO (or run a slash command); the pane jumps to TO and scrolls to bottom |
-| `Tab` / `Shift-Tab` | complete the selected command when the palette is open; otherwise switch the selected agent (tree order) |
-| `Up` / `Down` | move the command-palette selection when it is open; otherwise scroll the conversation transcript (3 lines per press) |
+| `Tab` / `Shift-Tab` | complete the selected command when the palette is open; otherwise switch the selected agent (tree order); inert while a picker dialog is open |
+| `Up` / `Down` | move the selection in the open dialog (model picker, theme picker, session picker) or the command palette; otherwise scroll the conversation transcript (3 lines per press) |
 | `PgUp` / `PgDn` | scroll the conversation transcript |
 | `Left` / `Right` | move the prompt caret one codepoint within the text being typed |
 | `Home` / `End` | jump the prompt caret to the start / end of the input |
@@ -472,82 +511,56 @@ While an interactive INCEPTION TUI is running on Windows, the machine will not i
 | `Backspace` | delete the character before the caret |
 | `Ctrl+T` | collapse/expand thinking and tool-call/tool-result detail to single compact lines; in collapsed mode a run of 1+ consecutive tool calls folds into one counted line (`⚙ N tool calls · shell ×4 · read ×2`, plus `· M failed`) |
 | `Ctrl+G` | start voice dictation (on by default on Windows; disable with `INCEPTION_DICTATION=off`) |
-| `Ctrl+A` | toggle the full-screen agent map (the map takes the whole body; the conversation pane, the divider and the round-table feed are hidden while it is on) |
+| `Ctrl+A` | toggle the full-screen agent map (the map takes the whole body — the conversation pane, the divider and the round-table feed are hidden while it is on — and it shows the **whole** family tree, idle / cancelled / dismissed agents included, instead of the split pane's live-work view) |
 | `Ctrl+N` | cycle to the next session tab (forward-only, and a no-op with fewer than two tabs) |
-| `Esc` | cancel dictation if it is listening (dictation only); otherwise close the session picker if it is open; otherwise clear the input and the command palette; otherwise a second `Esc` within 600 ms interrupts TO's current run (`Esc Esc`) |
-| `Ctrl+U` | clear input (also drops the slash palette and any queued image attachments) |
+| `Esc` | cancel dictation if it is listening (dictation only); otherwise close the open dialog — the model picker, then the theme picker, then the session picker (closing a picker never interrupts, and `Esc` on the theme picker changes nothing); otherwise clear the input and the command palette; otherwise a second `Esc` within 600 ms interrupts TO's current run (`Esc Esc`) |
+| `Ctrl+U` | clear input (also drops the slash palette and any queued image attachments); while the model or theme picker is open it clears that dialog's search filter instead |
 | `Ctrl+V` | paste an image from the clipboard (attaches it like `/image`; if the clipboard holds text instead, that text is typed into the prompt at the caret) |
 | `Ctrl+L` | force redraw |
 | `Ctrl+C` | detach/exit (agents keep running) |
 
-Bracketed paste is supported, and a paste that is exactly one existing image path is attached instead of typed (see [Image attachments](#image-attachments-in-chat)); pasted text lands at the prompt caret. The TUI redraws the text frame at ~10 fps (`TICK_MS` 100 ms) and every animation is a pure function of `state.tick`. The main pane is deliberately calm: the streaming cursor `▍` is steady (no blink, no tick colour), the `◆` section marks are static, `● connected` / `○ offline`, the slots counter, queued/error status colours and the unread-inbox badge are steady, the empty-transcript splash face is steady, and round-table rows (including the newest) do not shimmer; the row-wire `●` still advances cell by cell with a steady colour. The map is the animated surface: non-selected face/hub labels carry a gentle brightness shimmer, deepest-layer orbit dots blink (3 ticks on / 3 off, per-agent phase) and pulse between `o` and `•` in their bright half, a link's `●` pulses while a brightness wave travels along the dotted path, and the pixel map adds an expanding pulse ring around the selected node. The header cat face walks `LOGO_PINK` and the running status spinner cycles every tick. Resize is handled cleanly.
+Bracketed paste is supported, and a paste that is exactly one existing image path is attached instead of typed (see [Image attachments](#image-attachments-in-chat)); pasted text lands at the prompt caret. The TUI redraws the text frame at ~10 fps (`TICK_MS` 100 ms) and every animation is a pure function of `state.tick`. The main pane is deliberately calm: the streaming cursor `▍` is steady (no blink, no tick colour), the `◆` section marks are static, `● connected` / `○ offline`, the slots counter, queued/error status colours and the unread-inbox badge are steady, the empty-transcript splash face is steady, and round-table rows (including the newest) do not shimmer. The agent-map tree is steady too: the `├─ `/`└─ ` connectors, the `[L<n>]` layer chips, the `⇄ <peer>` link markers and the selected-row highlight never flicker, and there is no canvas, orbit dot, travelling dot or pulse ring to animate. What still ticks is small: the header cat face walks `LOGO_PINK`, the running status spinner glyph cycles every tick, and — only while work is in flight — two bright squares with decaying trails travel the frame's outer border (`src/borderfx.ts`, see [The working border](#the-working-border)). Resize is handled cleanly.
 
-### Terminal graphics (pixel agent map)
+### Terminal graphics (sixel / kitty / iTerm2)
 
-On a terminal that can display images, the right-hand **agent map** is painted at pixel
-resolution instead of in characters: the same picture (TO's robot face at the centre, the
-ring of faces, the spokes, the blinking orbit dots, the dotted link paths with their
-travelling packet, and an expanding pulse ring around the selected node) is rasterised
-and drawn over the map pane as a **sixel**, **kitty
-graphics** or **iTerm2 inline image**. The text frame is still written underneath — text
-written over an image erases its pixels, so the overlay is emitted last, inside the same
-synchronised-output write. The image is **encoded at most once per 250 ms**
-(`OVERLAY_MIN_REFRESH_MS`, ~4 fps) and the previous payload is re-sent unchanged in
-between, while the text frame keeps its 100 ms tick; so the picture may lag the text by up
-to ~250 ms, by design.
+`src/graphics.ts` is a pure terminal-graphics library: capability detection (DA1, `CSI 16t`
+cell size, kitty APC replies), the **sixel**, **kitty** and **iTerm2** image encoders, an
+anti-aliased ARGB rasteriser and a 256-colour quantiser. It has no `node:fs`, no
+`process.stdout`, no clock and no RNG — the environment is always passed in as an explicit
+parameter, so every decision is deterministic.
 
-Nothing needs configuring when your terminal advertises the capability: at startup, before
-the alternate screen is entered, the TUI sends one capability probe (DA1 plus a cell-size
-query) and waits at most **120 ms** for the reply. A silent terminal costs that 120 ms once
-and nothing else; a piped or redirected run (stdin or stdout not a TTY) skips the probe
-entirely and writes no query bytes, so its output carries no escape garbage.
+The TUI still runs the startup **capability probe** (DA1 plus a cell-size query, bounded by
+`GRAPHICS_PROBE_TIMEOUT_MS` 120 ms, before the alternate screen is entered; a non-TTY skips
+it and writes no query bytes) and honours the `graphics` config key / `INCEPTION_GRAPHICS`
+tri-state (precedence env > config > auto). The protocol
+choice is: kitty on `KITTY_WINDOW_ID` / `TERM=xterm-kitty` / `TERM_PROGRAM` `kitty` or
+`ghostty`; sixel on DA1 attribute 4, a Windows Terminal hint, or a `TERM` hint when DA1
+never answered; iTerm2 on `TERM_PROGRAM=iTerm.app` / `LC_TERMINAL=iTerm2`; `alacritty`,
+`Apple_Terminal`, `vscode` and `mintty` are vetoed.
 
 | Setting | Effect |
 | --- | --- |
 | `graphics` in `config.json` = `"auto"` | (default when the key is absent) believe the startup probe |
-| `graphics` = `"force"` | draw even if the terminal did not advertise sixel |
-| `graphics` = `"off"` | never draw — the text map only |
+| `graphics` = `"force"` | report a protocol even if the terminal did not advertise sixel |
+| `graphics` = `"off"` | never report one |
 | `INCEPTION_GRAPHICS=0` / `off` / `no` / `none` / `false` | same as `"off"`, from the environment |
 | `INCEPTION_GRAPHICS=1` / `on` / `yes` / `true` / `force` | same as `"force"`, from the environment |
 
 `"off"`/`"on"`/`"yes"`/`"no"`/`"true"`/`"false"`/`"0"`/`"1"` are accepted as strings too,
 and the JSON booleans `true`/`false` mean `"force"`/`"off"`; anything unrecognised is
 `"auto"`. **Precedence is env > config > auto**: `INCEPTION_GRAPHICS` wins over the config
-key, and the config key wins over the probe — so `graphics: false` does not beat
-`INCEPTION_GRAPHICS=1`, and `INCEPTION_GRAPHICS=0` turns graphics off even when the file
-says `graphics: "force"`.
+key, and the config key wins over the probe. Today the resolved mode and the detected
+protocol are diagnostics only — nothing is drawn from them.
 
-Which protocol is used comes from what the terminal advertises:
-
-- **kitty** — `KITTY_WINDOW_ID`, `TERM=xterm-kitty`, or `TERM_PROGRAM` `kitty` / `ghostty`;
-- **sixel** — DA1 attribute 4, or a Windows Terminal environment hint (`WT_SESSION`, or
-  `TERM_PROGRAM` `windows terminal` / `windows_terminal` / `windowsterminal`), or a
-  `TERM` hint *only* when the DA1 probe got no reply at all;
-- **iTerm2** — `TERM_PROGRAM=iTerm.app` or `LC_TERMINAL=iTerm2`;
-- **nothing** otherwise. `alacritty`, `Apple_Terminal`, `vscode` and `mintty` are
-  explicitly vetoed (they export `TERM=xterm-256color` but cannot draw sixel).
-
-When there is nothing to draw — graphics off, the probe found no protocol, or the map
-itself has fallen back to the row view (a map pane narrower than 30 columns or shorter
-than 10 rows, no visible agents, more faces than the ring can seat) — the overlay is the
-empty string and the frame is **byte-identical** to the plain text TUI. The same holds
-when the pane would be too expensive to rasterise: the overlay declines past **15 000**
-pane cells or a **3 000 000**-pixel canvas, and the cell size from the probe is clamped
-to 4–64 px (10 × 20 px is used when the cell-size query never answered). Colours are
-snapped to a fixed 16-entry palette (cool greys, one accent, one hue per layer) so a
-frame stays cheap to encode.
-
-**Cost and confidence.** Encoding the overlay is the most expensive thing a frame does
-(up to ~270 ms on a big session), so it is throttled to at most one encode per 250 ms
-rather than one per tick — about **3× fewer encodes**. Measured overlay-encode CPU in a
-1.2 s window at 160x45: idle 109 ms → 46 ms, animated 468 ms → 235 ms; encodes per 1.2 s:
-14 → 4 idle, 11 → 4 animated. There is **no change in bytes written** — the frame is still
-written on every tick, because the tick-driven animations change the body; the win is CPU
-in the encoder. It is batched into the same synchronised write as the text frame, so a
-slow encode never tears the frame. The three encoders are covered by unit tests
-(byte-level, no terminal needed) but the feature has **not been verified on real terminals
-across the matrix** — treat it as new, and set `graphics: "off"` (or
-`INCEPTION_GRAPHICS=0`) if your terminal shows stray escape output.
+**No pixel map is drawn.** The graphical agent-map stack (`src/mapgfx.ts`, the radial canvas
+with robot faces and orbit dots) was deleted on purpose: the AGENT MAP pane and the
+full-screen map are the plain-CLI family tree from `src/mapview.ts`, drawn with text cells
+only. The overlay plumbing that remains in `src/tui.ts` (`setMapOverlayRenderer`,
+`graphicsOverlayFor`, `OVERLAY_MIN_REFRESH_MS` 250 ms) is inert — with no renderer installed
+the overlay string is always empty, so the frame is byte-identical to the text TUI on every
+terminal, including one that can display images. The encoders and rasteriser are library
+code with unit tests, not a live surface: `test/graphics.test.ts` covers them byte-level and
+nothing has been verified on real terminals across the sixel / kitty / iTerm2 matrix.
 
 ---
 
@@ -590,10 +603,12 @@ bun run typecheck      # tsc --noEmit
 bun src/daemon.ts      # run the daemon in the foreground for debugging
 ```
 
-The terminal-graphics feature has three test files of its own: `test/graphics.test.ts`
-(77 tests — encoders, detection, rasteriser, quantiser), `test/mapgfx.test.ts` (35 —
-geometry, gates, determinism) and `test/graphics-wire.test.ts` (21 — precedence, probe,
-per-frame overlay); 133 in total.
+The terminal-graphics library has two test files of its own: `test/graphics.test.ts`
+(77 tests — encoders, detection, rasteriser, quantiser) and `test/graphics-wire.test.ts`
+(21 — precedence, probe, per-frame overlay); 98 in total. The family-tree map has its own
+guard: `test/family-tree.test.ts` (31 tests) pins the connectors, the `⇄ <peer>` link
+marker and the fact that no canvas glyph (robot face, ring, orbit dot, `══●══` wire) can
+come back.
 
 Tests use temporary `INCEPTION_HOME` directories so they never touch your real sessions or config. `bun run start` is an alias for `bun src/cli.ts`; `bun run daemon` runs `src/daemon.ts`.
 

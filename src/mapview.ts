@@ -34,12 +34,19 @@
  *     (every agent is drawn at most once) and any agent left unreachable by the
  *     first walk is attached under the root in the same way.
  *
- * HIDDEN AGENTS — the map shows LIVE WORK only: TO (the resolved root, always,
- * whatever its status), every agent that is running / queued / error, and the
- * SELECTED agent even while idle (the user is reading its transcript). Hidden:
- * idle agents (finished, nothing happening) and cancelled / dismissed agents —
- * a dismissed agent stays in the session snapshot, so it has to be filtered out
- * here or it would keep a row forever. Cancelled wins over selected.
+ * HIDDEN AGENTS — by default the map shows LIVE WORK only: TO (the resolved
+ * root, always, whatever its status), every agent that is running / queued /
+ * error, and the SELECTED agent even while idle (the user is reading its
+ * transcript). Hidden: idle agents (finished, nothing happening) and cancelled /
+ * dismissed agents — a dismissed agent stays in the session snapshot, so it has
+ * to be filtered out here or it would keep a row forever. Cancelled wins over
+ * selected.
+ *
+ * `includeAll: true` (the FULL-SCREEN map) bypasses that filter completely:
+ * every agent passed in gets a row — idle, cancelled and dismissed included —
+ * so the whole hierarchy is visible and nothing has to be re-parented onto the
+ * root. The default (false / undefined) is the compact live-only view the split
+ * pane draws.
  *
  * LINKS — who is talking to whom stays visible: each visible link (both
  * endpoints on the map) appends a `⇄ <peer>` marker to its SENDER's row. A link
@@ -109,6 +116,15 @@ export interface MapOptions {
 	selectedAgentId: string;
 	rootAgentId: string;
 	showTask?: boolean;
+	/**
+	 * Draw the WHOLE family, not just the live work (the full-screen map).
+	 *
+	 * When true the live-work status filter is bypassed entirely: every agent
+	 * passed in gets a row — `idle`, `cancelled` and dismissed agents included —
+	 * and no link is dropped for status reasons. Default (false / undefined) is
+	 * the compact live-only view the split pane draws, byte-identical to before.
+	 */
+	includeAll?: boolean;
 	links: MapLinkLike[];
 	agents: AgentDef[];
 }
@@ -200,8 +216,13 @@ const LIVE_STATUSES: readonly AgentStatus[] = ["running", "queued", "error"];
  *  - EXCEPT the currently selected agent, which stays visible even when idle —
  *    the user is reading its transcript, so it must not vanish from the map.
  *    Cancelled still wins: a selected but cancelled agent stays hidden.
+ *
+ * `includeAll` (the FULL-SCREEN map) bypasses the filter COMPLETELY: every agent
+ * passed in is returned, in the order it was given, whatever its status. The
+ * whole hierarchy is on screen, so nothing is hidden and nothing is re-parented.
  */
-function visibleAgents(agents: AgentDef[], toId: string, selectedId: string): AgentDef[] {
+function visibleAgents(agents: AgentDef[], toId: string, selectedId: string, includeAll = false): AgentDef[] {
+	if (includeAll) return agents.slice();
 	const selected = typeof selectedId === "string" ? selectedId : "";
 	const out: AgentDef[] = [];
 	for (const a of agents) {
@@ -342,6 +363,12 @@ export interface TreePlan {
  * self-parent, or a cycle that never reaches the root — is attached under the
  * root (real children first, then the orphans, in agent order). Every agent is
  * visited at most once, so a cycle cannot spin or duplicate a row.
+ *
+ * With `opts.includeAll === true` (the FULL-SCREEN map) the live-work status
+ * filter is skipped — every agent gets a row — so the orphan path is only left
+ * for genuinely parentless / cyclic / unknown-parent agents. The rules above
+ * (orphan attaches to root, no cycles, each agent drawn at most once) are
+ * unchanged.
  */
 export function planFamilyTree(opts: MapOptions): TreePlan[] {
 	const o = (opts ?? ({} as MapOptions)) as MapOptions;
@@ -355,7 +382,10 @@ export function planFamilyTree(opts: MapOptions): TreePlan[] {
 	const toId = String(root.id ?? "");
 
 	const selectedId = typeof o.selectedAgentId === "string" ? o.selectedAgentId : "";
-	const agents = visibleAgents(parsed, toId, selectedId);
+	// `includeAll` (the full-screen map) skips the live-work filter: every agent
+	// gets a row, so the whole hierarchy is drawn.
+	const includeAll = o.includeAll === true;
+	const agents = visibleAgents(parsed, toId, selectedId, includeAll);
 	if (agents.length === 0) return [];
 
 	const shown = new Set(agents.map((a) => String(a.id ?? "")).filter((id) => id !== ""));
@@ -460,6 +490,12 @@ export function planFamilyTree(opts: MapOptions): TreePlan[] {
  *
  * Every row's plain text is <= `width` columns and the row count is <= `height`.
  * Pure and deterministic: the same `MapOptions` always yields the same rows.
+ *
+ * `opts.includeAll` is threaded straight into `planFamilyTree` (and so into the
+ * `visibleAgents` filter): true draws the whole family — idle, cancelled and
+ * dismissed agents included — and false / undefined keeps the compact live-only
+ * view. The `… N more agents` overflow row reports the real number of agents
+ * that did not fit, whichever mode is in use.
  */
 export function renderFamilyTree(opts: MapOptions): MapRow[] {
 	const o = (opts ?? ({} as MapOptions)) as MapOptions;

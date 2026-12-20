@@ -1410,6 +1410,313 @@ describe("full-screen agent map", () => {
 		expect(plainText(withAtt)).toContain("📎 1 attached: a.png  (Ctrl+U clears)");
 		expect(plainText(withAtt)).not.toContain("ROUND TABLE");
 	});
+
+	// -----------------------------------------------------------------------
+	// Ctrl+A shows the WHOLE family, not just the live work.
+	//
+	// The split pane stays a compact "live work only" view (idle/cancelled
+	// agents are filtered out, and so are links that touch them). Full screen
+	// must draw every agent the session knows about — otherwise the mode the
+	// user expands the map to read the hierarchy is missing half the tree.
+	// -----------------------------------------------------------------------
+
+	/** One link to the cancelled `a7` so the full-screen link count differs too. */
+	const relayLink: LinkState = {
+		key: "a0|a7",
+		aId: "a0",
+		bId: "a7",
+		aName: "TO",
+		bName: "Relay",
+		aLayer: 0,
+		bLayer: 1,
+		lastFrom: "a",
+		lastTs: T0,
+		count: 1,
+		preview: "relay status to TO",
+	};
+	/** STATE plus a link whose far end (`a7` Relay) is cancelled. */
+	const withRelay = () => mkState({ links: { ...STATE.links, "a0|a7": relayLink } });
+
+	/** Rows in the full-screen map body: everything between the header and the rule. */
+	function fsMapRows(frame: string): string[] {
+		const rows = plainLines(frame);
+		const start = rows.findIndex((r) => r.includes("◆ AGENT MAP"));
+		const rule = rows.findIndex((r, i) => i > start && /^├─+┤$/.test(r));
+		expect(start).toBeGreaterThanOrEqual(0);
+		expect(rule).toBeGreaterThan(start);
+		return rows.slice(start + 1, rule);
+	}
+
+	/** `… N more agents` overflow rows in the map body, as numbers. */
+	function overflowCounts(frame: string): number[] {
+		return fsMapRows(frame)
+			.map((r) => /… (\d+) more agents?/.exec(r))
+			.filter((m): m is RegExpExecArray => m !== null)
+			.map((m) => Number(m[1]));
+	}
+
+	/** `[Lx] Name` rows actually drawn (the overflow row is not one of them). */
+	function drawnAgentRows(frame: string): string[] {
+		return fsMapRows(frame).filter((r) => /\[L\d+\] /.test(r));
+	}
+
+	/** The header's `N agents · M links` right-hand label, if it fits the width. */
+	function mapCountLabel(frame: string): string | undefined {
+		const row = plainLines(frame).find((r) => r.includes("◆ AGENT MAP"));
+		const m = /(\d+) agents? · (\d+) links?/.exec(row ?? "");
+		return m ? m[0] : undefined;
+	}
+
+	test("full screen draws idle and cancelled agents too; the split pane hides them", () => {
+		const full = renderFrame(fsState(), 120, 30);
+		assertDims(full, 120, 30);
+		const rows = fsMapRows(full);
+		const body = rows.join("\n");
+		// every one of the 8 agents in STATE gets its own row, idle/cancelled included
+		expect(drawnAgentRows(full)).toHaveLength(8);
+		expect(body).toContain("[L0] TO");
+		expect(body).toContain("[L1] Scout");
+		expect(body).toContain("[L2] Scribe");
+		expect(body).toContain("[L3] Fixer");
+		expect(body).toContain("[L4] Renée"); // idle
+		expect(body).toContain("[L5] Deep");
+		expect(body).toContain("[L2] Verifier");
+		expect(body).toContain("[L1] Relay"); // cancelled
+		expect(body).toContain("⊘ cancelled");
+		expect(body).toContain("○ idle");
+		// …while the split pane's right-pane map shows only the live work: the
+		// idle Renée and the cancelled Relay are absent from it
+		const splitMap = mapPane(renderFrame(STATE, 120, 30), 120);
+		expect(splitMap).not.toContain("Renée");
+		expect(splitMap).not.toContain("Relay");
+		expect(mapAgentCount(renderFrame(STATE, 120, 30), 120)).toBe(6);
+		// and the split frame as a whole never leaks a cancelled row
+		expect(plainText(renderFrame(STATE, 120, 30))).not.toContain("Relay  ⊘ cancelled");
+	});
+
+	test("the full-screen hierarchy keeps its 4+ level connectors", () => {
+		const body = fsMapRows(renderFrame(fsState(), 120, 30)).join("\n");
+		// TO -> Scout -> Scribe -> Fixer -> Renée -> Deep (5 levels deep) and the
+		// Verifier branch, all drawn with their true depth, not flattened.
+		expect(body).toContain("▸ [L0] TO");
+		expect(body).toContain("├─ [L1] Scout");
+		expect(body).toContain("│  ├─ [L2] Scribe");
+		expect(body).toContain("│  │  └─ [L3] Fixer");
+		expect(body).toContain("│  │     └─ [L4] Renée");
+		expect(body).toContain("│  │        └─ [L5] Deep");
+		expect(body).toContain("│  └─ [L2] Verifier");
+		expect(body).toContain("└─ [L1] Relay");
+		// the deepest row is indented further than any 2-level tree could be
+		const rows = fsMapRows(renderFrame(fsState(), 120, 30));
+		const deepRow = rows.find((r) => r.includes("[L5] Deep"))!;
+		const rootRow = rows.find((r) => r.includes("[L0] TO"))!;
+		expect(deepRow.indexOf("[L5]")).toBeGreaterThan(rootRow.indexOf("[L0]") + 10);
+	});
+
+	test("the header counts describe what is drawn: totals in full screen, live work in split", () => {
+		const full = renderFrame(fsState(), 120, 30);
+		expect(mapCountLabel(full)).toBe("8 agents · 2 links"); // 8 agents, 2 links
+		const split = renderFrame(STATE, 120, 30);
+		expect(mapCountLabel(split)).toBe("6 agents · 2 links"); // idle/cancelled filtered
+		// the numbers really do differ between the two modes
+		expect(mapCountLabel(full)).not.toBe(mapCountLabel(split));
+	});
+
+	test("a link to a cancelled agent survives in full screen and is dropped in split", () => {
+		const st = withRelay();
+		const full = renderFrame(fsState(st as unknown as Partial<ClientState>), 120, 30);
+		assertDims(full, 120, 30);
+		// 8 agents and 3 links, including the one pointing at the cancelled Relay
+		expect(mapCountLabel(full)).toBe("8 agents · 3 links");
+		const toRow = fsMapRows(full).find((r) => r.includes("[L0] TO"))!;
+		expect(toRow).toContain("⇄ Scout, Relay");
+		// the split pane drops the dangling link (and its endpoint)
+		const split = renderFrame(st, 120, 30);
+		expect(mapCountLabel(split)).toBe("6 agents · 2 links");
+		const splitTo = mapPane(split, 120).split("\n").find((r) => r.includes("[L0] TO"))!;
+		expect(splitTo).toContain("⇄ Scout");
+		expect(splitTo).not.toContain("Relay");
+	});
+
+	test("full screen is deterministic and never mutates the state it renders", () => {
+		const st = withRelay();
+		const before = JSON.stringify(st);
+		const a = renderFrame(fsState(st as unknown as Partial<ClientState>), 120, 30);
+		const b = renderFrame(fsState(st as unknown as Partial<ClientState>), 120, 30);
+		expect(a).toBe(b);
+		expect(JSON.stringify(st)).toBe(before);
+	});
+
+	test("an 87-agent family in full screen keeps the frame exact and sums to the total", () => {
+		// SHAPE mirroring a real long-running session (98 agents, 7 levels, ~2/3
+		// cancelled) but deterministic: 87 agents over 7 layers, one deep spine
+		// running to L6 plus wide fan-out at each level.
+		const family: Record<string, AgentSnapshot> = {};
+		for (let layer = 0; layer <= 6; layer++) {
+			family["s" + layer] = mkAgent({
+				id: "s" + layer,
+				name: layer === 0 ? "TO" : "Spine" + layer,
+				layer,
+				parentId: layer === 0 ? null : "s" + (layer - 1),
+				status: layer === 0 ? "running" : layer === 6 ? "cancelled" : "idle",
+				task: "spine task at layer " + layer,
+				createdAt: layer + 1,
+			});
+		}
+		const statuses: AgentSnapshot["status"][] = ["running", "idle", "cancelled", "queued", "error"];
+		let n = 0;
+		for (let layer = 1; layer <= 5; layer++) {
+			for (let k = 0; k < 16; k++) {
+				const id = "w" + n;
+				family[id] = mkAgent({
+					id,
+					name: "Wide" + n,
+					layer,
+					parentId: "s" + (layer - 1),
+					status: statuses[n % statuses.length]!,
+					task: "wide task " + n,
+					createdAt: 100 + n,
+				});
+				n++;
+			}
+		}
+		const TOTAL = Object.keys(family).length;
+		expect(TOTAL).toBe(87);
+		const bigLinks: Record<string, LinkState> = {
+			"s0|s1": { ...STATE.links["a0|a1"]!, key: "s0|s1", aId: "s0", bId: "s1", aName: "TO", bName: "Spine1" },
+			"s5|s6": { ...STATE.links["a0|a1"]!, key: "s5|s6", aId: "s5", bId: "s6", aName: "Spine5", bName: "Spine6" },
+		};
+		const big = (over: Partial<ClientState> = {}) =>
+			fsState({
+				agents: family,
+				links: bigLinks,
+				selectedAgentId: "s0",
+				session: { ...STATE.session, rootAgentId: "s0" },
+				...over,
+			} as unknown as Partial<ClientState>);
+
+		for (const [w, h] of [
+			[120, 40],
+			[80, 24],
+			[60, 15],
+			[40, 10],
+			[200, 50],
+		] as const) {
+			const frame = renderFrame(big(), w, h);
+			assertDims(frame, w, h); // exactly h lines of w columns
+			const rows = fsMapRows(frame);
+			const drawn = drawnAgentRows(frame);
+			const over = overflowCounts(frame);
+			// the map body never overflows its band
+			expect(rows.length).toBeLessThanOrEqual(h);
+			expect(drawn.length).toBeLessThanOrEqual(rows.length);
+			// exactly one overflow row, and the arithmetic closes on the total
+			expect(over).toHaveLength(1);
+			expect(over[0]!).toBeGreaterThan(0);
+			expect(drawn.length + over[0]!).toBe(TOTAL);
+			// no row is wider than the frame
+			for (const r of rows) expect(plainWidth(r)).toBeLessThanOrEqual(w);
+		}
+
+		// 120x40 draws 34 agents and says `… 53 more agents`
+		const frame = renderFrame(big(), 120, 40);
+		expect(drawnAgentRows(frame)).toHaveLength(34);
+		expect(overflowCounts(frame)).toEqual([53]);
+		expect(plainText(frame)).toContain("… 53 more agents");
+	});
+
+	test("a deep off-screen selection slides the window and still sums to the total", () => {
+		// Same 87-agent family; select the L6 spine node (cancelled, deep) and a
+		// late L5 wide node — both are far past the first screen of rows.
+		const family: Record<string, AgentSnapshot> = {};
+		for (let layer = 0; layer <= 6; layer++) {
+			family["s" + layer] = mkAgent({
+				id: "s" + layer,
+				name: layer === 0 ? "TO" : "Spine" + layer,
+				layer,
+				parentId: layer === 0 ? null : "s" + (layer - 1),
+				status: layer === 0 ? "running" : layer === 6 ? "cancelled" : "idle",
+				task: "spine task at layer " + layer,
+				createdAt: layer + 1,
+			});
+		}
+		const statuses: AgentSnapshot["status"][] = ["running", "idle", "cancelled", "queued", "error"];
+		let n = 0;
+		for (let layer = 1; layer <= 5; layer++) {
+			for (let k = 0; k < 16; k++) {
+				const id = "w" + n;
+				family[id] = mkAgent({
+					id,
+					name: "Wide" + n,
+					layer,
+					parentId: "s" + (layer - 1),
+					status: statuses[n % statuses.length]!,
+					task: "wide task " + n,
+					createdAt: 100 + n,
+				});
+				n++;
+			}
+		}
+		const TOTAL = Object.keys(family).length;
+
+		for (const sel of ["s6", "w79"]) {
+			for (const [w, h] of [
+				[120, 24],
+				[80, 24],
+			] as const) {
+				const frame = renderFrame(
+					fsState({
+						agents: family,
+						links: {},
+						selectedAgentId: sel,
+						session: { ...STATE.session, rootAgentId: "s0" },
+					} as unknown as Partial<ClientState>),
+					w,
+					h,
+				);
+				assertDims(frame, w, h);
+				const rows = fsMapRows(frame);
+				const drawn = drawnAgentRows(frame);
+				const over = overflowCounts(frame);
+				// the selected row is on screen, marked with the `▸` caret
+				const selRow = rows.find((r) => r.includes("▸ "));
+				expect(selRow).toBeDefined();
+				expect(selRow!).toContain(family[sel]!.name);
+				expect(selRow!).toContain(`[L${family[sel]!.layer}]`);
+				// rows above and below the selection are accounted for by overflow
+				// rows, and the whole family still adds up
+				expect(over.length).toBeGreaterThanOrEqual(1);
+				expect(drawn.length + over.reduce((a, b) => a + b, 0)).toBe(TOTAL);
+				expect(rows.length).toBeLessThanOrEqual(h);
+				for (const r of rows) expect(plainWidth(r)).toBeLessThanOrEqual(w);
+			}
+		}
+	});
+
+	test("a multi-line 9 KB task is flattened and clipped: no control char reaches a row", () => {
+		// Real session tasks contain newlines/tabs/control chars and run to ~9.8 KB.
+		const nasty =
+			"line one\nline two\ttabbed\r\n" +
+			"X".repeat(9800) +
+			"\u0007bell\u001b[31mred\u0000nul";
+		const st = mkState({
+			agents: { ...STATE.agents, a1: { ...STATE.agents.a1!, task: nasty } },
+		});
+		const frame = renderFrame(fsState(st as unknown as Partial<ClientState>), 120, 40);
+		assertDims(frame, 120, 40);
+		const row = plainLines(frame).find((r) => r.includes("[L1] Scout"));
+		expect(row).toBeDefined();
+		// the task is flattened onto one line and clipped with an ellipsis
+		expect(row!).toContain("line one line two tabbed XXXX");
+		expect(row!).toContain("…");
+		// no control character and no escape sequence leaks into the plain row
+		expect(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(row!)).toBe(false);
+		expect(row!).not.toContain("\x1b");
+		// …and the row is still exactly frame-wide
+		expect(plainWidth(row!)).toBe(120);
+		// the frame is still exactly 40 lines: the 9 KB task never wrapped
+		expect(plainLines(frame)).toHaveLength(40);
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -3204,7 +3511,11 @@ describe("OpenCode-style prompt bar", () => {
 
 	test("wrapped input rows are each framed with side borders", () => {
 		const longInput = "A".repeat(200) + "MIDDLE" + "B".repeat(50) + "TAILEND";
-		const f = renderFrame(mkState({ input: longInput }), 60, 15);
+		// mkState() has agents running, so the "working" border animation paints
+		// trail glyphs over the straight rails — including the prompt bar's own
+		// side columns. Un-animate them first (as the sibling tests above do);
+		// this test is about the bar's FRAMING, not about the animation.
+		const f = unmoved(renderFrame(mkState({ input: longInput }), 60, 15));
 		assertDims(f, 60, 15);
 		const rows = plainLines(f);
 		const topIdx = rows.findIndex((r, i) => i > 0 && /^├[─┴]+┤$/.test(r));

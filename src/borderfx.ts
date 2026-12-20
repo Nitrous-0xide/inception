@@ -2,15 +2,19 @@
  * Border FX — the "working" animation for the INCEPTION TUI.
  *
  * While work is in flight, a couple of bright square blocks travel around the
- * frame's outer border perimeter, each dragging a short decaying trail behind
- * it. Everything here is PURE and DETERMINISTIC: the whole animation derives
+ * frame's outer border perimeter, each dragging a long decaying trail behind
+ * it (8 lit cells per square, head included, advancing 2 cells per 100 ms
+ * tick). Everything here is PURE and DETERMINISTIC: the whole animation derives
  * from a single integer `tick` (the TUI bumps `state.tick` every 100 ms), so
  * the same (lines, width, options) always renders the same bytes. No clock, no
  * randomness, no I/O, no timers.
  *
  * Wiring (one line, at the end of `renderFrame`):
  *
- *     return decorateFrameBorder(out, W, { tick: state.tick, active: isWorking(state) });
+ *     return decorateFrameBorder(frame, W, {
+ *         tick: tickOf(state),
+ *         active: isWorkingState(state),
+ *     }).join("\n");
  *
  * The overlay is ANSI-aware: a "column" is a display column, never a string
  * index. Rows are re-emitted with every original escape sequence intact, and
@@ -25,21 +29,30 @@ import { ANSI, charWidth, fg, plainWidth, stripAnsi, strWidth } from "./format";
 // Tunables (exported so the renderer / tests can reference them)
 // ---------------------------------------------------------------------------
 
-/** Cells the leading square advances per tick. 1 cell / 100 ms. */
-export const BORDER_FX_ADVANCE = 1;
+/** Cells the leading square advances per tick. 2 cells / 100 ms = 20 cells/second. */
+export const BORDER_FX_ADVANCE = 2;
 
 /** How many squares travel the perimeter. */
 export const BORDER_FX_COUNT = 2;
 
-/** Cells lit per square, including the head (head + 3 decaying trail cells). */
-export const BORDER_FX_TRAIL = 4;
+/** Cells lit per square, including the head (head + 7 decaying trail cells). */
+export const BORDER_FX_TRAIL = 8;
 
-/** Default trail colour ramp (256-colour codes), brightest (head) first. */
-export const BORDER_FX_COLORS: readonly number[] = [39, 33, 27, 24];
+/**
+ * Default trail colour ramp (256-colour codes), brightest (head) first.
+ * Must be at least {@link BORDER_FX_TRAIL} long so every trail level gets its
+ * own step; a de-saturated blue ramp that darkens monotonically (39 → 19).
+ */
+export const BORDER_FX_COLORS: readonly number[] = [39, 33, 27, 26, 25, 24, 20, 19];
 
 /**
  * Glyph ramp, indexed by trail level: `█` (head) → `▓` → `▒` → `░`.
  * Every glyph is display width 1 (verified against format.ts charWidth).
+ *
+ * The ramp is deliberately shorter than the trail: levels 0..3 render
+ * `█ ▓ ▒ ░` and levels 4..7 clamp to the last entry (`░`), so the tail of the
+ * trail fades through its COLOUR (see {@link BORDER_FX_COLORS}) rather than
+ * through more glyph steps. The clamp is `Math.min(level, GLYPHS.length - 1)`.
  */
 export const BORDER_FX_GLYPHS: readonly string[] = ["█", "▓", "▒", "░"];
 

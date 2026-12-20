@@ -674,7 +674,9 @@ describe("acceptance 4: the border animation runs only while work is in flight",
 		const lit = sigs.filter((s) => s.length > 0).length;
 		expect(lit).toBeGreaterThanOrEqual(1);
 		// … and the pattern CHANGES with the tick (it is an animation, not a static
-		// decoration). Measured: 17 distinct perimeter signatures over 24 ticks.
+		// decoration). Measured on the retuned tunables (advance 2, trail 8):
+		// 24 distinct perimeter signatures over 24 ticks — every tick is lit and
+		// every tick differs from its neighbour.
 		const distinct = new Set(sigs).size;
 		expect(distinct).toBeGreaterThanOrEqual(2);
 		// at least one pair of frames differs byte-for-byte
