@@ -96,8 +96,10 @@
   line-height: 1.7;
 }
 
+/* no opacity trick here: dimming --muted below AA is how it failed at 2.74:1.
+   the credit stays --muted and is separated by weight/position instead. */
 .foot__source {
-  color: color-mix(in srgb, var(--muted) 72%, transparent);
+  color: var(--muted);
 }
 
 @media (max-width: 640px) {

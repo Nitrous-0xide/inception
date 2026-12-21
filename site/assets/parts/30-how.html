@@ -1,0 +1,238 @@
+<section class="how section" id="how" aria-labelledby="how-title" data-how>
+  <div class="wrap">
+    <div class="how__grid">
+      <div class="how__head">
+        <h2 class="how__title" id="how-title">
+          <span class="how__title-line">Work branches out.</span>
+          <span class="how__title-line how__title-line--dim">Results come back.</span>
+        </h2>
+        <p class="lede how__lede">
+          A recursive hierarchy, exactly as it runs: one orchestrator, layer-1 agents that can spawn
+          their own subagents, and every result travelling back the same way.
+        </p>
+      </div>
+
+      <!-- the diagram: connectors + nodes in SVG, layer chips as real text on top -->
+      <figure class="how__figure" aria-hidden="true">
+        <svg
+          class="how__svg"
+          viewBox="0 0 440 424"
+          preserveAspectRatio="xMidYMid meet"
+          role="presentation"
+          focusable="false"
+        >
+          <g class="how__links" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="square">
+            <path class="how-entry how-g1" d="M220 8 V20" />
+            <path class="how-g1" d="M220 40 V92" />
+
+            <g class="how-g2">
+              <path d="M96 92 H344" />
+              <path d="M96 92 V138" />
+              <path d="M220 92 V138" />
+              <path d="M344 92 V138" />
+            </g>
+
+            <g class="how-g2 how-g2--b">
+              <path d="M96 154 V200" />
+              <path d="M60 200 H146" />
+              <path d="M60 200 V258" />
+              <path d="M146 200 V258" />
+              <path d="M344 154 V200" />
+              <path d="M294 200 H380" />
+              <path d="M294 200 V258" />
+              <path d="M380 200 V258" />
+              <path d="M380 274 V364" />
+            </g>
+
+            <g class="how-g3">
+              <path class="how-peer" d="M60 272 C 60 344, 294 344, 294 272" />
+            </g>
+
+            <g class="how-g3">
+              <g class="how-esc">
+                <path d="M380 364 V200 H344 V154" />
+                <path d="M344 138 V92 H220 V40" />
+              </g>
+            </g>
+          </g>
+
+          <g class="how__dots">
+            <g class="how-g1">
+              <rect class="how-dot how-dot--l0" x="215" y="25" width="10" height="10" rx="2" />
+            </g>
+            <g class="how-g2">
+              <rect class="how-dot" x="92" y="142" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="216" y="142" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="340" y="142" width="8" height="8" rx="1.5" />
+            </g>
+            <g class="how-g2 how-g2--b">
+              <rect class="how-dot" x="56" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="142" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="290" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="376" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot how-dot--deep" x="376" y="368" width="8" height="8" rx="1.5" />
+            </g>
+          </g>
+
+          <!-- travelling markers: one set per stage, only the active set animates -->
+          <g class="how__pulses">
+            <rect class="how-pulse how-pulse--s1" x="218" y="46" width="4" height="4" rx="1" style="--d: 38px; --t: 0ms" />
+
+            <rect class="how-pulse how-pulse--s2" x="94" y="96" width="4" height="4" rx="1" style="--d: 36px; --t: 0ms" />
+            <rect class="how-pulse how-pulse--s2" x="218" y="96" width="4" height="4" rx="1" style="--d: 36px; --t: 140ms" />
+            <rect class="how-pulse how-pulse--s2" x="342" y="96" width="4" height="4" rx="1" style="--d: 36px; --t: 280ms" />
+            <rect class="how-pulse how-pulse--s2" x="58" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 620ms" />
+            <rect class="how-pulse how-pulse--s2" x="144" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 760ms" />
+            <rect class="how-pulse how-pulse--s2" x="292" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 900ms" />
+            <rect class="how-pulse how-pulse--s2" x="378" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 1040ms" />
+            <rect class="how-pulse how-pulse--s2" x="378" y="278" width="4" height="4" rx="1" style="--d: 78px; --t: 1320ms" />
+
+            <rect class="how-pulse how-pulse--s3" x="378" y="358" width="4" height="4" rx="1" style="--d: 150px; --t: 0ms" />
+            <rect class="how-pulse how-pulse--ping" x="175" y="324" width="4" height="4" rx="1" style="--t: 0ms" />
+
+            <rect class="how-pulse how-pulse--s4" x="58" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 0ms" />
+            <rect class="how-pulse how-pulse--s4" x="144" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 100ms" />
+            <rect class="how-pulse how-pulse--s4" x="292" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 200ms" />
+            <rect class="how-pulse how-pulse--s4" x="378" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 300ms" />
+            <rect class="how-pulse how-pulse--s4" x="94" y="134" width="4" height="4" rx="1" style="--d: 34px; --t: 560ms" />
+            <rect class="how-pulse how-pulse--s4" x="218" y="134" width="4" height="4" rx="1" style="--d: 34px; --t: 660ms" />
+            <rect class="how-pulse how-pulse--s4" x="342" y="134" width="4" height="4" rx="1" style="--d: 34px; --t: 760ms" />
+            <rect class="how-pulse how-pulse--s4" x="218" y="88" width="4" height="4" rx="1" style="--d: 40px; --t: 1020ms" />
+          </g>
+        </svg>
+
+        <div class="how__labels">
+          <span class="how-node how-g1" style="--x: 50%; --y: 7.0755%">[L0] TO</span>
+          <span class="how-node how-g2" style="--x: 21.8182%; --y: 34.434%">[L1]</span>
+          <span class="how-node how-g2" style="--x: 50%; --y: 34.434%">[L1]</span>
+          <span class="how-node how-g2" style="--x: 78.1818%; --y: 34.434%">[L1]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 13.6364%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 33.1818%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 66.8182%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 86.3636%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 86.3636%; --y: 87.7358%">[L3]</span>
+          <span class="how-node how-node--peer how-g3" style="--x: 40.2273%; --y: 76.8868%">⇄</span>
+        </div>
+      </figure>
+
+      <div class="how__tabs" role="tablist" aria-label="Stages of a run">
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-01"
+          aria-controls="how-panel-01"
+          aria-selected="true"
+          data-stage="1"
+        >
+          <span class="how__tab-num">01</span>
+          <span class="how__tab-name">Orchestrate</span>
+        </button>
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-02"
+          aria-controls="how-panel-02"
+          aria-selected="false"
+          data-stage="2"
+        >
+          <span class="how__tab-num">02</span>
+          <span class="how__tab-name">Delegate</span>
+        </button>
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-03"
+          aria-controls="how-panel-03"
+          aria-selected="false"
+          data-stage="3"
+        >
+          <span class="how__tab-num">03</span>
+          <span class="how__tab-name">Coordinate</span>
+        </button>
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-04"
+          aria-controls="how-panel-04"
+          aria-selected="false"
+          data-stage="4"
+        >
+          <span class="how__tab-num">04</span>
+          <span class="how__tab-name">Converge</span>
+        </button>
+      </div>
+
+      <div class="how__panels">
+        <div
+          class="how__panel is-active"
+          role="tabpanel"
+          id="how-panel-01"
+          aria-labelledby="how-tab-01"
+          data-panel="1"
+        >
+          <h3 class="how__panel-title">01 — Orchestrate</h3>
+          <p class="how__panel-text">
+            Your request goes to <strong>TO</strong>, the layer-0 orchestrator, and to nobody else:
+            you never address another agent. TO splits the work into pieces and spawns a layer-1
+            agent for each one. Its conversation is with layer 1 alone.
+          </p>
+          <p class="how__panel-note">TO · layer 0 · the only agent you talk to</p>
+        </div>
+
+        <div
+          class="how__panel"
+          role="tabpanel"
+          id="how-panel-02"
+          aria-labelledby="how-tab-02"
+          data-panel="2"
+        >
+          <h3 class="how__panel-title">02 — Delegate</h3>
+          <p class="how__panel-text">
+            Layer-1 agents spawn subagents of their own, and those spawn more in turn: the hierarchy
+            is recursive and its depth is not fixed. One global cap bounds how many run at once —
+            <code>maxAgents</code>, 20 by default. Work beyond it queues FIFO and starts as soon as a
+            slot frees. TO is never blocked by the cap.
+          </p>
+          <p class="how__panel-note">/maxagents [N] · default 20 · queued work starts automatically</p>
+        </div>
+
+        <div
+          class="how__panel"
+          role="tabpanel"
+          id="how-panel-03"
+          aria-labelledby="how-tab-03"
+          data-panel="3"
+        >
+          <h3 class="how__panel-title">03 — Coordinate</h3>
+          <p class="how__panel-text">
+            Every other pair of agents sits at the same round table: any two of them, on any layer,
+            in any branch, can message each other directly. Agents at layer 2 and deeper cannot
+            message TO. They escalate instead — <code>escalate_to_to</code> travels through their
+            layer-1 ancestor, which decides or relays.
+          </p>
+          <p class="how__panel-note">round table · escalate_to_to · up to 16,000 characters per message</p>
+        </div>
+
+        <div
+          class="how__panel"
+          role="tabpanel"
+          id="how-panel-04"
+          aria-labelledby="how-tab-04"
+          data-panel="4"
+        >
+          <h3 class="how__panel-title">04 — Converge</h3>
+          <p class="how__panel-text">
+            Results come back the way they went out. Each agent reports to the agent that spawned it,
+            layer by layer, until the answer reaches TO — the one place everything converges, and
+            the one place you read it.
+          </p>
+          <p class="how__panel-note">results travel back up to layer 0</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

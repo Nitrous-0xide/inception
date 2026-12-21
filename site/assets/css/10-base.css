@@ -213,6 +213,7 @@ samp {
   border: 1px solid var(--border-strong);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
+  min-height: 44px;
   transform: translateY(-200%);
   transition: transform var(--t-fast) var(--e-out);
 }

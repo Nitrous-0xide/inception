@@ -1,0 +1,313 @@
+<!-- =========================================================================
+     Feature A — Recursive delegation
+     Files: assets/css/50-feat-ab.css  assets/js/50-feat-ab.js
+     Vocabulary (verbsatim from src/tree.ts, src/mapview.ts):
+       layer chip `[L<n>]`, glyphs ◉ running ○ idle ◌ queued ✕ error ⊘ cancelled
+     ========================================================================= -->
+<section class="feat-a section" id="features" data-feat-a aria-labelledby="feat-a-title">
+  <div class="wrap feat-a__grid">
+    <div class="feat-a__copy" data-feat-reveal>
+      <p class="label feat-a__kicker">Recursive delegation</p>
+      <h2 class="feat-a__title" id="feat-a-title">Agents that can build their own teams.</h2>
+      <p class="lede feat-a__lede">
+        Every agent in the hierarchy can spawn agents of its own, so one instruction branches and the
+        branches branch again. Nothing in the architecture fixes the depth.
+      </p>
+
+      <dl class="feat-a-spec">
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">maxAgents</dt>
+          <dd class="feat-a-spec__val">Global concurrency cap. 20 by default.</dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">/maxagents [N]</dt>
+          <dd class="feat-a-spec__val">Changes the cap from the prompt, at runtime.</dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">beyond the cap</dt>
+          <dd class="feat-a-spec__val">
+            Work queues FIFO and starts automatically when a slot frees.
+          </dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">TO</dt>
+          <dd class="feat-a-spec__val">Layer 0 is never blocked by the cap.</dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">depth</dt>
+          <dd class="feat-a-spec__val">
+            No fixed limit &mdash; and no step cap either. <code>maxSteps</code> is unlimited by
+            default.
+          </dd>
+        </div>
+      </dl>
+    </div>
+
+    <div class="feat-a__chart">
+      <ul class="feat-a-tree" data-feat-a-tree>
+        <li data-feat-a-node>
+          <div class="feat-a-node" data-status="running">
+            <span class="feat-a-node__chip">[L0]</span>
+            <span class="feat-a-node__name">TO</span>
+            <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="sr-only">running</span>
+          </div>
+          <ul>
+            <li data-feat-a-node>
+              <div class="feat-a-node" data-status="running">
+                <span class="feat-a-node__chip">[L1]</span>
+                <span class="feat-a-node__name">Survey</span>
+                <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                <span class="sr-only">running</span>
+              </div>
+              <ul>
+                <li data-feat-a-node>
+                  <div class="feat-a-node" data-status="idle">
+                    <span class="feat-a-node__chip">[L2]</span>
+                    <span class="feat-a-node__name">Read</span>
+                    <span class="feat-a-node__glyph feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span>
+                    <span class="sr-only">idle</span>
+                  </div>
+                </li>
+              </ul>
+            </li>
+
+            <li data-feat-a-node>
+              <div class="feat-a-node" data-status="running">
+                <span class="feat-a-node__chip">[L1]</span>
+                <span class="feat-a-node__name">Patch</span>
+                <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                <span class="sr-only">running</span>
+              </div>
+              <ul>
+                <li data-feat-a-node>
+                  <div class="feat-a-node" data-status="running">
+                    <span class="feat-a-node__chip">[L2]</span>
+                    <span class="feat-a-node__name">Edit</span>
+                    <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                    <span class="sr-only">running</span>
+                  </div>
+                  <ul>
+                    <li data-feat-a-node>
+                      <div class="feat-a-node" data-status="running">
+                        <span class="feat-a-node__chip">[L3]</span>
+                        <span class="feat-a-node__name">Shell</span>
+                        <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                        <span class="sr-only">running</span>
+                      </div>
+                    </li>
+                    <li data-feat-a-node>
+                      <div class="feat-a-node" data-status="queued">
+                        <span class="feat-a-node__chip">[L3]</span>
+                        <span class="feat-a-node__name">Test</span>
+                        <span class="feat-a-node__glyph feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span>
+                        <span class="sr-only">queued</span>
+                      </div>
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+
+            <li data-feat-a-node>
+              <div class="feat-a-node" data-status="running">
+                <span class="feat-a-node__chip">[L1]</span>
+                <span class="feat-a-node__name">Verify</span>
+                <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                <span class="sr-only">running</span>
+              </div>
+            </li>
+          </ul>
+        </li>
+      </ul>
+
+      <div class="feat-a-foot" data-feat-reveal>
+        <p class="feat-a-legend">
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span> running</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span> idle</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span> queued</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="error" aria-hidden="true">&#10005;</span> error</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="cancelled" aria-hidden="true">&#8856;</span> cancelled</span
+          >
+        </p>
+        <p class="feat-a-caption">
+          Illustrative family tree. The terminal&rsquo;s <code>&#9670; AGENT MAP</code> draws this same
+          genealogy: boxed nodes, tee connectors, <code>[L&lt;n&gt;]</code> layer chips &mdash; and one
+          band per generation.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- =========================================================================
+     Feature B — Parallel execution.  ILLUSTRATIVE ONLY: bar positions show the
+     order in which agents held a slot, never a measured duration.
+     ========================================================================= -->
+<section class="feat-b section" id="feat-b" data-feat-b aria-labelledby="feat-b-title">
+  <div class="wrap">
+    <div class="feat-b__copy" data-feat-reveal>
+      <p class="label feat-b__kicker">Parallel execution</p>
+      <h2 class="feat-b__title" id="feat-b-title">Independent work happens concurrently.</h2>
+      <p class="lede feat-b__lede">
+        Agents that do not depend on each other do not wait for each other. They run at the same time
+        inside the concurrency cap, message each other directly across the round table, and report
+        their results back up the hierarchy.
+      </p>
+    </div>
+  </div>
+
+  <div class="feat-b-stage">
+    <div class="wrap feat-b-stage__inner">
+      <div class="feat-b-axis" aria-hidden="true">
+        <span class="feat-b-axis__label">session time</span>
+        <span class="feat-b-axis__ticks"></span>
+      </div>
+
+      <ul class="feat-b-rows" data-feat-b-rows>
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L0]</span>
+            <span class="feat-b-row__name">TO</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 0%; width: 100%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L1]</span>
+            <span class="feat-b-row__name">Survey</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 0%; width: 62%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L1]</span>
+            <span class="feat-b-row__name">Patch</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 4%; width: 88%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L1]</span>
+            <span class="feat-b-row__name">Verify</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 38%; width: 56%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="idle">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L2]</span>
+            <span class="feat-b-row__name">Read</span>
+            <span class="feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span>
+            <span class="feat-b-row__status">idle</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 8%; width: 26%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L2]</span>
+            <span class="feat-b-row__name">Edit</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 34%; width: 52%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="queued">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L2]</span>
+            <span class="feat-b-row__name">Docs</span>
+            <span class="feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span>
+            <span class="feat-b-row__status">queued</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 86%; width: 14%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="cancelled">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L3]</span>
+            <span class="feat-b-row__name">Shell</span>
+            <span class="feat-ab-g" data-k="cancelled" aria-hidden="true">&#8856;</span>
+            <span class="feat-b-row__status">cancelled</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 30%; width: 22%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="error">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L3]</span>
+            <span class="feat-b-row__name">Test</span>
+            <span class="feat-ab-g" data-k="error" aria-hidden="true">&#10005;</span>
+            <span class="feat-b-row__status">error</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 58%; width: 16%"></span>
+          </div>
+        </li>
+      </ul>
+
+      <div class="feat-b-foot" data-feat-reveal>
+        <p class="feat-b-legend">
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span> running</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span> idle</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span> queued</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="error" aria-hidden="true">&#10005;</span> error</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="cancelled" aria-hidden="true">&#8856;</span> cancelled</span
+          >
+        </p>
+        <p class="feat-b-note">
+          An illustration of scheduling, not a measurement: the bars show the order in which agents
+          held a slot, and no bar length, gap or position is a timed duration or a benchmark. A queued
+          bar is work waiting for a free slot under <code>maxAgents</code>; it starts on its own when
+          one frees. TO, at layer 0, is never blocked by the cap.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,370 @@
+<!-- ============================================================================
+     60-feat-cde.html — feature blocks C, D, E
+       C  Persistent daemon    · "Close the terminal. Keep the work running."
+       D  Provider flexibility · "Bring your own models."
+       E  Built for the terminal · "Everything stays within reach."
+     Assets: assets/css/60-feat-cde.css  assets/js/60-feat-cde.js
+     Every claim is quoted from _site-brief/FACTS.md or the repository. The TUI
+     crop is a static reproduction (never a live session); the daemon diagram is
+     an illustration.
+     ============================================================================ -->
+
+<!-- ==========================================================================
+     C — PERSISTENT DAEMON
+     ========================================================================== -->
+<section class="section feat-cde feat-cde-daemon" id="feat-daemon" aria-labelledby="feat-daemon-h">
+  <div class="wrap feat-cde-daemon__grid">
+    <div class="feat-cde-daemon__copy" data-cde-reveal>
+      <p class="label feat-cde-kicker">Persistent daemon</p>
+      <h2 class="feat-cde-h" id="feat-daemon-h">
+        Close the terminal. Keep the work running.
+      </h2>
+
+      <p class="lede feat-cde-lede">
+        A background daemon owns all of the state — sessions, the agent tree, slots, transcripts. The
+        terminal interface is only a client that attaches to it, so closing the window or pressing
+        <kbd class="feat-cde-kc feat-cde-kc--inline"><span>Ctrl</span>C</kbd> detaches. The agents
+        keep going.
+      </p>
+
+      <dl class="feat-cde-specs">
+        <div class="feat-cde-specs__row">
+          <dt>State owner</dt>
+          <dd>Sessions, the agent tree, slots and transcripts all live in the daemon</dd>
+        </div>
+        <div class="feat-cde-specs__row">
+          <dt>Transport</dt>
+          <dd>
+            Unix domain socket on POSIX, loopback TCP with a token on Windows; a
+            <code>daemon.json</code> file records how to reach it
+          </dd>
+        </div>
+        <div class="feat-cde-specs__row">
+          <dt>On disk</dt>
+          <dd><code>$INCEPTION_HOME/sessions/&lt;id&gt;.json</code> — default <code>~/.inception</code></dd>
+        </div>
+        <div class="feat-cde-specs__row">
+          <dt>Reattach</dt>
+          <dd>A new client attaches to the same session; the transcript is already there</dd>
+        </div>
+      </dl>
+
+      <div class="feat-cde-caveat">
+        <p class="feat-cde-caveat__title">After a daemon restart</p>
+        <p class="feat-cde-caveat__body">
+          Sessions reload from disk, but work in flight is not resumed by itself: agents that were
+          <span class="feat-cde-st"><span class="feat-cde-st__g feat-cde-st__g--run" aria-hidden="true">◉</span>running</span>
+          or
+          <span class="feat-cde-st"><span class="feat-cde-st__g feat-cde-st__g--q" aria-hidden="true">◌</span>queued</span>
+          come back as
+          <span class="feat-cde-st"><span class="feat-cde-st__g" aria-hidden="true">○</span>idle</span>.
+          Non-root agents that were
+          <span class="feat-cde-st"><span class="feat-cde-st__g feat-cde-st__g--x" aria-hidden="true">⊘</span>cancelled</span>
+          keep a bounded tail of their log — 20 log entries, about 8 messages.
+        </p>
+      </div>
+    </div>
+
+    <figure class="feat-cde-tl" data-cde-tl data-cde-reveal>
+      <div class="feat-cde-tl__grid">
+        <div class="feat-cde-tl__cell feat-cde-tl__cell--1">
+          <p class="feat-cde-tl__role">01 · attached</p>
+          <p class="feat-cde-tl__win"><span class="feat-cde-tl__chev" aria-hidden="true">&gt;</span> inception</p>
+        </div>
+
+        <div class="feat-cde-tl__cell feat-cde-tl__cell--2">
+          <p class="feat-cde-tl__role">02 · detached</p>
+          <p class="feat-cde-tl__win feat-cde-tl__win--ghost">window closed</p>
+        </div>
+
+        <div class="feat-cde-tl__cell feat-cde-tl__cell--3">
+          <p class="feat-cde-tl__role">03 · reattached</p>
+          <p class="feat-cde-tl__win"><span class="feat-cde-tl__chev" aria-hidden="true">&gt;</span> inception</p>
+        </div>
+
+        <span class="feat-cde-tl__drop feat-cde-tl__drop--1" aria-hidden="true"></span>
+        <span class="feat-cde-tl__drop feat-cde-tl__drop--2" aria-hidden="true"></span>
+        <span class="feat-cde-tl__drop feat-cde-tl__drop--3" aria-hidden="true"></span>
+
+        <div class="feat-cde-rail">
+          <div class="feat-cde-rail__top">
+            <span class="feat-cde-rail__name">daemon</span>
+            <span class="feat-cde-rail__tag">still running</span>
+          </div>
+
+          <ul class="feat-cde-rail__agents">
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--run" aria-hidden="true">◉</span>
+              <span class="feat-cde-rail__n">TO</span>
+              <span class="feat-cde-rail__l">[L0]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--run" aria-hidden="true">◉</span>
+              <span class="feat-cde-rail__n">Survey</span>
+              <span class="feat-cde-rail__l">[L1]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--run" aria-hidden="true">◉</span>
+              <span class="feat-cde-rail__n">Patch</span>
+              <span class="feat-cde-rail__l">[L1]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--q" aria-hidden="true">◌</span>
+              <span class="feat-cde-rail__n">Docs</span>
+              <span class="feat-cde-rail__l">[L2]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g" aria-hidden="true">○</span>
+              <span class="feat-cde-rail__n">Tests</span>
+              <span class="feat-cde-rail__l">[L1]</span>
+            </li>
+          </ul>
+
+          <p class="feat-cde-rail__file">
+            <span class="feat-cde-rail__path">$INCEPTION_HOME/sessions/&lt;id&gt;.json</span>
+          </p>
+          <span class="feat-cde-rail__pulse" aria-hidden="true"></span>
+        </div>
+      </div>
+
+      <figcaption class="feat-cde-tl__cap">
+        An illustration: a client attaches, the terminal closes so only the client is gone, and a new
+        client attaches to the same session the daemon kept.
+      </figcaption>
+      <span class="sr-only">
+        The daemon keeps the agent tree and the transcript on disk while no terminal is attached.
+      </span>
+    </figure>
+  </div>
+</section>
+
+<!-- ==========================================================================
+     D — PROVIDER FLEXIBILITY
+     ========================================================================== -->
+<section class="section feat-cde feat-cde-prov" id="feat-providers" aria-labelledby="feat-prov-h">
+  <div class="wrap">
+    <div class="feat-cde-prov__head" data-cde-reveal>
+      <p class="label feat-cde-kicker">Provider flexibility</p>
+      <h2 class="feat-cde-h feat-cde-prov__h" id="feat-prov-h">Bring your own models.</h2>
+      <p class="lede feat-cde-lede feat-cde-prov__lede">
+        INCEPTION talks to OpenAI-compatible endpoints. Thirty provider presets ship with it, every
+        provider accepts a custom base URL, and the active model is one command away.
+      </p>
+    </div>
+
+    <dl class="feat-cde-specs feat-cde-specs--row" data-cde-reveal>
+      <div class="feat-cde-specs__row">
+        <dt>Presets</dt>
+        <dd>30 built in, four of them local runtimes</dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Endpoints</dt>
+        <dd>OpenAI-compatible; custom base URL per provider or via <code>INCEPTION_BASE_URL</code></dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Switch</dt>
+        <dd><code>/model &lt;id|auto&gt;</code> sets the model; <code>auto</code> re-detects and picks</dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Discover</dt>
+        <dd><code>/models [provider]</code> opens a searchable picker — type to filter, Enter to switch</dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Local</dt>
+        <dd><code>ollama</code> <code>lmstudio</code> <code>llamacpp</code> <code>vllm</code> — no API key needed</dd>
+      </div>
+    </dl>
+
+    <div class="feat-cde-wall" data-cde-reveal>
+      <p class="label feat-cde-wall__label">The 30 built-in presets</p>
+      <ul class="feat-cde-presets">
+        <li class="feat-cde-preset">openai</li>
+        <li class="feat-cde-preset">openrouter</li>
+        <li class="feat-cde-preset">deepseek</li>
+        <li class="feat-cde-preset">groq</li>
+        <li class="feat-cde-preset">together</li>
+        <li class="feat-cde-preset">fireworks</li>
+        <li class="feat-cde-preset">deepinfra</li>
+        <li class="feat-cde-preset">mistral</li>
+        <li class="feat-cde-preset">xai</li>
+        <li class="feat-cde-preset">perplexity</li>
+        <li class="feat-cde-preset">cerebras</li>
+        <li class="feat-cde-preset">sambanova</li>
+        <li class="feat-cde-preset">nebius</li>
+        <li class="feat-cde-preset">hyperbolic</li>
+        <li class="feat-cde-preset">novita</li>
+        <li class="feat-cde-preset">siliconflow</li>
+        <li class="feat-cde-preset">moonshot</li>
+        <li class="feat-cde-preset">zhipu</li>
+        <li class="feat-cde-preset">dashscope</li>
+        <li class="feat-cde-preset">ark</li>
+        <li class="feat-cde-preset">gemini</li>
+        <li class="feat-cde-preset">github</li>
+        <li class="feat-cde-preset">huggingface</li>
+        <li class="feat-cde-preset">requesty</li>
+        <li class="feat-cde-preset">opencode-go</li>
+        <li class="feat-cde-preset">openkodo</li>
+        <li class="feat-cde-preset feat-cde-preset--local">ollama</li>
+        <li class="feat-cde-preset feat-cde-preset--local">lmstudio</li>
+        <li class="feat-cde-preset feat-cde-preset--local">llamacpp</li>
+        <li class="feat-cde-preset feat-cde-preset--local">vllm</li>
+      </ul>
+      <p class="feat-cde-wall__note">
+        The last four are local runtimes and need no API key. Keys for the rest come from the
+        environment or <code>~/.inception/config.json</code>.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ==========================================================================
+     E — BUILT FOR THE TERMINAL
+     Reproduces verbatim rows from src/render.ts (see _site-brief/scout-tui-crop.md):
+       header  ≽^•⩊•^≼ INCEPTION · <title> … /help
+       rows    ▌ ❯ YOU: …   /   ▌ ● assistant: …   /   [✓] 4 tool calls · read ×2 · grep ×2
+       prompt  > <text>█
+       footer  ● connected · ctx — · model — · session <id> … Tab focus · ^B map · ^T details · ^E group
+     Status glyphs: ◉ running ○ idle ◌ queued ✕ error ⊘ cancelled
+     ========================================================================== -->
+<section class="section feat-cde feat-cde-term" id="feat-terminal" aria-labelledby="feat-term-h">
+  <div class="wrap">
+    <div class="feat-cde-term__head" data-cde-reveal>
+      <p class="label feat-cde-kicker">Built for the terminal</p>
+      <h2 class="feat-cde-h feat-cde-term__h" id="feat-term-h">Everything stays within reach.</h2>
+      <p class="lede feat-cde-lede feat-cde-term__lede">
+        The interface is keyboard-first: focus, the agent map, tool groups, session tabs and collapsed
+        details are each one chord away — and <code>/theme</code> repaints the whole thing.
+      </p>
+    </div>
+
+    <div class="feat-cde-term__cols">
+      <div class="feat-cde-term__crop" data-cde-reveal>
+        <div class="feat-cde-themebar">
+          <span class="feat-cde-themebar__label">Preview a built-in theme</span>
+          <span class="feat-cde-themebar__group">
+            <button
+              class="feat-cde-themebar__btn"
+              type="button"
+              data-cde-theme="midnight"
+              aria-pressed="true"
+            >
+              Midnight
+            </button>
+            <button
+              class="feat-cde-themebar__btn"
+              type="button"
+              data-cde-theme="light"
+              aria-pressed="false"
+            >
+              Light
+            </button>
+          </span>
+        </div>
+
+        <div class="feat-cde-tui" data-cde-crop data-tui-theme="midnight">
+          <p class="feat-cde-tui__row feat-cde-tui__head">
+            <span class="feat-cde-tui__cat">≽^•⩊•^≼</span>
+            <span class="feat-cde-tui__brand">INCEPTION</span>
+            <span class="feat-cde-tui__sep">·</span>
+            <span class="feat-cde-tui__title feat-cde-opt">Ship the marketing site</span>
+            <span class="feat-cde-tui__fill"></span>
+            <span class="feat-cde-tui__help">/help</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__msg">
+            <span class="feat-cde-tui__bar" aria-hidden="true">▌</span>
+            <span class="feat-cde-tui__glyph feat-cde-tui__glyph--u">❯</span>
+            <span class="feat-cde-tui__who feat-cde-tui__who--u">YOU:</span>
+            <span class="feat-cde-tui__text">make the auth test pass</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__msg">
+            <span class="feat-cde-tui__bar" aria-hidden="true">▌</span>
+            <span class="feat-cde-tui__glyph">●</span>
+            <span class="feat-cde-tui__who">assistant:</span>
+            <span class="feat-cde-tui__text">Splitting this into two.</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__tool">
+            <span class="feat-cde-tui__tick">[✓]</span>
+            <span class="feat-cde-tui__calls">4 tool calls</span>
+            <span class="feat-cde-tui__sep">·</span>
+            <span class="feat-cde-tui__tnames feat-cde-opt">read ×2 · grep ×2</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__prompt">
+            <span class="feat-cde-tui__chev" aria-hidden="true">&gt;</span>
+            <span class="feat-cde-tui__input feat-cde-opt">fix the token refresh path</span>
+            <span class="feat-cde-tui__caret" aria-hidden="true">█</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__foot">
+            <span class="feat-cde-tui__conn">● connected</span>
+            <span class="feat-cde-tui__sep">·</span>
+            <span class="feat-cde-tui__dim feat-cde-opt">ctx —</span>
+            <span class="feat-cde-tui__sep feat-cde-opt">·</span>
+            <span class="feat-cde-tui__dim feat-cde-opt">model —</span>
+            <span class="feat-cde-tui__sep feat-cde-opt">·</span>
+            <span class="feat-cde-tui__dim feat-cde-tui__sess feat-cde-opt">session s3fa9c1</span>
+            <span class="feat-cde-tui__fill"></span>
+            <span class="feat-cde-tui__keys feat-cde-opt">Tab focus · ^B map · ^T details · ^E group</span>
+          </p>
+        </div>
+
+        <p class="feat-cde-term__cap">
+          The conversation pane of the 66/34 split, reproduced from the TUI. A static illustration of
+          the interface — not a live session.
+        </p>
+        <span class="sr-only" role="status" aria-live="polite" data-cde-status></span>
+      </div>
+
+      <div class="feat-cde-term__keys" data-cde-reveal>
+        <dl class="feat-cde-keys">
+          <div class="feat-cde-keys__row">
+            <dt>
+              <kbd class="feat-cde-kc">Tab</kbd>
+              <kbd class="feat-cde-kc"><span>Shift</span>Tab</kbd>
+            </dt>
+            <dd>Switch focus between the conversation and the map; <span class="feat-cde-kc__mod">Shift</span>+Tab selects the previous agent</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>B</kbd></dt>
+            <dd>Hide or show the agent map</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>A</kbd></dt>
+            <dd>Toggle the full-screen agent map — the whole family tree</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>T</kbd></dt>
+            <dd>Collapse or expand all thinking and tool details</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>E</kbd></dt>
+            <dd>Toggle the selected tool group, starting at the newest</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>N</kbd></dt>
+            <dd>Cycle to the next session tab</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>C</kbd></dt>
+            <dd>Detach — the daemon and its agents keep running</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc">Esc</kbd></dt>
+            <dd>Close a dialog or clear the input; a second <span class="feat-cde-kc__mod">Esc</span> within 600&nbsp;ms interrupts TO's run</dd>
+          </div>
+          <div class="feat-cde-keys__row feat-cde-keys__row--cmd">
+            <dt><kbd class="feat-cde-kc feat-cde-kc--cmd">/theme</kbd></dt>
+            <dd>Switch the built-in theme — eight ship with it, <code>midnight</code> is the default</dd>
+          </div>
+          <div class="feat-cde-keys__row feat-cde-keys__row--cmd">
+            <dt><kbd class="feat-cde-kc feat-cde-kc--cmd">/sessions</kbd></dt>
+            <dd>List sessions. The command exists in this release; its picker dialog is not drawn yet</dd>
+          </div>
+        </dl>
+      </div>
+    </div>
+  </div>
+</section>

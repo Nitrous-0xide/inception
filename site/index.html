@@ -63,8 +63,8 @@
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, Windows",
     "description": "An open-source CLI that coordinates recursive hierarchies of autonomous AI agents. They divide complex tasks, work in parallel, delegate to specialists and report back to one orchestrator.",
-    "version": "0.1.18",
-    "softwareVersion": "0.1.18",
+    "version": "0.1.19",
+    "softwareVersion": "0.1.19",
     "url": "https://github.com/Nitrous-0xide/inception",
     "downloadUrl": "https://github.com/Nitrous-0xide/inception/releases/latest",
     "codeRepository": "https://github.com/Nitrous-0xide/inception",
@@ -84,6 +84,7 @@
     <link rel="stylesheet" href="assets/css/10-nav.css" />
     <link rel="stylesheet" href="assets/css/20-copy.css" />
     <link rel="stylesheet" href="assets/css/20-hero.css" />
+    <link rel="stylesheet" href="assets/css/50-feat-ab.css" />
     <link rel="stylesheet" href="assets/css/70-install.css" />
     <link rel="stylesheet" href="assets/css/90-cta.css" />
     <link rel="stylesheet" href="assets/css/95-footer.css" />
@@ -135,7 +136,7 @@
     <p class="hero__meta">
       <span class="hero__meta-item">Open-source CLI</span>
       <span class="hero__meta-sep" aria-hidden="true"></span>
-      <span class="hero__meta-item"><span data-gh-release>v0.1.18</span></span>
+      <span class="hero__meta-item"><span data-gh-release>v0.1.19</span></span>
       <span class="hero__meta-sep" aria-hidden="true"></span>
       <span class="hero__meta-item">Linux &amp; Windows</span>
     </p>
@@ -218,6 +219,933 @@
       <span class="hero__dot" aria-hidden="true">·</span>
       <a class="hero__doc" href="#install">Installation notes</a>
     </p>
+  </div>
+</section>
+
+<!-- ===== 30-how.html ===== -->
+<section class="how section" id="how" aria-labelledby="how-title" data-how>
+  <div class="wrap">
+    <div class="how__grid">
+      <div class="how__head">
+        <h2 class="how__title" id="how-title">
+          <span class="how__title-line">Work branches out.</span>
+          <span class="how__title-line how__title-line--dim">Results come back.</span>
+        </h2>
+        <p class="lede how__lede">
+          A recursive hierarchy, exactly as it runs: one orchestrator, layer-1 agents that can spawn
+          their own subagents, and every result travelling back the same way.
+        </p>
+      </div>
+
+      <!-- the diagram: connectors + nodes in SVG, layer chips as real text on top -->
+      <figure class="how__figure" aria-hidden="true">
+        <svg
+          class="how__svg"
+          viewBox="0 0 440 424"
+          preserveAspectRatio="xMidYMid meet"
+          role="presentation"
+          focusable="false"
+        >
+          <g class="how__links" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="square">
+            <path class="how-entry how-g1" d="M220 8 V20" />
+            <path class="how-g1" d="M220 40 V92" />
+
+            <g class="how-g2">
+              <path d="M96 92 H344" />
+              <path d="M96 92 V138" />
+              <path d="M220 92 V138" />
+              <path d="M344 92 V138" />
+            </g>
+
+            <g class="how-g2 how-g2--b">
+              <path d="M96 154 V200" />
+              <path d="M60 200 H146" />
+              <path d="M60 200 V258" />
+              <path d="M146 200 V258" />
+              <path d="M344 154 V200" />
+              <path d="M294 200 H380" />
+              <path d="M294 200 V258" />
+              <path d="M380 200 V258" />
+              <path d="M380 274 V364" />
+            </g>
+
+            <g class="how-g3">
+              <path class="how-peer" d="M60 272 C 60 344, 294 344, 294 272" />
+            </g>
+
+            <g class="how-g3">
+              <g class="how-esc">
+                <path d="M380 364 V200 H344 V154" />
+                <path d="M344 138 V92 H220 V40" />
+              </g>
+            </g>
+          </g>
+
+          <g class="how__dots">
+            <g class="how-g1">
+              <rect class="how-dot how-dot--l0" x="215" y="25" width="10" height="10" rx="2" />
+            </g>
+            <g class="how-g2">
+              <rect class="how-dot" x="92" y="142" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="216" y="142" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="340" y="142" width="8" height="8" rx="1.5" />
+            </g>
+            <g class="how-g2 how-g2--b">
+              <rect class="how-dot" x="56" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="142" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="290" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot" x="376" y="262" width="8" height="8" rx="1.5" />
+              <rect class="how-dot how-dot--deep" x="376" y="368" width="8" height="8" rx="1.5" />
+            </g>
+          </g>
+
+          <!-- travelling markers: one set per stage, only the active set animates -->
+          <g class="how__pulses">
+            <rect class="how-pulse how-pulse--s1" x="218" y="46" width="4" height="4" rx="1" style="--d: 38px; --t: 0ms" />
+
+            <rect class="how-pulse how-pulse--s2" x="94" y="96" width="4" height="4" rx="1" style="--d: 36px; --t: 0ms" />
+            <rect class="how-pulse how-pulse--s2" x="218" y="96" width="4" height="4" rx="1" style="--d: 36px; --t: 140ms" />
+            <rect class="how-pulse how-pulse--s2" x="342" y="96" width="4" height="4" rx="1" style="--d: 36px; --t: 280ms" />
+            <rect class="how-pulse how-pulse--s2" x="58" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 620ms" />
+            <rect class="how-pulse how-pulse--s2" x="144" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 760ms" />
+            <rect class="how-pulse how-pulse--s2" x="292" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 900ms" />
+            <rect class="how-pulse how-pulse--s2" x="378" y="204" width="4" height="4" rx="1" style="--d: 46px; --t: 1040ms" />
+            <rect class="how-pulse how-pulse--s2" x="378" y="278" width="4" height="4" rx="1" style="--d: 78px; --t: 1320ms" />
+
+            <rect class="how-pulse how-pulse--s3" x="378" y="358" width="4" height="4" rx="1" style="--d: 150px; --t: 0ms" />
+            <rect class="how-pulse how-pulse--ping" x="175" y="324" width="4" height="4" rx="1" style="--t: 0ms" />
+
+            <rect class="how-pulse how-pulse--s4" x="58" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 0ms" />
+            <rect class="how-pulse how-pulse--s4" x="144" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 100ms" />
+            <rect class="how-pulse how-pulse--s4" x="292" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 200ms" />
+            <rect class="how-pulse how-pulse--s4" x="378" y="254" width="4" height="4" rx="1" style="--d: 46px; --t: 300ms" />
+            <rect class="how-pulse how-pulse--s4" x="94" y="134" width="4" height="4" rx="1" style="--d: 34px; --t: 560ms" />
+            <rect class="how-pulse how-pulse--s4" x="218" y="134" width="4" height="4" rx="1" style="--d: 34px; --t: 660ms" />
+            <rect class="how-pulse how-pulse--s4" x="342" y="134" width="4" height="4" rx="1" style="--d: 34px; --t: 760ms" />
+            <rect class="how-pulse how-pulse--s4" x="218" y="88" width="4" height="4" rx="1" style="--d: 40px; --t: 1020ms" />
+          </g>
+        </svg>
+
+        <div class="how__labels">
+          <span class="how-node how-g1" style="--x: 50%; --y: 7.0755%">[L0] TO</span>
+          <span class="how-node how-g2" style="--x: 21.8182%; --y: 34.434%">[L1]</span>
+          <span class="how-node how-g2" style="--x: 50%; --y: 34.434%">[L1]</span>
+          <span class="how-node how-g2" style="--x: 78.1818%; --y: 34.434%">[L1]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 13.6364%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 33.1818%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 66.8182%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 86.3636%; --y: 62.7358%">[L2]</span>
+          <span class="how-node how-g2 how-g2--b" style="--x: 86.3636%; --y: 87.7358%">[L3]</span>
+          <span class="how-node how-node--peer how-g3" style="--x: 40.2273%; --y: 76.8868%">⇄</span>
+        </div>
+      </figure>
+
+      <div class="how__tabs" role="tablist" aria-label="Stages of a run">
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-01"
+          aria-controls="how-panel-01"
+          aria-selected="true"
+          data-stage="1"
+        >
+          <span class="how__tab-num">01</span>
+          <span class="how__tab-name">Orchestrate</span>
+        </button>
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-02"
+          aria-controls="how-panel-02"
+          aria-selected="false"
+          data-stage="2"
+        >
+          <span class="how__tab-num">02</span>
+          <span class="how__tab-name">Delegate</span>
+        </button>
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-03"
+          aria-controls="how-panel-03"
+          aria-selected="false"
+          data-stage="3"
+        >
+          <span class="how__tab-num">03</span>
+          <span class="how__tab-name">Coordinate</span>
+        </button>
+        <button
+          class="how__tab"
+          type="button"
+          role="tab"
+          id="how-tab-04"
+          aria-controls="how-panel-04"
+          aria-selected="false"
+          data-stage="4"
+        >
+          <span class="how__tab-num">04</span>
+          <span class="how__tab-name">Converge</span>
+        </button>
+      </div>
+
+      <div class="how__panels">
+        <div
+          class="how__panel is-active"
+          role="tabpanel"
+          id="how-panel-01"
+          aria-labelledby="how-tab-01"
+          data-panel="1"
+        >
+          <h3 class="how__panel-title">01 — Orchestrate</h3>
+          <p class="how__panel-text">
+            Your request goes to <strong>TO</strong>, the layer-0 orchestrator, and to nobody else:
+            you never address another agent. TO splits the work into pieces and spawns a layer-1
+            agent for each one. Its conversation is with layer 1 alone.
+          </p>
+          <p class="how__panel-note">TO · layer 0 · the only agent you talk to</p>
+        </div>
+
+        <div
+          class="how__panel"
+          role="tabpanel"
+          id="how-panel-02"
+          aria-labelledby="how-tab-02"
+          data-panel="2"
+        >
+          <h3 class="how__panel-title">02 — Delegate</h3>
+          <p class="how__panel-text">
+            Layer-1 agents spawn subagents of their own, and those spawn more in turn: the hierarchy
+            is recursive and its depth is not fixed. One global cap bounds how many run at once —
+            <code>maxAgents</code>, 20 by default. Work beyond it queues FIFO and starts as soon as a
+            slot frees. TO is never blocked by the cap.
+          </p>
+          <p class="how__panel-note">/maxagents [N] · default 20 · queued work starts automatically</p>
+        </div>
+
+        <div
+          class="how__panel"
+          role="tabpanel"
+          id="how-panel-03"
+          aria-labelledby="how-tab-03"
+          data-panel="3"
+        >
+          <h3 class="how__panel-title">03 — Coordinate</h3>
+          <p class="how__panel-text">
+            Every other pair of agents sits at the same round table: any two of them, on any layer,
+            in any branch, can message each other directly. Agents at layer 2 and deeper cannot
+            message TO. They escalate instead — <code>escalate_to_to</code> travels through their
+            layer-1 ancestor, which decides or relays.
+          </p>
+          <p class="how__panel-note">round table · escalate_to_to · up to 16,000 characters per message</p>
+        </div>
+
+        <div
+          class="how__panel"
+          role="tabpanel"
+          id="how-panel-04"
+          aria-labelledby="how-tab-04"
+          data-panel="4"
+        >
+          <h3 class="how__panel-title">04 — Converge</h3>
+          <p class="how__panel-text">
+            Results come back the way they went out. Each agent reports to the agent that spawned it,
+            layer by layer, until the answer reaches TO — the one place everything converges, and
+            the one place you read it.
+          </p>
+          <p class="how__panel-note">results travel back up to layer 0</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 50-feat-ab.html ===== -->
+<!-- =========================================================================
+     Feature A — Recursive delegation
+     Files: assets/css/50-feat-ab.css  assets/js/50-feat-ab.js
+     Vocabulary (verbsatim from src/tree.ts, src/mapview.ts):
+       layer chip `[L<n>]`, glyphs ◉ running ○ idle ◌ queued ✕ error ⊘ cancelled
+     ========================================================================= -->
+<section class="feat-a section" id="features" data-feat-a aria-labelledby="feat-a-title">
+  <div class="wrap feat-a__grid">
+    <div class="feat-a__copy" data-feat-reveal>
+      <p class="label feat-a__kicker">Recursive delegation</p>
+      <h2 class="feat-a__title" id="feat-a-title">Agents that can build their own teams.</h2>
+      <p class="lede feat-a__lede">
+        Every agent in the hierarchy can spawn agents of its own, so one instruction branches and the
+        branches branch again. Nothing in the architecture fixes the depth.
+      </p>
+
+      <dl class="feat-a-spec">
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">maxAgents</dt>
+          <dd class="feat-a-spec__val">Global concurrency cap. 20 by default.</dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">/maxagents [N]</dt>
+          <dd class="feat-a-spec__val">Changes the cap from the prompt, at runtime.</dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">beyond the cap</dt>
+          <dd class="feat-a-spec__val">
+            Work queues FIFO and starts automatically when a slot frees.
+          </dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">TO</dt>
+          <dd class="feat-a-spec__val">Layer 0 is never blocked by the cap.</dd>
+        </div>
+        <div class="feat-a-spec__row">
+          <dt class="feat-a-spec__key">depth</dt>
+          <dd class="feat-a-spec__val">
+            No fixed limit &mdash; and no step cap either. <code>maxSteps</code> is unlimited by
+            default.
+          </dd>
+        </div>
+      </dl>
+    </div>
+
+    <div class="feat-a__chart">
+      <ul class="feat-a-tree" data-feat-a-tree>
+        <li data-feat-a-node>
+          <div class="feat-a-node" data-status="running">
+            <span class="feat-a-node__chip">[L0]</span>
+            <span class="feat-a-node__name">TO</span>
+            <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="sr-only">running</span>
+          </div>
+          <ul>
+            <li data-feat-a-node>
+              <div class="feat-a-node" data-status="running">
+                <span class="feat-a-node__chip">[L1]</span>
+                <span class="feat-a-node__name">Survey</span>
+                <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                <span class="sr-only">running</span>
+              </div>
+              <ul>
+                <li data-feat-a-node>
+                  <div class="feat-a-node" data-status="idle">
+                    <span class="feat-a-node__chip">[L2]</span>
+                    <span class="feat-a-node__name">Read</span>
+                    <span class="feat-a-node__glyph feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span>
+                    <span class="sr-only">idle</span>
+                  </div>
+                </li>
+              </ul>
+            </li>
+
+            <li data-feat-a-node>
+              <div class="feat-a-node" data-status="running">
+                <span class="feat-a-node__chip">[L1]</span>
+                <span class="feat-a-node__name">Patch</span>
+                <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                <span class="sr-only">running</span>
+              </div>
+              <ul>
+                <li data-feat-a-node>
+                  <div class="feat-a-node" data-status="running">
+                    <span class="feat-a-node__chip">[L2]</span>
+                    <span class="feat-a-node__name">Edit</span>
+                    <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                    <span class="sr-only">running</span>
+                  </div>
+                  <ul>
+                    <li data-feat-a-node>
+                      <div class="feat-a-node" data-status="running">
+                        <span class="feat-a-node__chip">[L3]</span>
+                        <span class="feat-a-node__name">Shell</span>
+                        <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                        <span class="sr-only">running</span>
+                      </div>
+                    </li>
+                    <li data-feat-a-node>
+                      <div class="feat-a-node" data-status="queued">
+                        <span class="feat-a-node__chip">[L3]</span>
+                        <span class="feat-a-node__name">Test</span>
+                        <span class="feat-a-node__glyph feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span>
+                        <span class="sr-only">queued</span>
+                      </div>
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+
+            <li data-feat-a-node>
+              <div class="feat-a-node" data-status="running">
+                <span class="feat-a-node__chip">[L1]</span>
+                <span class="feat-a-node__name">Verify</span>
+                <span class="feat-a-node__glyph feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+                <span class="sr-only">running</span>
+              </div>
+            </li>
+          </ul>
+        </li>
+      </ul>
+
+      <div class="feat-a-foot" data-feat-reveal>
+        <p class="feat-a-legend">
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span> running</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span> idle</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span> queued</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="error" aria-hidden="true">&#10005;</span> error</span
+          >
+          <span class="feat-a-legend__i"
+            ><span class="feat-ab-g" data-k="cancelled" aria-hidden="true">&#8856;</span> cancelled</span
+          >
+        </p>
+        <p class="feat-a-caption">
+          Illustrative family tree. The terminal&rsquo;s <code>&#9670; AGENT MAP</code> draws this same
+          genealogy: boxed nodes, tee connectors, <code>[L&lt;n&gt;]</code> layer chips &mdash; and one
+          band per generation.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- =========================================================================
+     Feature B — Parallel execution.  ILLUSTRATIVE ONLY: bar positions show the
+     order in which agents held a slot, never a measured duration.
+     ========================================================================= -->
+<section class="feat-b section" id="feat-b" data-feat-b aria-labelledby="feat-b-title">
+  <div class="wrap">
+    <div class="feat-b__copy" data-feat-reveal>
+      <p class="label feat-b__kicker">Parallel execution</p>
+      <h2 class="feat-b__title" id="feat-b-title">Independent work happens concurrently.</h2>
+      <p class="lede feat-b__lede">
+        Agents that do not depend on each other do not wait for each other. They run at the same time
+        inside the concurrency cap, message each other directly across the round table, and report
+        their results back up the hierarchy.
+      </p>
+    </div>
+  </div>
+
+  <div class="feat-b-stage">
+    <div class="wrap feat-b-stage__inner">
+      <div class="feat-b-axis" aria-hidden="true">
+        <span class="feat-b-axis__label">session time</span>
+        <span class="feat-b-axis__ticks"></span>
+      </div>
+
+      <ul class="feat-b-rows" data-feat-b-rows>
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L0]</span>
+            <span class="feat-b-row__name">TO</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 0%; width: 100%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L1]</span>
+            <span class="feat-b-row__name">Survey</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 0%; width: 62%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L1]</span>
+            <span class="feat-b-row__name">Patch</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 4%; width: 88%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L1]</span>
+            <span class="feat-b-row__name">Verify</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 38%; width: 56%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="idle">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L2]</span>
+            <span class="feat-b-row__name">Read</span>
+            <span class="feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span>
+            <span class="feat-b-row__status">idle</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 8%; width: 26%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="running">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L2]</span>
+            <span class="feat-b-row__name">Edit</span>
+            <span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span>
+            <span class="feat-b-row__status">running</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 34%; width: 52%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="queued">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L2]</span>
+            <span class="feat-b-row__name">Docs</span>
+            <span class="feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span>
+            <span class="feat-b-row__status">queued</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 86%; width: 14%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="cancelled">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L3]</span>
+            <span class="feat-b-row__name">Shell</span>
+            <span class="feat-ab-g" data-k="cancelled" aria-hidden="true">&#8856;</span>
+            <span class="feat-b-row__status">cancelled</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 30%; width: 22%"></span>
+          </div>
+        </li>
+
+        <li class="feat-b-row" data-status="error">
+          <div class="feat-b-row__id">
+            <span class="feat-b-row__chip">[L3]</span>
+            <span class="feat-b-row__name">Test</span>
+            <span class="feat-ab-g" data-k="error" aria-hidden="true">&#10005;</span>
+            <span class="feat-b-row__status">error</span>
+          </div>
+          <div class="feat-b-row__track" aria-hidden="true">
+            <span class="feat-b-bar" style="left: 58%; width: 16%"></span>
+          </div>
+        </li>
+      </ul>
+
+      <div class="feat-b-foot" data-feat-reveal>
+        <p class="feat-b-legend">
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="running" aria-hidden="true">&#9673;</span> running</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="idle" aria-hidden="true">&#9675;</span> idle</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="queued" aria-hidden="true">&#9676;</span> queued</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="error" aria-hidden="true">&#10005;</span> error</span
+          >
+          <span class="feat-b-legend__i"
+            ><span class="feat-ab-g" data-k="cancelled" aria-hidden="true">&#8856;</span> cancelled</span
+          >
+        </p>
+        <p class="feat-b-note">
+          An illustration of scheduling, not a measurement: the bars show the order in which agents
+          held a slot, and no bar length, gap or position is a timed duration or a benchmark. A queued
+          bar is work waiting for a free slot under <code>maxAgents</code>; it starts on its own when
+          one frees. TO, at layer 0, is never blocked by the cap.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 60-feat-cde.html ===== -->
+<!-- ============================================================================
+     60-feat-cde.html — feature blocks C, D, E
+       C  Persistent daemon    · "Close the terminal. Keep the work running."
+       D  Provider flexibility · "Bring your own models."
+       E  Built for the terminal · "Everything stays within reach."
+     Assets: assets/css/60-feat-cde.css  assets/js/60-feat-cde.js
+     Every claim is quoted from _site-brief/FACTS.md or the repository. The TUI
+     crop is a static reproduction (never a live session); the daemon diagram is
+     an illustration.
+     ============================================================================ -->
+
+<!-- ==========================================================================
+     C — PERSISTENT DAEMON
+     ========================================================================== -->
+<section class="section feat-cde feat-cde-daemon" id="feat-daemon" aria-labelledby="feat-daemon-h">
+  <div class="wrap feat-cde-daemon__grid">
+    <div class="feat-cde-daemon__copy" data-cde-reveal>
+      <p class="label feat-cde-kicker">Persistent daemon</p>
+      <h2 class="feat-cde-h" id="feat-daemon-h">
+        Close the terminal. Keep the work running.
+      </h2>
+
+      <p class="lede feat-cde-lede">
+        A background daemon owns all of the state — sessions, the agent tree, slots, transcripts. The
+        terminal interface is only a client that attaches to it, so closing the window or pressing
+        <kbd class="feat-cde-kc feat-cde-kc--inline"><span>Ctrl</span>C</kbd> detaches. The agents
+        keep going.
+      </p>
+
+      <dl class="feat-cde-specs">
+        <div class="feat-cde-specs__row">
+          <dt>State owner</dt>
+          <dd>Sessions, the agent tree, slots and transcripts all live in the daemon</dd>
+        </div>
+        <div class="feat-cde-specs__row">
+          <dt>Transport</dt>
+          <dd>
+            Unix domain socket on POSIX, loopback TCP with a token on Windows; a
+            <code>daemon.json</code> file records how to reach it
+          </dd>
+        </div>
+        <div class="feat-cde-specs__row">
+          <dt>On disk</dt>
+          <dd><code>$INCEPTION_HOME/sessions/&lt;id&gt;.json</code> — default <code>~/.inception</code></dd>
+        </div>
+        <div class="feat-cde-specs__row">
+          <dt>Reattach</dt>
+          <dd>A new client attaches to the same session; the transcript is already there</dd>
+        </div>
+      </dl>
+
+      <div class="feat-cde-caveat">
+        <p class="feat-cde-caveat__title">After a daemon restart</p>
+        <p class="feat-cde-caveat__body">
+          Sessions reload from disk, but work in flight is not resumed by itself: agents that were
+          <span class="feat-cde-st"><span class="feat-cde-st__g feat-cde-st__g--run" aria-hidden="true">◉</span>running</span>
+          or
+          <span class="feat-cde-st"><span class="feat-cde-st__g feat-cde-st__g--q" aria-hidden="true">◌</span>queued</span>
+          come back as
+          <span class="feat-cde-st"><span class="feat-cde-st__g" aria-hidden="true">○</span>idle</span>.
+          Non-root agents that were
+          <span class="feat-cde-st"><span class="feat-cde-st__g feat-cde-st__g--x" aria-hidden="true">⊘</span>cancelled</span>
+          keep a bounded tail of their log — 20 log entries, about 8 messages.
+        </p>
+      </div>
+    </div>
+
+    <figure class="feat-cde-tl" data-cde-tl data-cde-reveal>
+      <div class="feat-cde-tl__grid">
+        <div class="feat-cde-tl__cell feat-cde-tl__cell--1">
+          <p class="feat-cde-tl__role">01 · attached</p>
+          <p class="feat-cde-tl__win"><span class="feat-cde-tl__chev" aria-hidden="true">&gt;</span> inception</p>
+        </div>
+
+        <div class="feat-cde-tl__cell feat-cde-tl__cell--2">
+          <p class="feat-cde-tl__role">02 · detached</p>
+          <p class="feat-cde-tl__win feat-cde-tl__win--ghost">window closed</p>
+        </div>
+
+        <div class="feat-cde-tl__cell feat-cde-tl__cell--3">
+          <p class="feat-cde-tl__role">03 · reattached</p>
+          <p class="feat-cde-tl__win"><span class="feat-cde-tl__chev" aria-hidden="true">&gt;</span> inception</p>
+        </div>
+
+        <span class="feat-cde-tl__drop feat-cde-tl__drop--1" aria-hidden="true"></span>
+        <span class="feat-cde-tl__drop feat-cde-tl__drop--2" aria-hidden="true"></span>
+        <span class="feat-cde-tl__drop feat-cde-tl__drop--3" aria-hidden="true"></span>
+
+        <div class="feat-cde-rail">
+          <div class="feat-cde-rail__top">
+            <span class="feat-cde-rail__name">daemon</span>
+            <span class="feat-cde-rail__tag">still running</span>
+          </div>
+
+          <ul class="feat-cde-rail__agents">
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--run" aria-hidden="true">◉</span>
+              <span class="feat-cde-rail__n">TO</span>
+              <span class="feat-cde-rail__l">[L0]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--run" aria-hidden="true">◉</span>
+              <span class="feat-cde-rail__n">Survey</span>
+              <span class="feat-cde-rail__l">[L1]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--run" aria-hidden="true">◉</span>
+              <span class="feat-cde-rail__n">Patch</span>
+              <span class="feat-cde-rail__l">[L1]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g feat-cde-rail__g--q" aria-hidden="true">◌</span>
+              <span class="feat-cde-rail__n">Docs</span>
+              <span class="feat-cde-rail__l">[L2]</span>
+            </li>
+            <li>
+              <span class="feat-cde-rail__g" aria-hidden="true">○</span>
+              <span class="feat-cde-rail__n">Tests</span>
+              <span class="feat-cde-rail__l">[L1]</span>
+            </li>
+          </ul>
+
+          <p class="feat-cde-rail__file">
+            <span class="feat-cde-rail__path">$INCEPTION_HOME/sessions/&lt;id&gt;.json</span>
+          </p>
+          <span class="feat-cde-rail__pulse" aria-hidden="true"></span>
+        </div>
+      </div>
+
+      <figcaption class="feat-cde-tl__cap">
+        An illustration: a client attaches, the terminal closes so only the client is gone, and a new
+        client attaches to the same session the daemon kept.
+      </figcaption>
+      <span class="sr-only">
+        The daemon keeps the agent tree and the transcript on disk while no terminal is attached.
+      </span>
+    </figure>
+  </div>
+</section>
+
+<!-- ==========================================================================
+     D — PROVIDER FLEXIBILITY
+     ========================================================================== -->
+<section class="section feat-cde feat-cde-prov" id="feat-providers" aria-labelledby="feat-prov-h">
+  <div class="wrap">
+    <div class="feat-cde-prov__head" data-cde-reveal>
+      <p class="label feat-cde-kicker">Provider flexibility</p>
+      <h2 class="feat-cde-h feat-cde-prov__h" id="feat-prov-h">Bring your own models.</h2>
+      <p class="lede feat-cde-lede feat-cde-prov__lede">
+        INCEPTION talks to OpenAI-compatible endpoints. Thirty provider presets ship with it, every
+        provider accepts a custom base URL, and the active model is one command away.
+      </p>
+    </div>
+
+    <dl class="feat-cde-specs feat-cde-specs--row" data-cde-reveal>
+      <div class="feat-cde-specs__row">
+        <dt>Presets</dt>
+        <dd>30 built in, four of them local runtimes</dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Endpoints</dt>
+        <dd>OpenAI-compatible; custom base URL per provider or via <code>INCEPTION_BASE_URL</code></dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Switch</dt>
+        <dd><code>/model &lt;id|auto&gt;</code> sets the model; <code>auto</code> re-detects and picks</dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Discover</dt>
+        <dd><code>/models [provider]</code> opens a searchable picker — type to filter, Enter to switch</dd>
+      </div>
+      <div class="feat-cde-specs__row">
+        <dt>Local</dt>
+        <dd><code>ollama</code> <code>lmstudio</code> <code>llamacpp</code> <code>vllm</code> — no API key needed</dd>
+      </div>
+    </dl>
+
+    <div class="feat-cde-wall" data-cde-reveal>
+      <p class="label feat-cde-wall__label">The 30 built-in presets</p>
+      <ul class="feat-cde-presets">
+        <li class="feat-cde-preset">openai</li>
+        <li class="feat-cde-preset">openrouter</li>
+        <li class="feat-cde-preset">deepseek</li>
+        <li class="feat-cde-preset">groq</li>
+        <li class="feat-cde-preset">together</li>
+        <li class="feat-cde-preset">fireworks</li>
+        <li class="feat-cde-preset">deepinfra</li>
+        <li class="feat-cde-preset">mistral</li>
+        <li class="feat-cde-preset">xai</li>
+        <li class="feat-cde-preset">perplexity</li>
+        <li class="feat-cde-preset">cerebras</li>
+        <li class="feat-cde-preset">sambanova</li>
+        <li class="feat-cde-preset">nebius</li>
+        <li class="feat-cde-preset">hyperbolic</li>
+        <li class="feat-cde-preset">novita</li>
+        <li class="feat-cde-preset">siliconflow</li>
+        <li class="feat-cde-preset">moonshot</li>
+        <li class="feat-cde-preset">zhipu</li>
+        <li class="feat-cde-preset">dashscope</li>
+        <li class="feat-cde-preset">ark</li>
+        <li class="feat-cde-preset">gemini</li>
+        <li class="feat-cde-preset">github</li>
+        <li class="feat-cde-preset">huggingface</li>
+        <li class="feat-cde-preset">requesty</li>
+        <li class="feat-cde-preset">opencode-go</li>
+        <li class="feat-cde-preset">openkodo</li>
+        <li class="feat-cde-preset feat-cde-preset--local">ollama</li>
+        <li class="feat-cde-preset feat-cde-preset--local">lmstudio</li>
+        <li class="feat-cde-preset feat-cde-preset--local">llamacpp</li>
+        <li class="feat-cde-preset feat-cde-preset--local">vllm</li>
+      </ul>
+      <p class="feat-cde-wall__note">
+        The last four are local runtimes and need no API key. Keys for the rest come from the
+        environment or <code>~/.inception/config.json</code>.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ==========================================================================
+     E — BUILT FOR THE TERMINAL
+     Reproduces verbatim rows from src/render.ts (see _site-brief/scout-tui-crop.md):
+       header  ≽^•⩊•^≼ INCEPTION · <title> … /help
+       rows    ▌ ❯ YOU: …   /   ▌ ● assistant: …   /   [✓] 4 tool calls · read ×2 · grep ×2
+       prompt  > <text>█
+       footer  ● connected · ctx — · model — · session <id> … Tab focus · ^B map · ^T details · ^E group
+     Status glyphs: ◉ running ○ idle ◌ queued ✕ error ⊘ cancelled
+     ========================================================================== -->
+<section class="section feat-cde feat-cde-term" id="feat-terminal" aria-labelledby="feat-term-h">
+  <div class="wrap">
+    <div class="feat-cde-term__head" data-cde-reveal>
+      <p class="label feat-cde-kicker">Built for the terminal</p>
+      <h2 class="feat-cde-h feat-cde-term__h" id="feat-term-h">Everything stays within reach.</h2>
+      <p class="lede feat-cde-lede feat-cde-term__lede">
+        The interface is keyboard-first: focus, the agent map, tool groups, session tabs and collapsed
+        details are each one chord away — and <code>/theme</code> repaints the whole thing.
+      </p>
+    </div>
+
+    <div class="feat-cde-term__cols">
+      <div class="feat-cde-term__crop" data-cde-reveal>
+        <div class="feat-cde-themebar">
+          <span class="feat-cde-themebar__label">Preview a built-in theme</span>
+          <span class="feat-cde-themebar__group">
+            <button
+              class="feat-cde-themebar__btn"
+              type="button"
+              data-cde-theme="midnight"
+              aria-pressed="true"
+            >
+              Midnight
+            </button>
+            <button
+              class="feat-cde-themebar__btn"
+              type="button"
+              data-cde-theme="light"
+              aria-pressed="false"
+            >
+              Light
+            </button>
+          </span>
+        </div>
+
+        <div class="feat-cde-tui" data-cde-crop data-tui-theme="midnight">
+          <p class="feat-cde-tui__row feat-cde-tui__head">
+            <span class="feat-cde-tui__cat">≽^•⩊•^≼</span>
+            <span class="feat-cde-tui__brand">INCEPTION</span>
+            <span class="feat-cde-tui__sep">·</span>
+            <span class="feat-cde-tui__title feat-cde-opt">Ship the marketing site</span>
+            <span class="feat-cde-tui__fill"></span>
+            <span class="feat-cde-tui__help">/help</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__msg">
+            <span class="feat-cde-tui__bar" aria-hidden="true">▌</span>
+            <span class="feat-cde-tui__glyph feat-cde-tui__glyph--u">❯</span>
+            <span class="feat-cde-tui__who feat-cde-tui__who--u">YOU:</span>
+            <span class="feat-cde-tui__text">make the auth test pass</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__msg">
+            <span class="feat-cde-tui__bar" aria-hidden="true">▌</span>
+            <span class="feat-cde-tui__glyph">●</span>
+            <span class="feat-cde-tui__who">assistant:</span>
+            <span class="feat-cde-tui__text">Splitting this into two.</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__tool">
+            <span class="feat-cde-tui__tick">[✓]</span>
+            <span class="feat-cde-tui__calls">4 tool calls</span>
+            <span class="feat-cde-tui__sep">·</span>
+            <span class="feat-cde-tui__tnames feat-cde-opt">read ×2 · grep ×2</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__prompt">
+            <span class="feat-cde-tui__chev" aria-hidden="true">&gt;</span>
+            <span class="feat-cde-tui__input feat-cde-opt">fix the token refresh path</span>
+            <span class="feat-cde-tui__caret" aria-hidden="true">█</span>
+          </p>
+
+          <p class="feat-cde-tui__row feat-cde-tui__foot">
+            <span class="feat-cde-tui__conn">● connected</span>
+            <span class="feat-cde-tui__sep">·</span>
+            <span class="feat-cde-tui__dim feat-cde-opt">ctx —</span>
+            <span class="feat-cde-tui__sep feat-cde-opt">·</span>
+            <span class="feat-cde-tui__dim feat-cde-opt">model —</span>
+            <span class="feat-cde-tui__sep feat-cde-opt">·</span>
+            <span class="feat-cde-tui__dim feat-cde-tui__sess feat-cde-opt">session s3fa9c1</span>
+            <span class="feat-cde-tui__fill"></span>
+            <span class="feat-cde-tui__keys feat-cde-opt">Tab focus · ^B map · ^T details · ^E group</span>
+          </p>
+        </div>
+
+        <p class="feat-cde-term__cap">
+          The conversation pane of the 66/34 split, reproduced from the TUI. A static illustration of
+          the interface — not a live session.
+        </p>
+        <span class="sr-only" role="status" aria-live="polite" data-cde-status></span>
+      </div>
+
+      <div class="feat-cde-term__keys" data-cde-reveal>
+        <dl class="feat-cde-keys">
+          <div class="feat-cde-keys__row">
+            <dt>
+              <kbd class="feat-cde-kc">Tab</kbd>
+              <kbd class="feat-cde-kc"><span>Shift</span>Tab</kbd>
+            </dt>
+            <dd>Switch focus between the conversation and the map; <span class="feat-cde-kc__mod">Shift</span>+Tab selects the previous agent</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>B</kbd></dt>
+            <dd>Hide or show the agent map</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>A</kbd></dt>
+            <dd>Toggle the full-screen agent map — the whole family tree</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>T</kbd></dt>
+            <dd>Collapse or expand all thinking and tool details</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>E</kbd></dt>
+            <dd>Toggle the selected tool group, starting at the newest</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>N</kbd></dt>
+            <dd>Cycle to the next session tab</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc"><span>Ctrl</span>C</kbd></dt>
+            <dd>Detach — the daemon and its agents keep running</dd>
+          </div>
+          <div class="feat-cde-keys__row">
+            <dt><kbd class="feat-cde-kc">Esc</kbd></dt>
+            <dd>Close a dialog or clear the input; a second <span class="feat-cde-kc__mod">Esc</span> within 600&nbsp;ms interrupts TO's run</dd>
+          </div>
+          <div class="feat-cde-keys__row feat-cde-keys__row--cmd">
+            <dt><kbd class="feat-cde-kc feat-cde-kc--cmd">/theme</kbd></dt>
+            <dd>Switch the built-in theme — eight ship with it, <code>midnight</code> is the default</dd>
+          </div>
+          <div class="feat-cde-keys__row feat-cde-keys__row--cmd">
+            <dt><kbd class="feat-cde-kc feat-cde-kc--cmd">/sessions</kbd></dt>
+            <dd>List sessions. The command exists in this release; its picker dialog is not drawn yet</dd>
+          </div>
+        </dl>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -605,7 +1533,7 @@
 
   <div class="wrap foot__base">
     <p class="foot__legal">
-      INCEPTION is an open-source project. Distributed as <span data-gh-release>v0.1.18</span> for
+      INCEPTION is an open-source project. Distributed as <span data-gh-release>v0.1.19</span> for
       Linux and Windows.
     </p>
     <p class="foot__source">Built with Bun · TypeScript</p>
@@ -617,6 +1545,7 @@
     <script defer src="assets/js/15-github.js"></script>
     <script defer src="assets/js/20-copy.js"></script>
     <script defer src="assets/js/21-hero-os.js"></script>
+    <script defer src="assets/js/50-feat-ab.js"></script>
     <script defer src="assets/js/71-install-tabs.js"></script>
   </body>
 </html>

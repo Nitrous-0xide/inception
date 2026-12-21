@@ -2,7 +2,7 @@
    15-github.js — live GitHub data, silently degrading   (OWNER: TO)
    Feeds the two hooks already present in the markup:
      [data-gh-stars]   -> nav star count (hidden unless the count is > 0)
-     [data-gh-release] -> release tag (markup already carries v0.1.18)
+     [data-gh-release] -> release tag (markup already carries v0.1.19)
    Both fetches are optional. Any failure leaves the static fallback intact
    and never logs or throws.
    ========================================================================== */

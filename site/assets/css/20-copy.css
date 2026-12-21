@@ -169,6 +169,7 @@
   }
 
   .cmd--lg .cmd__btn {
+    min-height: 44px;
     padding-inline: 12px;
   }
 

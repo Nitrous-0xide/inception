@@ -149,6 +149,9 @@
 }
 
 .hero__alt a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   transition: color var(--t-fast) var(--e-out);
 }
 
@@ -195,7 +198,7 @@ html:not(.js) .hero__panel {
 
   .hero__tab {
     flex: 1;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .hero__meta {

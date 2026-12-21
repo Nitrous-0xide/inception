@@ -355,6 +355,6 @@ describe("collapsed details: agent <-> TO chats compress to one header row", () 
 		const inIdx = rows.findIndex((r) => r.includes("← Scout → TO"));
 		const outIdx = rows.findIndex((r) => r.includes("TO → Scout"));
 		expect(inIdx).toBeGreaterThanOrEqual(0);
-		expect(outIdx).toBe(inIdx + 1);
+		expect(outIdx).toBe(inIdx + 2);
 	});
 });

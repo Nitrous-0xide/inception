@@ -290,6 +290,11 @@ html:not(.js) .install-tabs__panel + .install-tabs__panel {
   white-space: nowrap;
 }
 
+/* the mono base rule would shrink these below 12px — keep the chip size */
+.install-assets code {
+  font-size: inherit;
+}
+
 /* ----------------------------- example task ------------------------------ */
 
 .install-task {

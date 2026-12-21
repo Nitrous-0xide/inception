@@ -226,5 +226,6 @@
 
   .nav__gh {
     width: auto;
+    min-width: 44px;
   }
 }
