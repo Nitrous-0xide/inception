@@ -1,7 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { SLASH_COMMANDS } from "../src/commands";
-import { DICTATION_ENV, resetDictation, setDictationRunner } from "../src/dictation";
+import {
+	DICTATION_ENV,
+	resetDictation,
+	resolveDictation,
+	setDictationRunner,
+} from "../src/dictation";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -554,8 +559,7 @@ describe("key parsing", () => {
 			{ type: "ctrl", key: "a" },
 			{ type: "ctrl", key: "v" },
 		]);
-		// other control characters (e.g. Ctrl+B) are still ignored
-		expect(parseKeys("\x02")).toEqual([]);
+		expect(parseKeys("\x02\x05")).toEqual([{ type: "ctrl", key: "b" }, { type: "ctrl", key: "e" }]);
 	});
 
 	test("decodes escape sequences", () => {
@@ -2057,8 +2061,8 @@ describe("arrow keys scroll instead of switching agents", () => {
 	test("HELP_TEXT documents the new arrow binding", async () => {
 		const { ctx, state } = makeCtx();
 		await dispatchSlashCommand(ctx, "/help");
-		expect(state.banner?.text).toContain("Up / Down / PgUp / PgDn: scroll");
-		expect(state.banner?.text).toContain("Tab / Shift-Tab: agent");
+		expect(state.banner?.text).toContain("↑/↓: select agent on map or scroll chat");
+		expect(state.banner?.text).toContain("Tab: focus pane");
 		expect(state.banner?.text).toContain("Ctrl+V: paste image");
 	});
 });
@@ -2357,6 +2361,11 @@ describe("/dictate (R7 built-in dictation)", () => {
 		}
 	});
 
+	// Dictation is Windows-only: `resolveDictation` returns
+	// `{ enabled: false, reason: "unsupported-platform" }` off win32, so the
+	// "enabled by default" path is unreachable on Linux/macOS. Both halves are
+	// asserted rather than skipping the whole test, because the off-Windows
+	// behaviour (consume the command, touch nothing) is a real contract.
 	test("enabled by default: with a fake runner the transcript lands at the caret", async () => {
 		const saved = process.env[DICTATION_ENV];
 		delete process.env[DICTATION_ENV];
@@ -2368,16 +2377,41 @@ describe("/dictate (R7 built-in dictation)", () => {
 			expect(await dispatchSlashCommand(ctx, "/dictate")).toBe(true);
 			// the runner resolves on a microtask; let the fire-and-forget flow finish
 			await new Promise((resolve) => setTimeout(resolve, 0));
-			expect(state.input).toBe("say hello from voice please");
-			expect(state.inputCursor).toBe(20);
-			expect(state.banner ?? null).toBeNull();
-			const host = state as ClientState & { dictating?: boolean };
-			expect(host.dictating).toBe(false);
+			if (process.platform === "win32") {
+				expect(state.input).toBe("say hello from voice please");
+				expect(state.inputCursor).toBe(20);
+				expect(state.banner ?? null).toBeNull();
+				const host = state as ClientState & { dictating?: boolean };
+				expect(host.dictating).toBe(false);
+			} else {
+				// No engine on this platform: the command is still consumed, but
+				// the input, the caret and the banner are all left untouched.
+				expect(state.input).toBe("say  please");
+				expect(state.inputCursor).toBe(4);
+				expect(state.banner ?? null).toBeNull();
+			}
 		} finally {
 			resetDictation();
 			setDictationRunner(null);
 			if (saved === undefined) delete process.env[DICTATION_ENV];
 			else process.env[DICTATION_ENV] = saved;
+		}
+	});
+
+	test("off Windows, /dictate reports unsupported-platform instead of running a runner", () => {
+		// The gate lives in resolveDictation, not in the slash command; this pins
+		// the exact reason string the TUI's no-op depends on.
+		if (process.platform === "win32") {
+			expect(resolveDictation({}, "win32")).toEqual({ enabled: true, reason: "on" });
+		} else {
+			expect(resolveDictation({}, "linux")).toEqual({
+				enabled: false,
+				reason: "unsupported-platform",
+			});
+			expect(resolveDictation({}, "darwin")).toEqual({
+				enabled: false,
+				reason: "unsupported-platform",
+			});
 		}
 	});
 });

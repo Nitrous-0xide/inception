@@ -9,7 +9,20 @@ import { atomicWriteFile } from "./fsutil";
 import type { InceptionConfig, ProviderConfig } from "./types";
 
 export const DEFAULT_MAX_AGENTS = 20;
-export const DEFAULT_MAX_STEPS = 80;
+
+/**
+ * Default ceiling on LLM steps per agent run. ZERO MEANS UNLIMITED.
+ *
+ * There is no default cap any more: an agent's run loop keeps going until the
+ * model answers without a tool call (the natural end of a run), the run is
+ * aborted, or the daemon shuts down. The old `= 80` truncated long but
+ * perfectly healthy runs mid-task — the agent was told "Reached max steps (80)
+ * for this run; ending turn." and simply stopped while it was still working.
+ *
+ * `maxSteps` in config.json still works as an explicit opt-in ceiling; `0`,
+ * absent, negative or unparseable all mean unlimited.
+ */
+export const DEFAULT_MAX_STEPS = 0;
 
 /**
  * `graphics` config key: terminal pixel graphics (sixel / kitty / iTerm2) for

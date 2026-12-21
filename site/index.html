@@ -75,22 +75,22 @@
           <span class="dot" aria-hidden="true"></span>
           <span>inception — the TUI</span>
         </div>
-<pre aria-label="Simulated INCEPTION TUI frame, 78 columns by 16 rows: the conversation transcript on the left, a top-down AGENT MAP family tree on the right with the TO root row and two indented children, the ROUND TABLE message feed below the map, and the prompt bar at the bottom."><code>╭ ≽^•⩊•^≼ INCEPTION · fix the flaky login test ───┬───────────── ● connected ╮
+<pre aria-label="Simulated INCEPTION TUI frame, 78 columns by 16 rows: the conversation transcript on the left, a top-down AGENT MAP boxed genealogy chart on the right (TO in a three-row box, A1 and A2 in boxes below it, joined by ┬ and ┴ tee connectors), a one-line detail row for the selected agent under the chart, and the prompt bar at the bottom."><code>╭ ≽^•⩊•^≼ INCEPTION · fix the flaky login test ───┬─────────────────── /help ╮
 ▓▸ TO [L0]  ◐ running                             │◆ AGENT MAP               │
-▒                                                 │▸ [L0] TO  ◐ running      │
-░                                                 │  ├─ [L1] A1  ◐ running   │
-░                                                 │  └─ [L1] A2  ◌ queued    │
-░                                                 │                          │
-░                                                 │                          │
-░                                                 │                          │
-│▌ ❯ YOU: why does auth.test.ts fail?             │                          ░
-│▌ ● assistant: Reproducing, then splitting.      │                          ░
-│⚙ shell {"cmd": "bun test auth"}                 │◆ ROUND TABLE       2 msgs░
-│↳ shell 1 fail - token refresh race              │09:41 TO → A1: auth fails ░
-│▌ → A1: confirmed, token read twice              │09:41 A1 → TO: token race ░
+▒                                                 │       ┌──────────┐       │
+░                                                 │       │ TO ◐     │       │
+░                                                 │       └─────┬────┘       │
+░                                                 │      ┌──────┴──────┐     │
+░                                                 │┌─────┴────┐  ┌─────┴────┐│
+░▌ ❯ YOU: why does auth.test.ts fail?             ││ A1 ◐     │  │ A2 ◌     ││
+│▌ ● assistant: Reproducing, then splitting.      │└──────────┘  └──────────┘░
+│⚙ shell {"cmd": "bun test auth"}                 │▸ [L0] TO ◐ running — fix…░
+│✗ shell 1 fail - token refresh race              │                          ░
+│▌ → A1: auth fails                               │                          ░
+│▌ ← A1: confirmed, token read twice              │                          ░
 ├─────────────────────────────────────────────────┴──────────────────────────┤
 │ &gt; █                                                                        ▓
-╰─ Tab switch · ^T details · /help ────────────────────────────── send → TO █╯</code></pre>
+╰─ ● connected · ctx 42% · openai/gpt-4o · session s1 ── Tab focus · ^B map █╯</code></pre>
       </div>
     </div>
   </section>
@@ -195,7 +195,7 @@ inception</code></pre>
       <ul>
         <li><b>Auto-update.</b> Installed standalone binaries check for a newer release on every start and update themselves: download the matching asset, verify its <b>SHA-256</b> against the release <code class="k">SHA256SUMS</code> (a missing or mismatched checksum aborts the update), replace the binary (an atomic <code class="k">rename</code> on POSIX; on Windows the running exe is renamed aside and the new one renamed into place, rolling back if that fails), then re-exec with the same arguments. A daemon with running or queued agents is left alone, so autonomous work is never interrupted. Disable with <code class="k">INCEPTION_NO_UPDATE=1</code>.</li>
         <li><b>Release assets:</b> <code class="k">inception-linux-x64</code>, <code class="k">inception-linux-arm64</code>, <code class="k">inception-windows-x64.exe</code>, <code class="k">inception-windows-arm64.exe</code>, <code class="k">install.sh</code>, <code class="k">install.ps1</code>, <code class="k">SHA256SUMS</code>.</li>
-        <li><b>Current release:</b> v0.1.17 — see the <a href="https://github.com/Nitrous-0xide/inception/releases" target="_blank" rel="noopener">releases page</a>.</li>
+        <li><b>Current release:</b> v0.1.18 — see the <a href="https://github.com/Nitrous-0xide/inception/releases" target="_blank" rel="noopener">releases page</a>.</li>
       </ul>
     </div>
   </section>
@@ -216,17 +216,29 @@ inception</code></pre>
         <p>
           You talk to TO at layer 0. TO delegates to layer 1 agents, they spawn layer 2
           agents, and so on — there is no depth limit. The right-hand pane draws that
-          hierarchy as a plain-CLI, top-down family tree: TO is the root row, every other
-          agent hangs depth-first under its parent with <code class="k">├─</code> and
-          <code class="k">└─</code> connectors, and each row reads
-          <code class="k">[L0] TO  ◐ running</code>. Text cells only — no canvas, no robot
-          face. <code class="k">Ctrl+A</code> expands the same tree to the full screen,
-          whole family included.
+          hierarchy as a plain-CLI, top-down <b>boxed genealogy chart</b>: TO sits on the
+          top band, every other agent hangs below its parent, one horizontal band per
+          generation, each agent a three-row box — a top rule, one content row reading
+          <code class="k">[L1] A1 ◐ running</code>, a bottom rule — joined to its parent by
+          one connector row of pure <code class="k">│ ┬ ┴ ┌ ┐ ─</code> geometry. Box drawing
+          only — no canvas, no robot face, no ring, no orbit dot. The task snippet is not
+          squeezed into a box: it appears for the <b>selected agent only</b>, as one trailing
+          <code class="k">▸</code> detail row under the chart, so every agent's name and
+          status stay on screen while exactly one task is readable at a time.
+          <code class="k">Ctrl+A</code> expands the same chart to the full screen, whole
+          family included.
         </p>
-        <pre class="vis" aria-hidden="true">  [L0] TO  ◐ running
-  ├─ [L1] A1  ◐ running
-  │  └─ [L2] A2  ○ idle
-  └─ [L1] A3  ◌ queued
+        <pre class="vis" aria-hidden="true">           ┌───────────────────┐
+           │ [L0] TO ◐ running │
+           └─────────┬─────────┘
+          ┌──────────┴───────────┐
+┌─────────┴─────────┐  ┌─────────┴─────────┐
+│ [L1] A1 ◐ running │  │ [L1] A3 ◌ queued  │
+└─────────┬─────────┘  └───────────────────┘
+          │
+┌─────────┴─────────┐
+│ [L2] A2 ◐ running │
+└───────────────────┘
 <span class="g">◆ AGENT MAP          4 agents · 0 links</span></pre>
       </li>
 
@@ -260,13 +272,13 @@ inception</code></pre>
       </li>
 
       <li class="card">
-        <h3>A round table, not a hierarchy</h3>
+        <h3>Direct agent messages</h3>
         <p>
           You talk to TO only; TO talks to layer 1 only; layer 2 and deeper escalate through
           their layer 1 ancestor. Every other pair of agents — any layer, any branch — can
-          message each other directly. The round table pane shows the traffic live.
+          message each other directly. The map marks active conversations with ⇄.
         </p>
-        <pre class="vis" aria-hidden="true"><span class="g">◆ ROUND TABLE            3 msgs</span>
+        <pre class="vis" aria-hidden="true"><span class="g">Agent messages</span>
 09:41 TO → A1: repro the failure
 09:42 A1 → TO: confirmed — stale
 09:44 A2 → A3: <span class="a">same branch, no ladder</span></pre>
@@ -379,8 +391,9 @@ inception</code></pre>
     <h3 class="sec-kicker" style="margin-top:2.6rem">Also in the box</h3>
     <ul class="more">
       <li><b>Markdown rendering.</b> Headings, bold, italic, code, lists, blockquotes, rules, links — and GFM pipe tables drawn as a box-drawn grid that fits the pane.</li>
-      <li><b>Themes.</b> Seven 256-colour palettes — Midnight (the default), Sunset, Forest, Violet, Amber, Daylight and Mono. <code class="k">/theme</code> with no argument opens a searchable picker (filter as you type, <code class="k">↑</code>/<code class="k">↓</code> to move, <code class="k">Enter</code> to apply, <code class="k">Esc</code> to close unchanged); <code class="k">/theme &lt;id&gt;</code> applies one directly, and an unknown id prints an error and changes nothing. The choice is saved to <code class="k">config.json</code> and re-read at boot; Midnight is the default and renders exactly as the TUI did before themes existed. <code class="k">daylight</code> is the high-contrast light palette, <code class="k">mono</code> is greyscale.</li>
-      <li><b>Full-screen family tree.</b> <code class="k">Ctrl+A</code> gives the agent map the whole body — the transcript and the round table step aside — and the live-work filter is bypassed, so the tree shows the <em>whole</em> family, idle and cancelled agents included, with every link kept.</li>
+      <li><b>Themes.</b> Eight themes — Midnight (the default), Sunset, Forest, Violet, Amber, Daylight, Light and Mono. <code class="k">/theme</code> with no argument opens a searchable picker (filter as you type, <code class="k">↑</code>/<code class="k">↓</code> to move, <code class="k">Enter</code> to apply, <code class="k">Esc</code> to close unchanged); <code class="k">/theme &lt;id&gt;</code> applies one directly, and an unknown id prints an error and changes nothing. The choice is saved to <code class="k">config.json</code> and re-read at boot; Midnight is the default and renders exactly as the TUI did before themes existed. <code class="k">daylight</code> is the high-contrast light palette, <code class="k">mono</code> is greyscale.</li>
+      <li><b>Pane controls.</b> Tab switches focus. Use the arrow keys to select an agent, Ctrl+B to hide the map and Ctrl+E to inspect a tool group.</li>
+      <li><b>Full-screen family tree.</b> <code class="k">Ctrl+A</code> gives the agent map the whole body — the transcript steps aside — and the live-work filter is bypassed, so the tree shows the <em>whole</em> family, idle and cancelled agents included, with every link kept.</li>
       <li><b>One-shot print mode.</b> <code class="k">inception -p "&lt;message&gt;"</code> streams TO's answer to stdout, concise activity to stderr, and exits 0 or 1 — scriptable.</li>
       <li><b>Zero runtime dependencies.</b> <code class="k">package.json</code> has dev dependencies only (types + a type checker); tests run on Bun's built-in runner. The compiled binary embeds Bun and the whole harness.</li>
       <li><b>Session tabs.</b> <code class="k">/new</code> creates a session and attaches you to it; <code class="k">Ctrl+N</code> cycles forward. The tab strip itself is not drawn yet.</li>
@@ -396,7 +409,7 @@ inception</code></pre>
     <div class="foot-grid">
       <p style="margin:0">
         <span aria-hidden="true" class="brand-face">≽^•⩊•^≼</span>
-        INCEPTION v0.1.17 — built with <a href="https://bun.sh" target="_blank" rel="noopener">Bun</a>.
+        INCEPTION v0.1.18 — built with <a href="https://bun.sh" target="_blank" rel="noopener">Bun</a>.
       </p>
       <ul class="foot-links">
         <li><a href="https://github.com/Nitrous-0xide/inception" target="_blank" rel="noopener">Repository</a></li>

@@ -1,0 +1,310 @@
+# Release on version tags. Manual runs default to verification only.
+# WHY THIS WORKFLOW EXISTS — the v0.1.17 regression it is designed to catch:
+#
+#   The v0.1.17 install.sh asset was published as CRLF (4,348 bytes, 125 CRLF).
+#   `dash -n` on it: exit 2, "15: Syntax error: word unexpected" — the script
+#   died at the first `case ... in` on every Linux box, before downloading
+#   anything.  It was silently normalised to LF (4,223 bytes) ~16 minutes
+#   later.  Root cause: `core.autocrlf=true` on the Windows dev box re-added
+#   CRs to the working tree, and the old build copied install.sh verbatim.
+#
+#   THE GUARDS (all of them, in order):
+#     1. .gitattributes pins `*.sh text eol=lf`, so the runner's checkout is LF.
+#     2. scripts/build-release.sh stages it with `tr -d '\r'` — never a bare cp.
+#     3. The "verify release assets" step below asserts ZERO 0x0D bytes in
+#        dist/install.sh, that it is byte-identical to the worktree copy, and
+#        that `dash -n` and `sh -n` both exit 0.
+#     4. AFTER publishing, the asset is downloaded back from the release and
+#        re-asserted (zero CR bytes + sha256 match).  This is the check that
+#        would have caught v0.1.17 — it tests what users actually download,
+#        not what we think we uploaded.
+#
+#   VACUITY TRAP, and how this file avoids it: two of the eleven assertions in
+#   test/release-assets.test.ts early-return when `dist/install.sh` is absent
+#   (`if (!existsSync(distInstall)) return;`), so on a clean checkout they
+#   PASS WITHOUT TESTING ANYTHING.  That is why this workflow runs that test
+#   file a SECOND time *after* the build, when the staged asset exists and the
+#   assertions are real.  Do not "simplify" that away.
+#
+# KNOWN RISKS — read before enabling:
+#   * `bun build --compile` for 4 targets downloads the cross-compile runtimes
+#     for the 3 targets that are not the runner's own (linux-x64 is native;
+#     linux-arm64, windows-x64, windows-arm64 are fetched).  On the dev box
+#     that cache is ~315 MB.  GitHub-hosted runners have network, so this
+#     works, but it is the slowest and most network-dependent step.
+#   * The arm64 binaries are BUILD-ONLY verified here: there is no arm64
+#     emulation on the runner, so `--version` is only executed for the
+#     runner's own architecture.  Do not claim arm64 is smoke-tested.
+#   * `SHA256SUMS` covers only the 4 binaries (see scripts/build-release.sh).
+#     install.sh / install.ps1 have no published hash, so a post-publish swap
+#     of the installer is invisible to `sha256sum -c` — only the GitHub API
+#     `digest` field shows it.  The CR assertion below is therefore the only
+#     automated guard on the installer bytes.  (Extending SHA256SUMS would
+#     mean editing scripts/build-release.sh — not this workflow's call.)
+#   * src/version.ts and package.json carry the version as a literal string;
+#     nothing embeds the commit hash.  THE TAG MUST POINT AT THE COMMIT THAT
+#     BUMPS THE VERSION.  The "tag matches VERSION" step enforces that.
+#   * The release notes are NOT generated here.  `--notes-file` takes a file
+#     TO has written and reviewed; this workflow refuses to publish without
+#     one rather than inventing release prose.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Actually create the GitHub release (false = dry run: build + verify only)"
+        type: boolean
+        default: false
+
+# Least privilege at the top; the publish job widens it below.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1 — the same gate as CI, so a red tree can never produce a release.
+  # ---------------------------------------------------------------------------
+  gate:
+    name: gate (typecheck + full suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      INCEPTION_SHELL: bash
+      INCEPTION_BASH: /bin/bash
+      # Same frame-pin drift gate as ci.yml: check, never write.
+      PINS_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: |
+          set -o pipefail
+          bun test 2>&1 | tee bun-test.log
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bun-test-log
+          path: bun-test.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Job 2 — build the 7 assets and verify them BEFORE anything is published.
+  # ---------------------------------------------------------------------------
+  build:
+    name: build + verify assets
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      INCEPTION_SHELL: bash
+      INCEPTION_BASH: /bin/bash
+      PINS_CHECK: "1"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # The binaries embed VERSION from src/version.ts.  If the tag and the
+      # source disagree, the release is mislabelled — stop here.
+      - name: Tag matches src/version.ts and package.json
+        id: version
+        run: |
+          set -euo pipefail
+          SRC=$(sed -n 's/.*VERSION = "\([0-9][^"]*\)".*/\1/p' src/version.ts | head -1)
+          PKG=$(sed -n 's/.*"version": "\([0-9][^"]*\)".*/\1/p' package.json | head -1)
+          echo "src/version.ts=$SRC  package.json=$PKG  ref=$GITHUB_REF_NAME"
+          test -n "$SRC" || { echo "::error::could not read VERSION from src/version.ts"; exit 1; }
+          test "$SRC" = "$PKG" || { echo "::error::version mismatch: src=$SRC package.json=$PKG"; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            test "v$SRC" = "$GITHUB_REF_NAME" || {
+              echo "::error::tag $GITHUB_REF_NAME does not match v$SRC — the tag must point at the version bump commit"
+              exit 1
+            }
+          fi
+          echo "version=$SRC" >> "$GITHUB_OUTPUT"
+
+      # Cross-compiles 4 targets (see the KNOWN RISKS header).
+      - name: Build release assets
+        run: bash scripts/build-release.sh
+
+      # THE CR-BYTE GUARD.  This is the assertion that would have failed
+      # v0.1.17 loudly instead of shipping a broken installer.
+      - name: Assert install.sh is LF-only and parses
+        run: |
+          set -euo pipefail
+          f=dist/install.sh
+          test -f "$f" || { echo "::error::$f was not produced"; exit 1; }
+
+          # Count 0x0D bytes with od (no dependency on grep's binary handling).
+          CR=$(od -An -v -tu1 "$f" | tr -s ' ' '\n' | grep -c '^13$' || true)
+          BYTES=$(wc -c < "$f")
+          echo "dist/install.sh: $BYTES bytes, $CR carriage returns"
+          if [ "$CR" -ne 0 ]; then
+            echo "::error::dist/install.sh contains $CR carriage-return bytes — a CRLF install.sh is fatal on Linux (v0.1.17 regression). Refusing to publish."
+            grep -n $'\r' "$f" | head -5 || true
+            exit 1
+          fi
+
+          # Must be byte-identical to the LF worktree copy (no silent edits).
+          if ! cmp -s install.sh "$f"; then
+            echo "::error::dist/install.sh differs from the worktree install.sh"
+            exit 1
+          fi
+
+          # Both shells must be able to parse it.  `dash -n` is the one that
+          # caught v0.1.17 (exit 2 at the `case ... in` line).
+          sh -n "$f"
+          dash -n "$f"
+          bash -n "$f"
+
+          # install.ps1 is the Windows installer and is EXPECTED to be CRLF.
+          PSCR=$(od -An -v -tu1 dist/install.ps1 | tr -s ' ' '\n' | grep -c '^13$' || true)
+          echo "dist/install.ps1: $(wc -c < dist/install.ps1) bytes, $PSCR carriage returns (expected > 0)"
+          test "$PSCR" -gt 0 || echo "::warning::install.ps1 has no CR bytes — .gitattributes pins *.ps1 to eol=crlf, check the checkout"
+
+      - name: Verify the checksum manifest covers the binaries
+        run: |
+          set -euo pipefail
+          cd dist
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+          # 4 binaries, 7 assets total.
+          test "$(wc -l < SHA256SUMS)" -eq 4 || { echo "::error::SHA256SUMS should list exactly the 4 binaries"; exit 1; }
+          for a in inception-linux-x64 inception-linux-arm64 \
+                   inception-windows-x64.exe inception-windows-arm64.exe \
+                   install.sh install.ps1 SHA256SUMS; do
+            test -s "$a" || { echo "::error::missing release asset: $a"; exit 1; }
+          done
+          ls -l
+
+      # The vacuity fix: run the asset tests NOW, with dist/ populated, so the
+      # two `if (!existsSync(distInstall)) return;` assertions actually assert.
+      - name: Re-run the release-asset tests against the staged dist/
+        run: bun test test/release-assets.test.ts
+
+      - name: Smoke-test the native binary
+        run: |
+          set -euo pipefail
+          chmod +x dist/inception-linux-x64
+          ./dist/inception-linux-x64 --version
+          # The arm64 binary is build-only verified: no emulation on the runner.
+          echo "arm64 binary present: $(wc -c < dist/inception-linux-arm64) bytes (not executed — build-only check)"
+
+      - name: Upload assets as workflow artifacts (dry-run safe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            dist/inception-linux-x64
+            dist/inception-linux-arm64
+            dist/inception-windows-x64.exe
+            dist/inception-windows-arm64.exe
+            dist/install.sh
+            dist/install.ps1
+            dist/SHA256SUMS
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Job 3 — publish.  Tag push only; workflow_dispatch needs publish = true.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: publish GitHub release
+    needs: build
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Check reviewed release notes
+        run: test -s "docs/releases/${GITHUB_REF_NAME}.md"
+
+      - name: Create the release and upload the 7 assets
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            --title "INCEPTION $TAG" \
+            --notes-file "docs/releases/${TAG}.md" \
+            --verify-tag \
+            dist/inception-linux-x64 \
+            dist/inception-linux-arm64 \
+            dist/inception-windows-x64.exe \
+            dist/inception-windows-arm64.exe \
+            dist/install.sh \
+            dist/install.ps1 \
+            dist/SHA256SUMS
+
+      # THE POST-PUBLISH GUARD — assert what users actually download.
+      # This is the check that would have caught the v0.1.17 CRLF asset: the
+      # upload is not proof, the served bytes are.
+      - name: Re-download the published install.sh and assert LF-only
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p verify
+          gh release download "$TAG" --pattern install.sh --dir verify
+          f=verify/install.sh
+          CR=$(od -An -v -tu1 "$f" | tr -s ' ' '\n' | grep -c '^13$' || true)
+          echo "published install.sh: $(wc -c < "$f") bytes, $CR carriage returns"
+          if [ "$CR" -ne 0 ]; then
+            echo "::error::the PUBLISHED install.sh has $CR CR bytes — v0.1.17 regression. Re-upload the LF copy and open an incident note."
+            exit 1
+          fi
+          cmp -s dist/install.sh "$f" || { echo "::error::published install.sh is not byte-identical to the built one"; exit 1; }
+          dash -n "$f"
+          # The 4 binaries are covered by SHA256SUMS; confirm the served hashes
+          # match the manifest we published.
+          gh release download "$TAG" --pattern SHA256SUMS --dir verify
+          # Hard check, not a note: the served binaries must hash to the manifest
+          # we published.  SHA256SUMS names the 4 binaries, so they have to be
+          # present next to it — copy them in from the artifact we uploaded.
+          cp dist/inception-linux-x64 dist/inception-linux-arm64 \
+             dist/inception-windows-x64.exe dist/inception-windows-arm64.exe verify/
+          if ! ( cd verify && sha256sum -c SHA256SUMS ); then
+            echo "::error::a PUBLISHED binary does not match the published SHA256SUMS. Re-upload from the release-assets artifact."
+            exit 1
+          fi
+          echo "note: install.sh / install.ps1 are NOT in SHA256SUMS (see KNOWN RISKS) — the CR assertion above is their only automated guard."

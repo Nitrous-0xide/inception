@@ -24,13 +24,16 @@
  *   - `state.collapsed` (Ctrl+T) folds the streaming "thinking" block to a single
  *     `… thinking (N chars)` line and tool_call / tool_result rows to one line each.
  *
- * Right pane: ONE `◆ AGENT MAP` section — a plain-CLI, top-down FAMILY TREE
- * (`├─ ` / `└─ ` / `│  ` connectors, one agent per row, `⇄ peer` on a talking
- * sender's row) — above the bottom-anchored `◆ ROUND TABLE` section. The same
- * tree is the map in full screen (Ctrl+A) too; it is the ONLY map renderer.
- * Rows come from `renderFamilyTree()` in ./mapview, which is pure layout; this
- * module colours the role-tagged spans, applies the selected (`▸ `, bg 236) /
- * talking (bg 235) backgrounds and pads every row.
+ * Right pane: ONE `◆ AGENT MAP` section — the BOXED GENEALOGY CHART (a box per
+ * agent drawn with `┌ ┐ └ ┘ ─ │ ┬ ┴`, one horizontal band per generation, root
+ * at the top, orthogonal connector rows between the bands, `⇄ peer` on a
+ * talking sender's row) — above the bottom-anchored `◆ ROUND TABLE` section.
+ * The same chart is the map in full screen (Ctrl+A) too; it is the ONLY map
+ * renderer. Rows come from `renderFamilyTree()` in ./mapview, which is pure
+ * layout; this module colours the role-tagged spans, applies the selection
+ * (box frame in `accent` + bold, `selectionBg` band on the box's rows) and
+ * talking (`talkingBg()`) backgrounds and pads every row. There is no `▸ `
+ * caret on a map row any more — it would shift the box frame.
  *
  * Narrow terminals (< 30 cols) stack the map pane above the conversation.
  * The renderer never reads the clock: animation is driven purely by
@@ -65,7 +68,7 @@ import {
 import { CAT_FACE_ONE_LINE, CAT_FACE_ONE_LINE_WIDTH, LOGO_PINK } from "./logo";
 import { statusGlyph, statusLabel } from "./tree";
 import { markdownLines } from "./markdown";
-import { renderFamilyTree, mapRowText, type MapRow, type MapSpan } from "./mapview";
+import { renderFamilyTree, type MapRow, type MapSpan } from "./mapview";
 import { clampModelPickerSelection, visibleModelItems } from "./modelpick";
 import { renderMenu, type MenuRoles } from "./menu";
 import { DEFAULT_THEME_ID, getTheme, resolveThemeId, type Theme, type ThemeRoles } from "./theme";
@@ -205,7 +208,7 @@ function layerRamp(): readonly number[] {
 
 function layerColor(layer: number): number {
 	const ramp = layerRamp();
-	if (!Number.isFinite(layer) || layer < 0) return 245;
+	if (!Number.isFinite(layer) || layer < 0) return CURRENT_ROLES.muted;
 	return ramp[Math.floor(layer)] ?? ramp[ramp.length - 1] ?? 60;
 }
 
@@ -269,7 +272,7 @@ function animPhase(tick: unknown, period: number, offset = 0): number {
 
 /** Colour `colors[phase]` for the given tick. */
 function cycleColor(tick: unknown, colors: readonly number[], offset = 0): number {
-	if (colors.length === 0) return 245;
+	if (colors.length === 0) return CURRENT_ROLES.muted;
 	return colors[animPhase(tick, colors.length, offset) % colors.length]!;
 }
 
@@ -346,6 +349,7 @@ function hintGrey(): number {
 
 /** Key-cap labels in the footer hint rail: five below `textDim` (250 in midnight). */
 function hintKeyGrey(): number {
+	if (lightInk()) return CURRENT_ROLES.text;
 	return greyStep(CURRENT_ROLES.textDim, -5);
 }
 
@@ -649,9 +653,7 @@ function renderHeader(state: ClientState, W: number, splitCol?: number): string 
 	const title = oneLine(clean(state.session?.title ?? ""), 40);
 	const tick = tickOf(state);
 
-	// Clean rounded top border: only the brand, the session title and the
-	// connection state — the session id and counters live in the panes below
-	// (or /providers) so the top bar stays calm.
+	// Keep the title here and the live status in the prompt border.
 	const headSegs: Seg[] = [
 		// The brand mark: the ASCII cat face, walking through LOGO_PINK.
 		{ text: CAT_FACE_ONE_LINE, codes: [ANSI.bold, fg(cycleColor(tick, logoRamp()))] },
@@ -664,16 +666,9 @@ function renderHeader(state: ClientState, W: number, splitCol?: number): string 
 				{ text: title, codes: [fg(CURRENT_ROLES.text)] },
 			]
 		: [];
-	const connSegs: Seg[] = state.connected
-		? [
-				{ text: "●", codes: [fg(CURRENT_ROLES.ok)] },
-				{ text: " connected ", codes: [fg(CURRENT_ROLES.ok)] },
-			]
-		: [
-				{ text: "○", codes: [fg(CURRENT_ROLES.error)] },
-				{ text: " offline ", codes: [fg(CURRENT_ROLES.error)] },
-			];
-	const rightSegs: Seg[] = [{ text: " ", codes: [] }, ...connSegs];
+	const rightSegs: Seg[] = state.connected
+		? [{ text: " /help ", codes: [fg(hintKeyGrey())] }]
+		: [{ text: " ○ offline ", codes: [fg(CURRENT_ROLES.error)] }];
 	const leftWith: Seg[] = [
 		{ text: " ", codes: [] },
 		...headSegs,
@@ -685,8 +680,7 @@ function renderHeader(state: ClientState, W: number, splitCol?: number): string 
 	const lwWith = segsWidth(leftWith);
 	const lwWithout = segsWidth(leftWithout);
 	const rw = segsWidth(rightSegs);
-	// Fit priority: full brand + title + connection, then drop the title, then
-	// drop the connection so INCEPTION survives on the narrowest terminals.
+	// Drop the title first on small screens.
 	if (lwWith + rw + 1 <= inner) return composeBorder(leftWith, rightSegs, W, "╭", "╮", splitCol);
 	if (lwWithout + rw + 1 <= inner) return composeBorder(leftWithout, rightSegs, W, "╭", "╮", splitCol);
 	return composeBorder(leftWithout, [], W, "╭", "╮", splitCol);
@@ -760,6 +754,10 @@ function bodyFromPlain(
 }
 
 /** Markdown body lines for a block; never throws, never exceeds `wrapW`. */
+function lightInk(): boolean {
+	return CURRENT_THEME_ID === "light" || CURRENT_THEME_ID === "daylight";
+}
+
 function bodyFromMarkdown(text: string, wrapW: number, fallbackCodes: string[]): Seg[][] {
 	let lines: Seg[][] = [];
 	try {
@@ -768,7 +766,13 @@ function bodyFromMarkdown(text: string, wrapW: number, fallbackCodes: string[]):
 			for (const line of raw) {
 				const segs: Seg[] = [];
 				for (const s of Array.isArray(line) ? line : []) {
-					const codes = Array.isArray(s?.codes) && s.codes.length ? s.codes : fallbackCodes;
+					let codes = Array.isArray(s?.codes) && s.codes.length ? s.codes : fallbackCodes;
+					if (lightInk() && codes !== fallbackCodes) {
+						codes = codes.filter(c => c !== ANSI.dim).map(c => {
+							if (c === fg(240) || c === fg(245)) return fg(CURRENT_ROLES.textDim);
+							return c.startsWith("\x1b[38;") ? fg(CURRENT_ROLES.info) : c;
+						});
+					}
 					segs.push({ text: String(s?.text ?? ""), codes });
 				}
 				lines.push(segs);
@@ -911,7 +915,8 @@ interface EntryCtx {
  * the same blockLines/fitLine machinery as every other transcript row so the
  * exact-width invariant holds at any pane width.
  */
-function toolRunSummary(entries: LogEntry[], w: number, showTs: boolean): string[] {
+function toolRunSummary(entries: LogEntry[], w: number, showTs: boolean, selected: boolean): string[] {
+	let results = 0;
 	const counts = new Map<string, number>();
 	let calls = 0;
 	let failed = 0;
@@ -927,8 +932,9 @@ function toolRunSummary(entries: LogEntry[], w: number, showTs: boolean): string
 			calls++;
 			const rawName = clean(entry.name ?? "").trim() || "tool";
 			counts.set(rawName, (counts.get(rawName) ?? 0) + 1);
-		} else if (entry.type === "tool_result" && entry.ok === false) {
-			failed++;
+		} else if (entry.type === "tool_result") {
+			results++;
+			if (entry.ok === false) failed++;
 		}
 	}
 	// Same per-name clamp as a single tool_call row, so a pathological tool name
@@ -939,8 +945,10 @@ function toolRunSummary(entries: LogEntry[], w: number, showTs: boolean): string
 		parts.push(`${truncatePlain(rawName, nameBudget)} ×${n}`);
 	}
 	const summary = parts.join(" · ");
+	const glyph = failed ? "[✕]" : results < calls ? "[⚙]" : "[✓]";
+	const ink = failed ? CURRENT_ROLES.error : results < calls ? CURRENT_ROLES.warn : CURRENT_ROLES.ok;
 	const firstPrefix: Seg[] = [
-		{ text: "⚙ ", codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] },
+		{ text: `${selected ? "▸ " : ""}${glyph} `, codes: [ANSI.bold, fg(ink)] },
 		{ text: `${calls} tool call${calls === 1 ? "" : "s"}`, codes: [ANSI.bold, fg(CURRENT_ROLES.warn)] },
 		{ text: " · ", codes: [fg(CURRENT_ROLES.faint)] },
 	];
@@ -1655,6 +1663,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const scrollOffset = Math.max(0, scrollRaw);
 
 	const allLines: string[] = [];
+	let cursorRow = -1;
 	if (agent) {
 		const rawEntries = state.logs?.[agentId];
 		const entries = Array.isArray(rawEntries) ? rawEntries : [];
@@ -1665,32 +1674,20 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 				i++;
 				continue;
 			}
-			const bucket = speakerBucket(entry);
-			// R1: in collapsed mode a run of consecutive tool entries holding at
-			// least ONE tool_call folds into ONE counted summary row — a lone call
-			// (+ its result) reads `⚙ 1 tool call · read ×1`, exactly like a
-			// multi-call run reads `⚙ 4 tool calls · shell ×3 · read ×1`, instead of
-			// spilling the call args and a `↳` result row. A run with no CALL at
-			// all (an orphan tool_result) still renders per-entry, and expanded
-			// mode never folds.
-			if (collapsed && bucket === "tool") {
-				let j = i;
-				let calls = 0;
-				while (j < entries.length) {
-					const e = entries[j];
-					if (!e || typeof e !== "object") {
-						j++;
-						continue;
-					}
-					if (speakerBucket(e) !== "tool") break;
-					if (e.type === "tool_call") calls++;
-					j++;
+			// Start at a call so an orphan result is still readable on its own.
+			if (collapsed && entry.type === "tool_call") {
+				let j = i + 1;
+				while (entries[j] && speakerBucket(entries[j]!) === "tool") j++;
+				const selected = !!state.toolCursor && state.toolCursor === entry.id;
+				if (selected) cursorRow = allLines.length;
+				const run = entries.slice(i, j);
+				allLines.push(...toolRunSummary(run, w, showTs, selected));
+				if (state.expandedTools?.has(entry.id)) {
+					// Reuse the expanded memo slot; cursor styling belongs only to the summary.
+					for (const item of run) allLines.push(...entryLines(item, { ...ctx, collapsed: false }));
 				}
-				if (calls >= 1) {
-					allLines.push(...toolRunSummary(entries.slice(i, j), w, showTs));
-					i = j;
-					continue;
-				}
+				i = j;
+				continue;
 			}
 			// Clean transcript: entries sit directly on top of each other. The
 			// speaker bar + label already separate people, so there are no blank
@@ -1706,7 +1703,7 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const chrome = 1;
 	const viewH = Math.max(0, h - chrome);
 	const maxOffset = Math.max(0, allLines.length - viewH);
-	const off = Math.min(scrollOffset, maxOffset);
+	const off = cursorRow >= 0 && !scrollOffset ? Math.max(0, maxOffset - cursorRow) : Math.min(scrollOffset, maxOffset);
 
 	// ---- Title row
 	const collapsedFull = paint(" ⌄ details collapsed (Ctrl+T) ", [
@@ -1851,10 +1848,10 @@ function sectionHeader(title: string, right: string | null, w: number, color: nu
 	// count metadata right-aligned at the pane edge — no decorative `────` ruler
 	// competing with the map. If the counts do not fit beside the title they are
 	// dropped rather than truncated into noise.
-	const left = paint("◆", [ANSI.bold, fg(110)]) + paint(` ${title}`, [ANSI.bold, fg(color)]);
+	const left = paint("◆", [ANSI.bold, fg(color)]) + paint(` ${title}`, [ANSI.bold, fg(color)]);
 	const lw = strWidth(left);
 	if (!right) return fitLine(left, w);
-	const rightStr = paint(right, [fg(242)]);
+	const rightStr = paint(right, [fg(lightInk() ? CURRENT_ROLES.textDim : 242)]);
 	const rw = strWidth(rightStr);
 	if (lw + rw + 2 <= w) return fitLine(left + " ".repeat(w - lw - rw) + rightStr, w);
 	return fitLine(left, w);
@@ -1864,15 +1861,51 @@ function sectionHeader(title: string, right: string | null, w: number, color: nu
  * Map a `MapSpan` role onto ANSI codes (selection-aware).
  *
  * Colours come from the active theme's roles (`CURRENT_ROLES`), never from a
- * literal: `faint` for the tree's connector prefix, `accent` for the `⇄` peer
- * marker, `textDim` for the italic task snippet, and the layer ramp /
- * status colours through `layerColor()` / `statusColor()`.
+ * literal — so `/theme` recolours the whole map:
+ *
+ *   `box`        the genealogy box FRAME (`┌ ┐ └ ┘ ─ │ ┬ ┴`) -> `rule`, the role
+ *                every other border in the TUI already uses, so a box reads as
+ *                chrome rather than as content; the SELECTED box's frame is
+ *                `accent` + bold (the caret is gone, this is what says "here").
+ *   `connector`  the orthogonal rails between generations -> `accentSoft`, a
+ *                colour of its own beside the `rule` frame (as in the reference
+ *                where the rails are coloured and the boxes are not).
+ *   `layer` / `name` / `status`  the layer ramp and the status colours, through
+ *                `layerColor()` / `statusColor()`.
+ *   `peer`       `accent` for the `⇄` marker; `task` `textDim` + italic;
+ *   `more`       `muted` + italic for the `… N more agents` overflow row.
+ *   `prefix` / `wire` / `dot`  legacy roles: no layout emits them any more (the
+ *                `├─ ` list and the `══●══` wire rows are gone) but the cases
+ *                stay, so an old `MapRow` cannot crash or type-break.
  */
 function mapSpanCodes(span: MapSpan, selected: boolean, tick = 0): string[] {
 	const layer = typeof span?.layer === "number" && Number.isFinite(span.layer) ? span.layer : 0;
-	switch (span?.role) {
+	// The role is read as a plain string on purpose: the `MapRole` union lives in
+	// ./mapview and gains `box` / `connector` there. Widening here means this file
+	// compiles — and falls through to `default` for anything it does not know —
+	// whichever side of that edit lands first.
+	const role: string = typeof span?.role === "string" ? span.role : "";
+	switch (role) {
+		case "box":
+			// The boxed genealogy chart's FRAME: structure, not text. `rule` is the
+			// role the app's own borders, pane dividers and dialog rails use, and it
+			// is deliberately dim (midnight 238, 2.2:1 on black; daylight 249) so a
+			// box never out-shouts the agent NAME inside it (bold + the layer ramp).
+			// The SELECTED box's frame is `accent` + bold instead: with the `▸ `
+			// caret gone, the frame colour is what makes the selection unmistakable
+			// (accent on selectionBg: midnight 5.8:1, daylight 4.3:1, mono 8.4:1).
+			return selected
+				? [ANSI.bold, fg(CURRENT_ROLES.accent)]
+				: [fg(CURRENT_ROLES.rule)];
+		case "connector":
+			// The orthogonal rails between generations: a DISTINCT colour from the
+			// box frame. `accentSoft` is the secondary accent (hints, counters) — it
+			// has a hue of its own beside `rule` in the five chromatic themes and a
+			// clear lightness gap in `mono` (250 vs 238), and it clears 5.6:1 on
+			// daylight's white as well as 8.8:1 on midnight's black.
+			return [fg(CURRENT_ROLES.accentSoft)];
 		case "prefix":
-			// The family-tree connector (`├─ ` / `└─ ` / `│  `): structure, not text.
+			// Legacy family-tree connector (`├─ ` / `└─ ` / `│  `): structure, not text.
 			return [fg(selected ? CURRENT_ROLES.textDim : CURRENT_ROLES.faint)];
 		case "layer":
 			return [fg(layerColor(layer))];
@@ -1901,106 +1934,107 @@ function mapSpanCodes(span: MapSpan, selected: boolean, tick = 0): string[] {
 }
 
 /**
- * Colour one `MapRow`. Selection highlights the whole row with the theme's
- * `selectionBg` (midnight: 236) and marks it with a `▸ ` in place of the leading
- * two-column pad; talking rows get the derived `talkingBg()` (one step darker —
- * midnight: 235). Both are read from `CURRENT_ROLES` so the row band follows
- * the active theme, like the span foregrounds `mapSpanCodes` paints.
+ * Roles that carry AGENT CONTENT — a row with any of these on it is a real map
+ * row, not chart geometry.
+ */
+const MAP_CONTENT_ROLES: ReadonlySet<string> = new Set([
+	"name",
+	"layer",
+	"status",
+	"peer",
+	"task",
+	"more",
+]);
+
+/**
+ * True when a map row is a CONNECTOR RAIL — it carries the orthogonal rails
+ * between two generations of boxes and no agent content. Such a row is pure
+ * geometry: a selection or talking background band across it would paint a
+ * stripe through the chart, so `mapRowLine` never puts one there.
+ *
+ * A rail is recognised by "has a `connector` span AND no content role", not by
+ * "every span is `connector`": the layout is free to pad a rail row, and a
+ * `pad`/`sep` span must not turn it back into a row that can take a band.
+ */
+function mapRowIsRail(row: MapRow): boolean {
+	const spans = Array.isArray(row?.spans) ? row.spans : [];
+	if (spans.length === 0) return false;
+	let rail = false;
+	for (const s of spans) {
+		if (!s) continue;
+		const role = String(s.role ?? "");
+		if (MAP_CONTENT_ROLES.has(role)) return false;
+		if (role === "connector") rail = true;
+	}
+	return rail;
+}
+
+/**
+ * How many boxes a map row belongs to. A band can hold SEVERAL boxes side by
+ * side, and then one physical row carries all their frames — so a row's
+ * `agentId` only names one of them, and lighting the whole row would light the
+ * wrong box too. Counting the frame glyphs is the honest way to tell:
+ *
+ *   top / bottom border row  one `┌` or `└` per box
+ *   content row              two `│` per box (the fence on either side)
+ *
+ * Returns 0 when the row is not box geometry at all.
+ */
+function mapRowBoxCount(row: MapRow): number {
+	const spans = Array.isArray(row?.spans) ? row.spans : [];
+	let text = "";
+	for (const s of spans) if (s && typeof s.text === "string") text += s.text;
+	const opens = (text.match(/[┌└]/g) ?? []).length;
+	if (opens > 0) return opens;
+	return Math.floor((text.match(/│/g) ?? []).length / 2);
+}
+
+/**
+ * Colour one `MapRow` of the boxed genealogy chart.
+ *
+ * SELECTION is carried by COLOUR, not by a caret. The old `▸ ` gutter swap is
+ * gone: it was 2 columns wide, and on a box row it would push the frame one
+ * column right and break the geometry the layout computed. What marks the
+ * selected agent instead is (a) the box FRAME turning `accent` + bold — see the
+ * `box` case in `mapSpanCodes` — and (b) the theme's `selectionBg` band on the
+ * box's rows. The layout may mark all three rows of the box (frame, content,
+ * frame) `selected`; `renderRightPane` also promotes the box's sibling rows by
+ * `agentId`, so the whole box lights up either way.
+ *
+ * Talking rows (an agent with an active link) get the derived `talkingBg()`
+ * (one step darker than `selectionBg` — midnight: 235). Both bands come from
+ * `CURRENT_ROLES`, so they follow the active theme, like the span foregrounds
+ * `mapSpanCodes` paints. Neither band is ever drawn on a connector rail.
+ *
+ * The row's plain text is untouched — no span is added, dropped or resized —
+ * and the result is still `fitLine(..., w)`, so every row is exactly `w` cols.
  */
 function mapRowLine(row: MapRow, w: number, tick = 0): string {
-	const selected = row?.selected === true;
-	const base = selected ? bg(CURRENT_ROLES.selectionBg) : row?.talking ? bg(talkingBg()) : "";
+	const rail = mapRowIsRail(row);
+	const selected = !rail && row?.selected === true;
+	const perBox = selected && row.spans.some(span => span.selectedBox);
+	const base = perBox ? "" : selected
+		? bg(CURRENT_ROLES.selectionBg)
+		: !rail && row?.talking
+			? bg(talkingBg())
+			: "";
 	const spans = Array.isArray(row?.spans) ? row.spans : [];
 	const segs: Seg[] = [];
 	for (const span of spans) {
 		if (!span || typeof span.text !== "string" || span.text === "") continue;
-		segs.push({ text: span.text, codes: mapSpanCodes(span, selected, tick) });
-	}
-
-	// The map layout does not carry the selection marker itself: put `▸ ` in the
-	// leading two-column pad (same width), or prepend it if there is no pad.
-	let alreadyMarked = false;
-	try {
-		alreadyMarked = mapRowText(row).trimStart().startsWith("▸");
-	} catch {
-		alreadyMarked = false;
-	}
-	if (selected && !alreadyMarked) {
-		const first = segs[0];
-		if (first && plainWidth(first.text) === 2 && first.text.trim() === "") {
-			segs[0] = { text: "▸ ", codes: [ANSI.bold, fg(111)] };
-		} else {
-			segs.unshift({ text: "▸ ", codes: [ANSI.bold, fg(111)] });
-		}
+		const lit = perBox ? !!span.selectedBox : selected;
+		const codes = mapSpanCodes(span, lit, tick);
+		if (perBox && lit) codes.unshift(bg(CURRENT_ROLES.selectionBg));
+		if (lightInk() && (lit || base) && span.role !== "box") codes.push(fg(CURRENT_ROLES.selectionFg));
+		segs.push({ text: span.text, codes });
 	}
 	return fitLine(renderSegs(segs, base), w);
 }
 
-/** One ROUND TABLE row: `HH:MM A[L1] → B[L2]: preview`. */
-function wireLine(msg: WireMessage, w: number, tick = 0, newest = false): string {
-	const showChips = w >= 38;
-	const ts = safeClock(msg.ts) + " ";
-	const fromName = clean(msg.fromName ?? "?");
-	const toName = clean(msg.toName ?? "?");
-	const fl = Number.isFinite(msg.fromLayer) ? Math.floor(msg.fromLayer) : 0;
-	const tl = Number.isFinite(msg.toLayer) ? Math.floor(msg.toLayer) : 0;
-	const chipW = showChips ? 8 : 0;
-	const fixed = 6 + chipW + 3 + 2; // clock, chips, " → ", ": "
-	const each = Math.max(2, Math.min(12, Math.floor(Math.max(4, w - fixed - 6) / 2)));
-	const from = truncatePlain(fromName, Math.min(plainWidth(fromName), each));
-	const to = truncatePlain(toName, Math.min(plainWidth(toName), each));
-	const used = fixed + plainWidth(from) + plainWidth(to);
-	const previewW = w - used;
-
-	// R4: every round-table row is steady — no shimmering "newest" row; the
-	// newest entry is simply the last one at the bottom.
-	const segs: Seg[] = [
-		{ text: ts, codes: [fg(240)] },
-		{ text: from, codes: [ANSI.bold, fg(layerColor(fl))] },
-	];
-	if (showChips) segs.push({ text: `[L${fl}]`, codes: [fg(242)] });
-	segs.push({ text: " → ", codes: [fg(244)] });
-	segs.push({ text: to, codes: [ANSI.bold, fg(layerColor(tl))] });
-	if (showChips) segs.push({ text: `[L${tl}]`, codes: [fg(242)] });
-	if (previewW >= 2) {
-		const pv = oneLine(clean(msg.preview ?? ""), previewW);
-		if (pv) segs.push({ text: `: ${pv}`, codes: [fg(245)] });
-	}
-	return fitLine(renderSegs(segs), w);
-}
-
-interface RightAlloc {
-	mapH: number;
-	wireH: number;
-}
-
-/**
- * Split the right-pane rows between the AGENT MAP (the lion's share) and the
- * bottom-anchored ROUND TABLE. The map keeps every row the table does not need,
- * so the round table always hugs the bottom edge of the pane.
- */
-function allocateRight(h: number, mapN: number, wireN: number): RightAlloc {
-	if (h <= 0) return { mapH: 0, wireH: 0 };
-	const hasW = wireN > 0;
-	const wantWire = hasW ? 1 + wireN : h >= 12 ? 2 : 0;
-	const wireMin = hasW ? (wireN >= 2 ? 3 : 2) : 0;
-	const mapMin = 2;
-
-	if (h <= mapMin) return { mapH: h, wireH: 0 };
-
-	let wireH = 0;
-	if (wantWire > 0) {
-		// The round table never takes more than 40% of the pane.
-		const cap = Math.max(wireMin, Math.floor(h * 0.4));
-		wireH = Math.min(wantWire, cap, Math.max(0, h - mapMin));
-		if (wireH < wireMin) wireH = Math.min(wireMin, Math.max(0, h - mapMin));
-	}
-	wireH = Math.max(0, Math.min(wireH, Math.max(0, h - mapMin)));
-	// A section header without any content row looks broken: drop the table then.
-	if (wireH === 1) wireH = 0;
-	const mapH = h - wireH;
-	return { mapH, wireH };
-}
+// The ROUND TABLE has no renderer any more: its pane rows, its `wireLine` row
+// formatter and the `allocateRight` row splitter are gone, so nothing reserves
+// a single row for it. The backend (`state.wire`, the wire events, the
+// `wire.clear` RPC) is untouched and keeps running — only the drawing stopped.
 
 function renderRightPane(state: ClientState, w: number, h: number, fullscreen = false): string[] {
 	if (h <= 0) return [];
@@ -2056,17 +2090,12 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 		);
 	}
 
-	const wire = [...(Array.isArray(state.wire) ? state.wire : [])]
-		.filter(Boolean)
-		.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0) || String(a.id ?? "").localeCompare(String(b.id ?? "")));
-
-	// Full screen (Ctrl+A): the map owns the whole body and the ROUND TABLE feed
-	// is not shown at all — every row goes to the map.
-	const { mapH, wireH } = fullscreen
-		? { mapH: h, wireH: 0 }
-		: allocateRight(h, agents.length, wire.length); // visible agents only
+	// The AGENT MAP owns EVERY row of the pane, full screen or not: the ROUND
+	// TABLE is not drawn at all, so nothing is reserved for it and `state.wire`
+	// is no longer read here (the backend still fills it — only the drawing
+	// stopped).
+	const mapH = h;
 	const mapOut: string[] = [];
-	const wireOut: string[] = [];
 
 	// ---- AGENT MAP (top)
 	if (mapH >= 1) {
@@ -2077,12 +2106,12 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 		const linksN = links.length;
 		const rightText = `${agentsN} agent${agentsN === 1 ? "" : "s"} · ${linksN} link${linksN === 1 ? "" : "s"}`;
 		const mapTitle = fullscreen ? "AGENT MAP — full screen (Ctrl+A to exit)" : "AGENT MAP";
-		mapOut.push(sectionHeader(mapTitle, rightText, w, 110, tick));
+		mapOut.push(sectionHeader(mapTitle + (state.mapFocused ? " ▸ ↑↓" : ""), rightText, w, CURRENT_ROLES.accent, tick));
 		if (contentH > 0) {
 			// "No agents at all" is the only case that shows the placeholder; a session
 			// whose agents were all cancelled still renders the TO-only map.
 			if (allAgents.length === 0) {
-				mapOut.push(fitLine(paint("  (no agents)", [fg(240), ANSI.italic]), w));
+				mapOut.push(fitLine(paint("  (no agents)", [fg(lightInk() ? CURRENT_ROLES.textDim : 240), ANSI.italic]), w));
 				for (let i = 1; i < contentH; i++) mapOut.push(fitLine("", w));
 			} else {
 				const mapOpts = {
@@ -2098,9 +2127,15 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 					links,
 					agents,
 				};
-				// The ONLY map renderer: a plain-CLI, top-down family tree
-				// (`├─ `/`└─ ` connectors, one agent per row, TO on the first row).
-				// `renderFamilyTree` is pure layout; `mapRowLine` colours the row.
+				// The ONLY map renderer: the BOXED GENEALOGY CHART in ./mapview — a
+				// box per agent (frame / content / frame) with orthogonal connector
+				// rows between the generations, root at the top. It is pure layout;
+				// `mapRowLine` colours and pads each row.
+				//
+				// A connector row is a row of its own, so `rows` is LONGER than the
+				// agent count. `contentH` is still the number of PHYSICAL rows the
+				// pane can show, so the slice below is unchanged — nothing here
+				// assumes one agent per row.
 				const body: string[] = [];
 				let rows: MapRow[] = [];
 				try {
@@ -2109,38 +2144,38 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 					rows = [];
 				}
 				const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
-				for (const row of shown) body.push(mapRowLine(row, w, tick));
+				// SELECTION SPANS THE WHOLE BOX. The chart marks its selected agent on
+				// its content row (and may mark the frame rows too); every visible row
+				// that belongs to the selected agent is promoted here, so the frame,
+				// the name and the closing rule read as ONE selected object instead of
+				// a single lit row inside an unlit frame.
+				//
+				// Two guards, both about not lighting the WRONG box:
+				//   - a connector rail carries no `agentId` (and `mapRowLine` refuses
+				//     to band a rail anyway);
+				//   - a frame row of a MULTI-box band belongs to every box on that
+				//     band at once, so promoting it by `agentId` would light its
+				//     neighbours too. `mapRowBoxCount` says how many boxes a row
+				//     carries; only a single-box row is promoted. A multi-box band
+				//     therefore still shows the selection on its content row, which
+				//     is the row the layout tags itself.
+				const selectedRowId = String(state.selectedAgentId ?? "");
+				const lit = shown.map((row) => {
+					if (!row || row.selected === true) return row;
+					if (selectedRowId === "" || String(row.agentId ?? "") !== selectedRowId) return row;
+					if (mapRowBoxCount(row) > 1) return row;
+					return { ...row, selected: true };
+				});
+				for (const row of lit) body.push(mapRowLine(row, w, tick));
 				for (let i = 0; i < contentH; i++) mapOut.push(body[i] ?? fitLine("", w));
 			}
 		}
 	}
 
-	// ---- ROUND TABLE (anchored to the bottom of the pane)
-	if (wireH >= 1) {
-		const count = wire.length > 0 ? `${wire.length} msg${wire.length === 1 ? "" : "s"}` : "empty";
-		wireOut.push(sectionHeader("ROUND TABLE", count, w, 109, tick));
-		const rows = Math.max(0, wireH - 1);
-		if (rows > 0) {
-			if (wire.length === 0) {
-				wireOut.push(fitLine(paint("  (no messages yet)", [fg(240), ANSI.italic]), w));
-				for (let i = 1; i < rows; i++) wireOut.push(fitLine("", w));
-			} else {
-				const shown = wire.slice(Math.max(0, wire.length - rows)); // newest at bottom
-				for (let i = 0; i < rows - shown.length; i++) wireOut.push(fitLine("", w));
-				for (let i = 0; i < shown.length; i++) {
-					wireOut.push(wireLine(shown[i]!, w, tick, i === shown.length - 1));
-				}
-			}
-		}
-	}
-
-	// Any spare vertical room becomes a gap between the map and the round table,
-	// so the table keeps hugging the bottom of the pane.
-	const used = mapOut.length + wireOut.length;
-	const gap = Math.max(0, h - used);
+	// There is no ROUND TABLE block here any more: no header, no counter, no
+	// placeholder, no rows. Every row the pane has goes to the map, and the pane
+	// is padded to exactly `h` rows below it so the frame height never moves.
 	const out: string[] = [...mapOut];
-	for (let i = 0; i < gap; i++) out.push(fitLine("", w));
-	for (const l of wireOut) out.push(l);
 	while (out.length < h) out.push(fitLine("", w));
 	return out.slice(0, h);
 }
@@ -2641,23 +2676,27 @@ function renderFooter(state: ClientState, W: number, boxed = false): string {
 		return fitLine(renderSegs(segs, base), W);
 	}
 
-	// Clean footer: the three hints people actually reach for, plus the send
-	// target and the active model badge. Scroll keys, quit and the rest live in
-	// /help and HELP_TEXT.
+	// Reserve space for status first; show shortcuts only when they fit intact.
+	const use = contextUseOf(state.agents?.[state.selectedAgentId]);
+	const session = oneLine(clean(state.session?.id || state.session?.title || "—"), 16);
 	const hints: Seg[] = [
-		{ text: "Tab", codes: [ANSI.bold, fg(hintKeyGrey())] },
-		{ text: " switch", codes: [fg(hintGrey())] },
-		{ text: " · ", codes: [fg(hintGrey())] },
-		{ text: "^T", codes: [ANSI.bold, fg(hintKeyGrey())] },
-		{ text: " details", codes: [fg(hintGrey())] },
-		{ text: " · ", codes: [fg(hintGrey())] },
-		{ text: "/help", codes: [ANSI.bold, fg(hintKeyGrey())] },
+		{ text: W >= 42 ? "● connected" : "●", codes: [fg(CURRENT_ROLES.ok)] },
+		{ text: use ? ` · ctx ${Math.round(use.pct)}%` : " · ctx —", codes: use ? contextGaugeCodes(use.pct) : [fg(hintGrey())] },
 	];
-	const rightSegs: Seg[] = [
-		{ text: " send → TO", codes: [ANSI.bold, fg(CURRENT_ROLES.ok)] },
-	];
-	if (badge)
-		rightSegs.push({ text: ` · ${badge}`, codes: [ANSI.bold, fg(CURRENT_ROLES.brand)] });
+	const room = W - segsWidth(hints) - 13;
+	const model = truncatePlain(badge || "model —", Math.max(1, Math.floor(room * 0.55)));
+	if (room >= 4) hints.push({ text: ` · ${model}`, codes: [ANSI.bold, fg(CURRENT_ROLES.brand)] });
+	const remaining = W - segsWidth(hints) - 10;
+	if (remaining > 0) {
+		const label = remaining >= 16 ? `session ${session}` : session;
+		hints.push({ text: ` · ${truncatePlain(label, remaining)}`, codes: [fg(CURRENT_ROLES.text)] });
+	}
+	const rightSegs: Seg[] = [];
+	const actions = state.toolCursor ? ["↑↓ group · ^E toggle · Esc done", "^E toggle", "^E"]
+		: state.mapFocused || state.mapFullscreen ? ["↑↓ agent · Tab chat", "↑↓ agent"]
+		: ["Tab focus · ^B map · ^T details · ^E group", "Tab focus · ^B map", "Tab focus"];
+	const hint = actions.find(text => plainWidth(text) + segsWidth(hints) + 8 <= W);
+	if (hint) rightSegs.push({ text: ` ${hint}`, codes: [fg(hintKeyGrey())] });
 
 	if (!boxed) {
 		const left = renderSegs([{ text: " ", codes: [] }, ...hints, { text: " ", codes: [] }]);
@@ -2703,6 +2742,7 @@ function renderFooter(state: ClientState, W: number, boxed = false): string {
  * `/theme` sees no change at all.
  */
 function dialogRoles(state: ClientState): MenuRoles {
+	if (lightInk()) return stateRoles(state);
 	return {
 		...stateRoles(state),
 		hintFg: 242,
@@ -2898,6 +2938,12 @@ function isMapFullscreen(state: ClientState): boolean {
 	return (state as ClientState & { mapFullscreen?: boolean }).mapFullscreen === true;
 }
 
+function surface(line: string, rgb?: string): string {
+	if (!rgb) return line;
+	const base = `\x1b[48;2;${rgb}m` + fg(CURRENT_ROLES.text);
+	return base + line.replaceAll(RESET, RESET + base) + RESET;
+}
+
 export function renderFrame(state: ClientState, width: number, height: number): string {
 	// Publish the active theme's role bag for the duration of this frame, then
 	// restore the previous one. `stateRoles` never throws (unknown/absent ids
@@ -2909,7 +2955,8 @@ export function renderFrame(state: ClientState, width: number, height: number): 
 	CURRENT_ROLES = theme.roles;
 	CURRENT_THEME_ID = theme.id;
 	try {
-		return renderFrameWithRoles(state, width, height);
+		const frame = renderFrameWithRoles(state, width, height);
+		return theme.surfaces && frame ? frame.split("\n").map(line => surface(line, theme.surfaces?.frame)).join("\n") : frame;
 	} finally {
 		CURRENT_ROLES = prevRoles;
 		CURRENT_THEME_ID = prevThemeId;
@@ -2931,7 +2978,8 @@ function renderFrameWithRoles(state: ClientState, width: number, height: number)
 	// The conversation/map divider exists only in the wide, non-fullscreen body.
 	// Its column gets T junctions on both horizontal borders so it joins the frame.
 	const fullscreen = isMapFullscreen(state);
-	const split = !fullscreen && W >= 30 && H >= 5 ? paneSplit(W, boxedPrompt) : null;
+	const surfaces = stateTheme(state).surfaces;
+	const split = !fullscreen && !state.mapHidden && W >= 30 && H >= 5 ? paneSplit(W, boxedPrompt) : null;
 	const splitCol = split?.dividerCol;
 	const inputW = boxedPrompt ? Math.max(1, W - 4) : W;
 	const inputLinesRaw = renderInputLines(state, inputW);
@@ -3004,22 +3052,28 @@ function renderFrameWithRoles(state: ClientState, width: number, height: number)
 		H - chromeH - inputH - paletteH - modelPickerH - themePickerH - sessionPickerH - attachH,
 	);
 
-	if (fullscreen) {
+	const pushPane = (line: string, rgb?: string) => {
+		const row = surface(line, rgb);
+		lines.push(boxedPrompt ? frameBodyRow(row, W) : row);
+	};
+	if (state.mapHidden && !fullscreen) {
+		for (const line of renderConversationPane(state, innerW, bodyH)) pushPane(line, surfaces?.conversation);
+	} else if (fullscreen) {
 		// Ctrl+A: the AGENT MAP takes the entire body — no conversation pane, no
 		// divider, and no ROUND TABLE feed. Header, rails/input/footer and palette
 		// keep their rows, so the frame is still exactly H lines of W columns.
 		for (const l of renderRightPane(state, innerW, bodyH, true)) {
-			lines.push(boxedPrompt ? frameBodyRow(l, W) : l);
+			pushPane(l, surfaces?.map);
 		}
 	} else if (W < 30) {
 		// Very narrow terminal: stack the map pane above the conversation.
 		const rightH = bodyH >= 2 ? Math.max(1, Math.floor(bodyH * 0.55)) : 0;
 		const leftH = bodyH - rightH;
 		for (const l of renderRightPane(state, innerW, rightH)) {
-			lines.push(boxedPrompt ? frameBodyRow(l, W) : l);
+			pushPane(l, surfaces?.map);
 		}
 		for (const l of renderConversationPane(state, innerW, leftH)) {
-			lines.push(boxedPrompt ? frameBodyRow(l, W) : l);
+			pushPane(l, surfaces?.conversation);
 		}
 	} else {
 		// Keep the right pane's historical width by taking the two frame columns
@@ -3031,7 +3085,7 @@ function renderFrameWithRoles(state: ClientState, width: number, height: number)
 		for (let i = 0; i < bodyH; i++) {
 			const l = left[i] ?? fitLine("", cols.leftW);
 			const r = right[i] ?? fitLine("", cols.rightW);
-			const row = l + divider + r;
+			const row = surface(l, surfaces?.conversation) + divider + surface(r, surfaces?.map);
 			lines.push(boxedPrompt ? frameBodyRow(row, W) : row);
 		}
 	}

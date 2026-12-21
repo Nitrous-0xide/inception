@@ -1,0 +1,21 @@
+# Line-ending policy.
+#
+# `core.autocrlf=true` on Windows rewrites every text file to CRLF in the
+# working tree. For POSIX shell scripts that is fatal: a CRLF `install.sh`
+# dies on Linux at the first `case ... in`
+# ("syntax error near unexpected token `in\r'") before it downloads anything.
+# v0.1.17 shipped exactly that — the published install.sh was CRLF and could
+# not run on any Linux box.
+#
+# `eol=lf` keeps the WORKING TREE LF on every platform, so what build-release.sh
+# copies into dist/ is what the shell will actually parse.
+* text=auto
+*.sh   text eol=lf
+*.ps1  text eol=crlf
+
+# Binaries and generated release artifacts.
+*.exe  binary
+*.png  binary
+*.jpg  binary
+*.ico  binary
+dist/  -text

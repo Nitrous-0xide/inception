@@ -200,8 +200,8 @@ describe("reverse translations for the enabled keyboard protocols", () => {
 	});
 
 	test("unbound Ctrl+<letter> is still dropped, as in legacy mode", () => {
-		expect(parseKeys("\x1b[98;5u")).toEqual([]); // Ctrl+B
-		expect(parseKeys("\x1b[27;5;98~")).toEqual([]);
+		expect(parseKeys("\x1b[100;5u")).toEqual([]); // Ctrl+D
+		expect(parseKeys("\x1b[27;5;100~")).toEqual([]);
 	});
 
 	test("Esc re-encoded by kitty flag 1 is still Esc", () => {

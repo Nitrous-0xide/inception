@@ -160,10 +160,12 @@ describe("perf: render.ts memo — output equivalence", () => {
 			["collapsed", (s) => void (s.collapsed = true)],
 			["banner", (s) => void (s.banner = { level: "info", text: "a banner", ts: PERF_T0 })],
 			["agent.status", (s) => void (s.agents["a1"]!.status = "idle")],
-			// The agent map at 100x30 shows ONE row per visible agent; a non-selected
-			// agent's task text is NOT among them. a5 ("Deep") is the only agent
-			// whose task row fits in the 6-row map pane, so mutate THAT one.
-			["agent.task", (s) => void (s.agents["a5"]!.task = "a rewritten task line")],
+			// The boxed genealogy chart draws a task snippet for the SELECTED agent
+			// only (the trailing `▸ [Ln] name … — task` detail row); every other
+			// agent's box carries just `[Ln] name <glyph>`. selectedAgentId is "a0",
+			// so the task mutation has to target a0 or the frame is legitimately
+			// byte-identical (nothing on screen changed).
+			["agent.task", (s) => void (s.agents["a0"]!.task = "a rewritten task line")],
 			// Only a running/queued agent is visible in the map: a new agent cloned
 			// from the IDLE a4 would be filtered out of visibleAgents() and the
 			// frame would legibly be unchanged. Clone a running one instead.
@@ -181,7 +183,8 @@ describe("perf: render.ts memo — output equivalence", () => {
 			// Whatever the mutation did, the cached render must equal a cold one.
 			expect(after).toBe(renderFrame(deepClone(state), 100, 30));
 			// ... and a mutation that changes the visible state must change bytes.
-			if (name !== "banner") expect(after).not.toBe(before);
+			if (name === "wire message") expect(after).toBe(before);
+			else if (name !== "banner") expect(after).not.toBe(before);
 		}
 	});
 

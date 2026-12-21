@@ -663,11 +663,11 @@ describe("renderFrame sanity", () => {
 		const mapBody = (frame: string): string[] => {
 			const lines = stripAnsi(frame).split("\n");
 			const header = lines.findIndex((line) => line.includes("AGENT MAP"));
-			const round = lines.findIndex((line) => line.includes("ROUND TABLE"));
-			const col = lines[header]!.indexOf("│");
+			const rule = lines.findIndex((line) => /^├[─┴]+┤$/.test(line));
+			const col = lines[header]!.indexOf("◆ AGENT MAP");
 			expect(header).toBeGreaterThanOrEqual(0);
-			expect(round).toBeGreaterThan(header);
-			return lines.slice(header + 1, round).map((line) => line.slice(col + 1));
+			expect(rule).toBeGreaterThan(header);
+			return lines.slice(header + 1, rule).map((line) => line.slice(col));
 		};
 		const noGraphics = (band: string): void => {
 			for (const glyph of ["o_o", "╭", "╮", "╰", "╯", "●", "═", "·"]) {
@@ -682,14 +682,20 @@ describe("renderFrame sanity", () => {
 		expect(chips).toContain("[L1]");
 		const band120 = mapBody(frame120).join("\n");
 		noGraphics(band120);
-		// the root row, the child row and the tree connectors
-		expect(band120).toContain("▸ [L0] TO");
-		expect(band120).toContain("└─ [L1] Scout");
+		// one BOX per agent, one band per tree depth: the root box on the first
+		// band and the child box on the second, joined by a connector row
+		expect(band120).toContain("[L0] TO");
+		expect(band120).toContain("[L1] Scout");
+		expect(band120).toMatch(/┌─+┐/);
+		expect(band120).toMatch(/└─+┬─+┘/);
+		expect(band120).toMatch(/┌─+┴─+┐/);
 		expect(chips).toContain("◆ AGENT MAP");
-		// the active TO -> Scout link is the `⇄ <peer>` marker on the SENDER's row
-		// (lastFrom "a" -> TO), followed by TO's own task snippet
-		expect(band120).toMatch(/▸ \[L0\] TO[^\n]*⇄ Scout/);
-		expect(band120).toMatch(/⇄ Scout[^\n]*— Orches/);
+		// the active TO -> Scout link is the `⇄ <peer>` marker inside the SENDER's
+		// box content row (lastFrom "a" -> TO)
+		expect(band120).toMatch(/│ \[L0\] TO[^\n]*⇄ Scout[^\n]*│/);
+		// ... and TO's own task snippet is on the trailing `▸` detail row, which is
+		// drawn for the SELECTED agent only
+		expect(band120).toMatch(/▸ \[L0\] TO[^\n]*— Orchestrate/);
 		// the child row carries no marker — it is not the sender
 		expect(band120.split("\n").find((l) => l.includes("[L1] Scout"))).not.toContain("⇄");
 
@@ -701,9 +707,11 @@ describe("renderFrame sanity", () => {
 		const band80 = mapBody(frame80).join("\n");
 		noGraphics(band80);
 		expect(band80).toContain("[L0] TO");
-		expect(band80).toContain("└─ [L1] Scout");
-		// 27 columns of pane is too narrow for the full peer name — the marker and
-		// the start of the name are what survive the truncation
+		expect(band80).toContain("[L1] Scout");
+		// the boxes survive the narrow frame, connector row included
+		expect(band80).toMatch(/└─+┬─+┘/);
+		expect(band80).toMatch(/┌─+┴─+┐/);
+		// 27 columns of pane still fits the talking marker next to the sender
 		expect(band80).toMatch(/\[L0\] TO[^\n]*⇄ Sc/);
 
 		// ---- 3. full screen (120x30): the same tree across the whole frame -
@@ -712,12 +720,20 @@ describe("renderFrame sanity", () => {
 		expect(fsLines.some((l) => l.includes("◆ AGENT MAP"))).toBe(true);
 		const fsBand = fsLines.slice(
 			fsLines.findIndex((l) => l.includes("AGENT MAP")) + 1,
-			fsLines.findIndex((l) => l.includes("ROUND TABLE")),
+			fsLines.findIndex((l) => /^├─+┤$/.test(l)),
 		).join("\n");
 		noGraphics(fsBand);
-		expect(fsBand).toContain("▸ [L0] TO");
-		expect(fsBand).toContain("└─ [L1] Scout");
-		expect(fsBand).toMatch(/▸ \[L0\] TO[^\n]*⇄ Scout/);
-		expect(fsBand).toContain("— Scout the repo");
+		expect(fsBand).toContain("[L0] TO");
+		expect(fsBand).toContain("[L1] Scout");
+		// the same boxes and connector row, now across the whole frame
+		expect(fsBand).toMatch(/┌─+┐/);
+		expect(fsBand).toMatch(/└─+┬─+┘/);
+		expect(fsBand).toMatch(/┌─+┴─+┐/);
+		// the talking marker rides the sender's box, not the `▸` detail row
+		expect(fsBand).toMatch(/│ \[L0\] TO[^\n]*⇄ Scout[^\n]*│/);
+		// the trailing `▸` detail row carries the SELECTED agent's task (TO here),
+		// and only that one — a non-selected agent's task is never drawn
+		expect(fsBand).toMatch(/▸ \[L0\] TO[^\n]*— Orchestrate/);
+		expect(fsBand).not.toContain("— Scout the repo");
 	});
 });

@@ -559,6 +559,11 @@ export class InceptionRuntime {
 	private store: Store;
 	private persistEnabled: boolean;
 	private maxAgents: number;
+	/**
+	 * Optional explicit ceiling on LLM steps per run. `0` = unlimited, which is
+	 * the default: a run ends when the model stops calling tools, not when a
+	 * counter runs out.
+	 */
 	private maxSteps: number;
 
 	private sessions = new Map<string, SessionState>();
@@ -584,7 +589,13 @@ export class InceptionRuntime {
 		ensureDirs();
 		this.config = loadConfig();
 		this.maxAgents = Math.max(0, Math.floor(this.config.maxAgents));
-		this.maxSteps = Math.max(5, Math.floor(this.config.maxSteps ?? DEFAULT_MAX_STEPS));
+		// 0 = no ceiling. An explicit POSITIVE `maxSteps` in config is honoured
+		// (never below 5, so a typo like `maxSteps: 1` cannot wedge a run after a
+		// single model call); everything else — absent, 0, negative, NaN, a string
+		// — means "run until the agent is done".
+		const rawMaxSteps = Number(this.config.maxSteps ?? DEFAULT_MAX_STEPS);
+		this.maxSteps =
+			Number.isFinite(rawMaxSteps) && rawMaxSteps > 0 ? Math.max(5, Math.floor(rawMaxSteps)) : 0;
 		this.persistEnabled = opts.persist !== false;
 		this.chatFn = opts.chatFn ?? streamChat;
 		this.library = new Library();
@@ -1950,7 +1961,13 @@ export class InceptionRuntime {
 		let hitStepLimit = false;
 
 		try {
-			for (step = 0; step < this.maxSteps; step++) {
+			// NO DEFAULT STEP CAP. `this.maxSteps === 0` (the default) makes the
+			// guard permanently true, so the loop runs until the model answers
+			// without a tool call (`ended = true`), the run is aborted, or the
+			// daemon shuts down. A positive `maxSteps` is an explicit opt-in
+			// ceiling. The `continue` paths below still work because the counter
+			// is advanced by the `for` head, exactly as before.
+			for (step = 0; this.maxSteps === 0 || step < this.maxSteps; step++) {
 				if (signal?.aborted || this.shuttingDown) throw abortError();
 
 				this.drainPendingInputs(agent);
@@ -2085,9 +2102,10 @@ export class InceptionRuntime {
 			if (signal?.aborted || this.shuttingDown) throw abortError();
 
 			if (hitStepLimit) {
+				// Only reachable when the user configured an explicit `maxSteps`.
 				this.logAgent(agent, {
 					type: "info",
-					text: `Reached max steps (${this.maxSteps}) for this run; ending turn.`,
+					text: `Reached the configured max steps (${this.maxSteps}) for this run; ending turn.`,
 				});
 			}
 

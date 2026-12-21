@@ -118,7 +118,7 @@ const WHEEL_STEP_LINES = 3;
 
 export const HELP_TEXT =
 	"Type / for commands (↑/↓ select · Tab complete · Enter run) · /image /maxagents /model /models /providers /cleanup /cancel /theme /sessions /select /help /quit /paste /compact /new /version /recall /dictate · " +
-	"Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate";
+	"Tab: focus pane · ↑/↓: select agent on map or scroll chat · Shift-Tab: previous agent · Ctrl+B: show/hide map · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+E: inspect tool group (↑/↓ choose, Ctrl+E toggle, Esc done) · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate";
 
 // ---------------------------------------------------------------------------
 // TUI options / minimal client contracts
@@ -171,7 +171,7 @@ export type Key =
 	| { type: "end" }
 	| { type: "delete" }
 	| { type: "esc" }
-	| { type: "ctrl"; key: "c" | "u" | "l" | "t" | "a" | "v" | "n" | "g" };
+	| { type: "ctrl"; key: BoundCtrlLetter };
 
 // ---------------------------------------------------------------------------
 // Shift+Enter — the keyboard-protocol negotiation
@@ -231,7 +231,7 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
 /** The Ctrl+<letter> keys the TUI actually binds (see the `ctrl` case). */
-const BOUND_CTRL_LETTERS = ["c", "u", "l", "t", "a", "v", "n", "g"] as const;
+const BOUND_CTRL_LETTERS = ["c", "u", "l", "t", "a", "v", "n", "g", "b", "e"] as const;
 type BoundCtrlLetter = (typeof BOUND_CTRL_LETTERS)[number];
 
 /**
@@ -513,6 +513,8 @@ export class KeyParser {
 				keys.push({ type: "backspace" });
 			} else if (cp === 0x09) {
 				keys.push({ type: "tab", shift: false });
+			} else if (cp === 0x02 || cp === 0x05) {
+				keys.push({ type: "ctrl", key: cp === 2 ? "b" : "e" });
 			} else if (cp === 0x03) {
 				keys.push({ type: "ctrl", key: "c" });
 			} else if (cp === 0x15) {
@@ -971,6 +973,8 @@ async function attachSession(ctx: DispatchContext, id: string): Promise<boolean>
 			fresh.connected = state.connected;
 			fresh.collapsed = state.collapsed;
 			fresh.mapFullscreen = state.mapFullscreen;
+			fresh.mapHidden = state.mapHidden;
+			fresh.mapFocused = state.mapFocused;
 			fresh.attachments = state.attachments;
 			fresh.input = "";
 			fresh.palette = null;
@@ -978,6 +982,8 @@ async function attachSession(ctx: DispatchContext, id: string): Promise<boolean>
 		} else {
 			state.session = { ...state.session, id };
 		}
+		state.toolCursor = undefined;
+		state.expandedTools = undefined;
 		ctx.sessionId = id;
 		setBanner(state, "info", `attached to session ${id}`, now());
 		return true;
@@ -1288,8 +1294,59 @@ export function findAgentByName(state: ClientState, name: string): AgentSnapshot
 	);
 }
 
-export function cycleAgent(state: ClientState, dir: 1 | -1): boolean {
-	const rows = renderTreeRows(Object.values(state.agents), state.session.rootAgentId);
+export function switchPane(state: ClientState): void {
+	state.toolCursor = undefined;
+	if (state.mapFullscreen) {
+		state.mapFullscreen = false;
+		state.mapFocused = false;
+	} else {
+		state.mapHidden = false;
+		state.mapFocused = !state.mapFocused;
+	}
+}
+
+export function toggleMapVisibility(state: ClientState): void {
+	state.mapHidden = !!state.mapFullscreen || !state.mapHidden;
+	state.mapFullscreen = state.mapFocused = false;
+}
+
+/** Enter inspection at the newest group; move by whole runs or toggle the current run. */
+export function inspectTool(state: ClientState, move: -1 | 0 | 1): boolean {
+	const groups: string[] = [];
+	let inRun = false;
+	for (const entry of state.logs[state.selectedAgentId] ?? []) {
+		if (entry.type === "tool_call" && !inRun) {
+			groups.push(entry.id);
+			inRun = true;
+		} else if (entry.type !== "tool_call" && entry.type !== "tool_result") inRun = false;
+	}
+	if (!groups.length) return false;
+	const index = groups.indexOf(state.toolCursor ?? "");
+	const id = groups[index < 0 ? groups.length - 1 : Math.max(0, Math.min(groups.length - 1, index + move))]!;
+	state.toolCursor = id;
+	state.mapFocused = state.mapFullscreen = false;
+	state.scrollOffset = 0;
+	state.collapsed = true;
+	if (!move) {
+		const open = state.expandedTools ??= new Set();
+		if (!open.delete(id)) open.add(id);
+	}
+	return true;
+}
+
+export function navigatePane(state: ClientState, dir: 1 | -1): boolean {
+	if (state.mapFocused || state.mapFullscreen) return cycleAgent(state, dir, !state.mapFullscreen);
+	if (state.toolCursor && inspectTool(state, dir)) return true;
+	return scrollTranscript(state, -dir * WHEEL_STEP_LINES);
+}
+
+export function cycleAgent(state: ClientState, dir: 1 | -1, liveOnly = false): boolean {
+	state.toolCursor = undefined;
+	const rows = renderTreeRows(Object.values(state.agents), state.session.rootAgentId).filter(row => {
+		if (!liveOnly || row.agentId === state.session.rootAgentId) return true;
+		const status = state.agents[row.agentId]?.status;
+		return status === "running" || status === "queued" || status === "error" || row.agentId === state.selectedAgentId;
+	});
 	if (rows.length === 0) return false;
 	let idx = rows.findIndex((r) => r.agentId === state.selectedAgentId);
 	if (idx === -1) idx = dir > 0 ? rows.length - 1 : 0;
@@ -1317,6 +1374,8 @@ export function scrollTranscript(state: ClientState, delta: number): boolean {
  */
 export function toggleCollapsed(state: ClientState): boolean {
 	state.collapsed = !state.collapsed;
+	state.toolCursor = undefined;
+	state.expandedTools = undefined;
 	return state.collapsed;
 }
 
@@ -1328,6 +1387,8 @@ export function toggleCollapsed(state: ClientState): boolean {
  */
 export function toggleMapFullscreen(state: ClientState): boolean {
 	state.mapFullscreen = !state.mapFullscreen;
+	state.mapFocused = false;
+	state.toolCursor = undefined;
 	return Boolean(state.mapFullscreen);
 }
 
@@ -2215,6 +2276,7 @@ export async function dispatchSlashCommand(ctx: DispatchContext, rawLine: string
 				return true;
 			}
 			state.selectedAgentId = agent.id;
+			state.toolCursor = undefined;
 			state.scrollOffset = 0;
 			setBanner(state, "info", `selected ${agent.name} [L${agent.layer}]`, now());
 			return true;
@@ -2512,6 +2574,8 @@ export async function submitInput(ctx: DispatchContext, raw: string): Promise<bo
 	}
 
 	// Normal prompt → TO. Clear input, select TO, scroll to bottom.
+	state.toolCursor = undefined;
+	state.mapFocused = false;
 	const rootId = state.session.rootAgentId;
 	if (rootId && state.agents[rootId]) {
 		state.selectedAgentId = rootId;
@@ -3542,6 +3606,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						needsRedraw = true;
 						break;
 					}
+					if (state.toolCursor && !state.palette) {
+						state.toolCursor = undefined;
+						needsRedraw = true;
+						break;
+					}
 					if (state.input.length > 0 || state.palette || (state.pastedTexts?.length ?? 0) > 0) {
 						state.input = "";
 						state.inputCursor = undefined;
@@ -3576,7 +3645,10 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						}
 						break;
 					}
-					if (cycleAgent(state, key.shift ? -1 : 1)) needsRedraw = true;
+					if (state.sessionPicker) break;
+					if (key.shift) cycleAgent(state, -1);
+					else switchPane(state);
+					needsRedraw = true;
 					break;
 				}
 				case "up": {
@@ -3607,7 +3679,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					// selection: Tab / Shift-Tab own that (see cycleAgent above).
 					// scrollTranscript's sign convention: positive = back in time
 					// (pgup passes +pageLines(), pgdn -pageLines()).
-					if (scrollTranscript(state, WHEEL_STEP_LINES)) needsRedraw = true;
+					if (navigatePane(state, -1)) needsRedraw = true;
 					break;
 				}
 				case "down": {
@@ -3634,7 +3706,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						}
 						break;
 					}
-					if (scrollTranscript(state, -WHEEL_STEP_LINES)) needsRedraw = true;
+					if (navigatePane(state, 1)) needsRedraw = true;
 					break;
 				}
 				case "pgup": {
@@ -3676,6 +3748,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "ctrl": {
+					if ((key.key === "e" || key.key === "b") && (state.modelPicker || state.themePicker || state.sessionPicker || state.palette)) break;
 					if (key.key === "c") {
 						cleanup();
 						return;
@@ -3700,6 +3773,11 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 						}
 					} else if (key.key === "l") {
 						redraw(true);
+					} else if (key.key === "b") {
+						toggleMapVisibility(state);
+						needsRedraw = true;
+					} else if (key.key === "e") {
+						if (inspectTool(state, 0)) needsRedraw = true;
 					} else if (key.key === "t") {
 						toggleCollapsed(state);
 						needsRedraw = true;

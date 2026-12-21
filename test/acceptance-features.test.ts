@@ -340,11 +340,21 @@ describe("acceptance 1: the user's block and TO's block are visually distinct", 
 // ===========================================================================
 
 describe("acceptance 2: themes exist, /theme is a command, and re-theming repaints", () => {
-	test("there are 7 themes, each with a distinct user/assistant pair", () => {
+	test("there are 8 themes, each with a distinct user/assistant pair", () => {
 		const ids = themeIds();
-		expect(ids.length).toBe(7);
-		expect(THEMES.length).toBe(7);
-		for (const id of ["midnight", "sunset", "forest", "violet", "amber", "daylight", "mono"]) {
+		// 8 = the original seven plus `light`, the soft paper-white light theme.
+		expect(ids.length).toBe(8);
+		expect(THEMES.length).toBe(8);
+		for (const id of [
+			"midnight",
+			"sunset",
+			"forest",
+			"violet",
+			"amber",
+			"daylight",
+			"light",
+			"mono",
+		]) {
 			expect(ids).toContain(id);
 		}
 		for (const theme of THEMES) {

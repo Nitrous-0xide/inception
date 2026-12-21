@@ -515,7 +515,7 @@ describe("spawning agents", () => {
 					? { to, worker }
 					: null;
 			},
-			{ label: "TO reported worker result and worker idle" },
+			{ label: "TO reported worker result and worker idle", timeoutMs: 15000 },
 		);
 
 		const worker = agentOf(rt, sid, "worker")!;
@@ -568,7 +568,7 @@ describe("spawning agents", () => {
 				),
 			),
 		).toBe(true);
-	});
+	}, 20000); // Starting a real login shell on Windows can exceed Bun's 5s default.
 
 	test("spawns multi-level agents with correct names, layers and parents (L1 -> L2 -> L3)", async () => {
 		const fake = new FakeChat();

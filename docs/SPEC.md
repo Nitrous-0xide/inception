@@ -58,18 +58,23 @@ high-concurrency, fully autonomous, layered agents.
 - `src/markdown.ts` — `markdownLines`, `markdownToPlain`, `MdSeg`: Markdown → styled
   terminal lines (headings, bold, italic, inline code, fenced code blocks, bullet and
   ordered lists, blockquotes, horizontal rules, links, strikethrough).
-- `src/mapview.ts` — `planFamilyTree`, `renderFamilyTree`, `mapRowText`, `mapLinkCount`,
-  `MapRole`, `MapSpan`, `MapRow`, `MapLinkLike`, `MapOptions`, `TreePlan`: pure layout of
-  the AGENT MAP — ONE renderer, `renderFamilyTree`, a plain-CLI top-down **family tree**
-  (connectors `├─ `, `└─ `, `│  `, `   `; row text `[L<n>] name  <glyph> status  — task`;
-  one `⇄ <peer>` marker per visible link on its sender's row). It never clocks, never
+- `src/mapview.ts` — `boxGlyph`, `planFamilyTree`, `renderFamilyTree`, `mapRowText`,
+  `mapLinkCount`, `MapRole`, `MapSpan`, `MapRow`, `MapLinkLike`, `MapOptions`, `TreePlan`,
+  `TreePlanNode`: pure layout of the AGENT MAP — ONE renderer, `renderFamilyTree`, a
+  plain-CLI top-down **boxed genealogy chart** (one 3-row box per agent — top rule
+  `┌──┬──┐`, ONE content row `│ … │`, bottom rule `└──┴──┘`; root on the TOP band,
+  descendants below, depth-first; exactly ONE connector row of pure `│`/`┼` geometry
+  between generation bands, so one generation costs 4 rows; box interior
+  `[L<n>] name <glyph> status ⇄ peer`; one `⇄ <peer>` marker per visible link inside its
+  sender's box; `boxGlyph(up, down, left, right)` is the single 4-bit source of every
+  connector glyph). It never clocks, never
   reads disk and never touches ANSI. The module-private `visibleAgents` / `visibleLinks`
   filter to live work by default: TO is always shown; any other agent only while it is
   `running` / `queued` / `error`, plus the currently selected agent while `idle`; `idle`
   (unselected) and `cancelled` (dismissed agents stay in the snapshot) are hidden,
   cancelled winning over selected; any link touching a hidden agent is dropped.
   `MapOptions.includeAll: true` (the full-screen map) bypasses that filter completely —
-  every agent passed in gets a row and no link is dropped.
+  every agent passed in gets a box and no link is dropped.
 - `docs/SPEC.md` — this file.
 
 Read these before coding. Every module imports types from `./types` (relative paths).
@@ -316,7 +321,7 @@ format.ts). Layout:
   `╭ <content> ─── <connection> ╮` with NO full-width background fill. Left content is the
   cat face `≽^•⩊•^≼` (`CAT_FACE_ONE_LINE`, 7 columns, `cycleColor(tick, LOGO_PINK)`),
   muted slate `INCEPTION`, and the session title (` · <title>`, truncated to 40 cols);
-  the right side carries `● connected` / `○ offline` (fg 108 / 167, non-bold). The old
+  the right side carries `/help` or `○ offline`. The old
   `session <id> · slots · queued · agents` metadata is intentionally gone from the top
   bar. Fit priority: brand + title + connection; drop the title; drop the connection
   (brand truncates last). Still 1 row / exact W.
@@ -345,8 +350,8 @@ format.ts). Layout:
   `wireH = 0`), wrapped between the outer rails, and its section header reads
   `◆ AGENT MAP — full screen (Ctrl+A to exit)`. Full screen also **bypasses the live-work
   filter**: `renderRightPane` passes `includeAll: fullscreen` in the `MapOptions` and
-  hands `planFamilyTree` the unfiltered `allAgents` / `allLinks`, so the tree shows the
-  WHOLE family — every depth, `idle`, `cancelled` and dismissed agents included — and the
+  hands `planFamilyTree` the unfiltered `allAgents` / `allLinks`, so the chart shows the
+  WHOLE family — every depth boxed, `idle`, `cancelled` and dismissed agents included — and the
   header counts (`N agents · N links`) are the true totals. The split pane keeps the
   compact live-work view. Header, rails/input, footer and palette
   keep their rows, so the frame is still exactly `height` lines of `width` columns. Read
@@ -366,7 +371,7 @@ format.ts). Layout:
   incoming, slate 103 outgoing — the hues are gone); tool_call /
   tool_result / info / error rows stay bar-less (icons `⚙`, `↳`/`✗`, `·`, `✕`). Entries sit
   directly adjacent — no blank separator rows between speakers and no per-row timestamp
-  gutter in the transcript (`showTs` is false there; the round table keeps `HH:MM`). `assistant` bodies — and the
+  gutter in the transcript (`showTs` is false there). `assistant` bodies — and the
   streaming `pending.content` — are rendered as styled Markdown via `markdownLines()`
   (`src/markdown.ts`): headings, bold, italic, inline code, fenced code blocks, bullet
   and ordered lists, blockquotes, horizontal rules, links. Live pending stream from
@@ -375,10 +380,11 @@ format.ts). Layout:
   to a single `… thinking (N chars)` line and tool_call / tool_result rows are capped at
   one line each (their `⚙`/`↳` prefixes stay — unless the run folds, below). **R1:** in
   collapsed mode a run of consecutive tool-bucket entries containing **≥ 1 `tool_call`
-  entry** folds into ONE pure summary row — `⚙ N tool calls · <name> ×<n> · …` (singular
-  `⚙ 1 tool call · read ×1`; first-seen tool order, counts of `tool_call` entries, names
+  entry** folds into ONE pure summary row — `[✓] N tool calls · <name> ×<n> · …` (singular
+  `[✓] 1 tool call · read ×1`; first-seen tool order, counts of `tool_call` entries, names
   clamped like a single tool row, middle-dot separators) — and if any `tool_result` in the
   run has `ok === false` the row appends ` · M failed` in bold red (the run stays folded).
+  The icon changes to `[⚙]` while pending and `[✕]` on failure. Ctrl+E toggles a group by its first call ID; ↑/↓ moves the selection and Esc exits inspection.
   A run with no `tool_call` at all (an orphan `tool_result`) renders per-entry as before; the
   expanded view is byte-identical to the pre-R1 renderer. The summary is built directly
   with `blockLines()` (never through the per-entry memo) and reads only entry fields (no
@@ -403,41 +409,91 @@ format.ts). Layout:
   below `CONTEXT_GAUGE_MIN_W` (40 columns of conversation pane).
 - Right top = **AGENT MAP** (`◆ AGENT MAP`, the single section that replaces the old AGENT
   TREE + LIVE LINKS pair). There is **ONE** map renderer: `renderFamilyTree()` in
-  `src/mapview.ts`, a plain-CLI, top-down family tree — the only map the TUI draws, in
-  the split pane AND full screen. It is pure layout (`MapRow` = role-tagged `MapSpan`s);
-  `render.ts` (`mapRowLine` / `mapSpanCodes`) owns the colouring, the selection band and
-  the width padding.
-  - **Shape.** The root (TO, resolved from `rootAgentId`; falls back to a layer-0 agent
-    with no parent) is the first row, unprefixed. Every other agent is a child of its
-    `parentId`, in agent order, drawn depth-first. The connector vocabulary is ONLY
-    `├─ `, `└─ `, `│  `, `   ` (plus the two-column leading gutter `PAD`): box drawing,
-    never a ring, a robot face or a dot. An agent whose parent is not on the map (hidden,
-    unknown, missing, itself) is attached under the root, and any agent left unreachable
-    by the first walk hangs off the root the same way — a cycle cannot spin (every agent
-    is drawn at most once) and nobody silently disappears.
-  - **Row text.** `[L<n>] name  <glyph> status  — task` — the `[L<n>]` layer chip, the
-    name, the status glyph + status label (`statusGlyph` / `statusLabel` from
-    `src/tree.ts`), and, with `showTask: true` and room to spare, an italic dim
-    `— <task snippet>`. A row that does not fit the pane width is clipped from the
-    RIGHT; a connector prefix that would eat the whole row is elided from the LEFT with
-    `…` (keeping `MIN_BODY_COLS` 14 free for the body), so a deeply nested agent is still
-    named.
-  - **Links.** Each visible link (both endpoints on the map) appends one `⇄ <peer>` marker
-    to its SENDER's row — the marker is steady (never flickers), several peers from one
-    sender are comma-joined, and a link touching a hidden agent is dropped so there is no
-    dangling arrow. `mapLinkCount(rows)` counts the markers.
+  `src/mapview.ts`, a plain-CLI, top-down **boxed genealogy chart** — the only map the
+  TUI draws, in the split pane AND full screen. It is pure layout (`MapRow` = role-tagged
+  `MapSpan`s); `render.ts` (`mapRowLine` / `mapSpanCodes`) owns the colouring, the
+  selection band and the width padding.
+  - **Shape — a box per agent.** Every agent is a **three-row box**: a TOP rule, ONE
+    content row, a BOTTOM rule — `┌──┬──┐` / `│ … │` / `└──┴──┘`. The root (TO, resolved
+    from `rootAgentId`; falls back to a layer-0 agent with no parent) is the ONLY box on
+    the top band; every other agent is a child of its `parentId`, drawn on the band of its
+    TREE DEPTH, left to right in agent order. **Bands are tree depth, not the `layer`
+    field** — in a well-formed family they coincide, but an agent re-parented under the
+    root is drawn on band 1 and its own `[Ln]` chip still shows its real layer. Leaf slots
+    are `BOX_W` columns wide with a 2-column gutter (`GUTTER`) between siblings; an
+    internal node is centred over the span of its children (classic tidy tree: leaf
+    centres are sequential, a parent's centre is the midpoint of its first and last
+    child's centre).
+  - **Connectors — ONE row per generation.** Between two generation bands there is
+    EXACTLY ONE connector row: pure `│` / `┼` / `┬` / `┴` / `┌` / `┐` / `─` geometry with
+    no letters in it, and every other column of that row is a space. So vertical rhythm
+    is EXACTLY 4 rows per generation (3 box rows + 1 connector row); the LAST band has no
+    connector row after it, so a chart with B bands is `4 * B - 1` rows tall, and a
+    parent's content row is always at `4 * depth + 1`. Each box has a CENTRE COLUMN; a
+    parent's drop leaves its bottom border at a `┬` on that column and enters each child's
+    top border at a `┴` on the child's centre column (a `┬`/`┴` is only drawn where a drop
+    really leaves / enters — the root band has no `┴` on top, a leaf has no `┬`
+    underneath). A parent with exactly ONE child draws a single `│` on the shared centre
+    column; a parent with 2+ children draws one horizontal run between its first and last
+    child's centre column. Every connector glyph is chosen by ONE exported pure 4-bit
+    helper, `boxGlyph(up, down, left, right)` (`false,true,false,false` → `│`,
+    `false,true,false,true` → `┌`, `false,true,true,true` → `┬`, all four true → `┼`, all
+    false → `" "`), asked per column, so the layout and the geometry tests cannot
+    disagree. `MapRole` carries `box` (the frame: `┌ ┐ └ ┘ ─ │ ┬ ┴`) and `connector` (the
+    rail row) for this; the legacy `prefix` / `dot` / `wire` roles are RETIRED — they
+    stay in the union only so an old `MapRow` cannot type-break, and nothing emits them
+    (the `├─ ` / `└─ ` list, its `│  `/`   ` rails, `elidePrefix` and the `══●══` wire
+    rows are all gone). Box drawing only: never a ring, a robot face or a dot.
+  - **Row text — the box interior.** `[L<n>] name <glyph> status ⇄ peer`: the `[L<n>]`
+    layer chip, the name, the status glyph + status label (`statusGlyph` / `statusLabel`
+    from `src/tree.ts`) and the peer marker. The box WIDTH adapts to the pane: the widest
+    content that fits is chosen, clamped to `[BOX_MIN_W, BOX_MAX_W]` = `[8, 22]`, and
+    shrunk toward the minimum before the chart resorts to horizontal scrolling. Drop
+    order, highest priority kept last: the status WORD goes first, then the `[L<n>]` layer
+    chip, then the `⇄ <peer>` marker, then the status GLYPH, and the NAME is
+    `…`-truncated only as a last resort — so a narrow pane still names every agent
+    (`│ [L1] Alice ◐ ⇄ Bob │` at the 22-column maximum, `│ Alice ◉ │` narrow).
+  - **The task never goes in a box.** It would steal width from the name and could push
+    the `⇄` marker out. Instead, with `showTask: true`, a selected agent that has a task,
+    and one spare row of height, ONE trailing detail row is appended after the chart:
+    `▸ [L2] Amy ◉ running — <task snippet>` (roles `sep` / `layer` / `name` / `status` /
+    `task`; `agentId` set, `selected` NOT set — the box's content row is the one and only
+    selected row). It is appended AFTER windowing, so it can never displace a chart row
+    and never touches the 4-rows-per-generation rhythm. **Task text is SELECTED-agent
+    only**: no other agent's task is drawn anywhere in the map (v0.1.17 put a `— <task>`
+    snippet on every row; that is gone, so the map shows every agent's name and status at
+    all times but exactly one task — the selected agent's).
+  - **Links.** Each visible link (both endpoints on the map) puts one `⇄ <peer>` marker
+    INSIDE its SENDER's box — the marker is steady (never flickers), several peers from
+    one sender are comma-joined, and a link touching a hidden agent is dropped so there is
+    no dangling arrow. At a box too narrow for the marker the name wins and the marker is
+    dropped. `mapLinkCount(rows)` counts the markers actually drawn.
   - **Colour / selection.** Colour by layer, one cool slate ramp brightest at the root
-    (L0 near-white bold, L1 111, L2 110, L3 109, L4 103, L5+ 60). The selected agent's
-    row swaps the gutter for `▸ ` and gets the theme's `selectionBg` (midnight: 236) plus
-    `selectionFg` on the name; a row with an active link gets the derived `talkingBg()`
-    (one step darker — midnight: 235). Both come from `CURRENT_ROLES`, so the map follows
-    the active theme.
-  - **Overflow.** When the tree is taller than the pane the rows are WINDOWED around the
-    selected agent so the row being read is always on screen, and the cut is reported
-    with `… N more agents` rows above and/or below (a `more` row carries no agent id and
-    is a hint, not an agent). The row count never exceeds `height`; with the selection in
-    the first window the layout is the first `height - 1` rows plus one trailing overflow
-    row.
+    (L0 near-white bold, L1 111, L2 110, L3 109, L4 103, L5+ 60), for the name and the
+    layer chip inside the box. The box FRAME is drawn in `rule` (the role every other
+    border in the TUI uses, deliberately dim) and the connector rails in `accentSoft` — a
+    colour of its own beside the frame. SELECTION is carried by COLOUR, not by a caret:
+    the selected agent's box turns `accent` + bold and its rows carry the theme's
+    `selectionBg` (midnight: 236) with `selectionFg` on the name (the old `▸ ` gutter swap
+    is gone — two columns of caret would push the frame off the columns the layout
+    computed). A box whose agent has an active link gets the derived `talkingBg()` (one
+    step darker — midnight: 235), and neither band is ever painted across a connector
+    rail (a rail is recognised as "has a `connector` span and no content role"). A frame
+    row shared by several boxes on one band is only promoted to selected when the row
+    carries a single box, so a neighbour's frame is never lit by mistake. All of it comes
+    from `CURRENT_ROLES`, so the map follows the active theme.
+  - **Overflow — width.** The chart is never wrapped. When it is wider than the pane it is
+    HORIZONTALLY WINDOWED (shifted) so the selected box stays fully visible — the pane is
+    centred on the selected box's centre column and the whole box is preferred when it
+    still fits — and every returned row is a clean `min(chartWidth, width)`-column slice,
+    so no scroll marker is drawn and the geometry stays intact for the tests.
+  - **Overflow — height.** When the chart is taller than the pane the rows are WINDOWED
+    around the SELECTED agent's BAND so the box being read is always on screen, and the
+    cut is reported with `… N more agents` rows above and/or below, where N is the number
+    of agents ACTUALLY cut on that side (an agent counts as cut when its content row is
+    outside the window; a `more` row carries no agent id and is a hint, not an agent). The
+    row count never exceeds `height`; `height <= 1` and `width <= 0` return something
+    safe, never throw.
   - **Which agents are drawn.** The **split pane** shows LIVE WORK ONLY: `renderRightPane`
     filters `state.agents` itself, and `mapview` (`visibleAgents` / `visibleLinks`)
     re-applies the same rule inside `planFamilyTree` — TO always; other agents only while
@@ -455,27 +511,22 @@ format.ts). Layout:
 - There is **no canvas, ring, robot face, orbit dot or `══●══` wire** any more: the
   graphical stack (`src/mapgfx.ts`, the radial `renderRoundMap` canvas, and the row view
   `renderAgentMap` with its wire connectors) was deleted on purpose. `test/family-tree.
-  test.ts` is the guard that keeps it deleted: `o_o`, `╭`, `╮`, `╰`, `╯`, `●`, `═`, `·`,
-  `◆`, `║`, `◎`, `▣` must never appear in a map row, and the only non-ASCII glyphs a row
-  may carry are the connectors, `⇄`, `…`, `▸`, `—` and the status glyphs. The `◆` in a
-  section header is chrome, not a map row.
+  test.ts` and `test/mapchart.test.ts` are the guards that keep it deleted: `o_o`, `╭`,
+  `╮`, `╰`, `╯`, `●`, `═`, `·`, `◆`, `║`, `◎`, `▣` must never appear in a map row, and the
+  only glyphs a map row may carry are the box frame (`┌ ┐ └ ┘ ─ │`), the connector tees
+  (`┬ ┴ ├ ┤ ┼`), `⇄`, `…`, `▸`, `—` and the status glyphs. The `◆` in a section header is
+  chrome, not a map row.
 - **Task text is flattened, never trusted.** An agent task can be long and multi-line
   (real ones run to several KB), so the row builder collapses control characters and
   newlines to single spaces and clips the snippet to whatever width is left — no
   newline, tab or escape can ever reach the frame through a task.
-- Right bottom = **ROUND TABLE** (`◆ ROUND TABLE`, below the agent map, bottom-anchored):
-  recent `state.wire` entries `HH:MM A[L1] → B[L2]: preview`, newest at bottom, fit
-  remaining rows.
+- The map occupies the full pane. `state.wire` stays available to the backend; the renderer shows only peer links. Ctrl+B toggles the pane.
 - Bottom — OpenCode-style prompt bar (when `H >= 4` and `W >= 12`): top border
   `renderPromptTop(W)` → `├` + `─`×(W−2) + `┤` (T connectors where the outer side rails
   join the prompt box); input rows are rendered by `renderInputLines(state, W - 4)` then
   `frameInputLines()` wraps each as `│ ` + exact-width inner line + ` │`, wrapped across
   up to 4 lines and tail-windowed around the caret; the footer row is the rounded bottom
-  border (`renderFooter(state, W, true)`): `╰─ Tab switch · ^T details · /help ────
-  send → TO · <provider/model> ─╯`, closing the outer frame. The model badge
-  (`state.modelInfo`, via `modelBadgeText`) is omitted when unknown; when the border
-  overflows the right side is kept and the left hints are truncated first
-  (`composeBorder`). Banners and the disconnected state take over the same border row
+  border (`renderFooter(state, W, true)`): connection, context percentage, model and session ID, with focus-specific key hints when space permits. Banners and the disconnected state take over the same border row
   with their alert background (`bg(95)` / `bg(237)`) and closing corner at column W
   (`alertBorder`), keeping the text and geometry; `H < 4` / `W < 12` uses the plain
   input + footer rows. `renderAttachmentsLine` only draws the fallback strip
@@ -537,13 +588,15 @@ format.ts). Layout:
     constant), the `◆` brand marks are static bold 110, `● connected` / `○ offline` are
     static fg 108 / 167, a saturated slots counter is static 167, queued/error status
     colours are static 180 / 167, the unread-inbox badge is static bold 180, the
-    empty-transcript splash face is static `LOGO_PINK[0]`, and round-table rows (including
-    the newest) are static (240 / 244 / 245). Row-wire `⇄` / `●` keep their tick-driven
-    position but use static colours (109 / 110).
-  - The agent map is steady as well: the tree connectors (`├─ `, `└─ `, `│  `), the
-    `[L<n>]` chips, the `⇄ <peer>` link markers and the selected-row band are all fixed
-    colour — nothing on the map blinks, pulses, shimmers or travels. `renderFamilyTree`
-    does not even take a `tick`.
+    empty-transcript splash face is static `LOGO_PINK[0]`.
+  - The agent map is steady as well: the box frames (`box` role, `rule` colour), the
+    connector rows between generations (`connector` role, `accentSoft`), the `[L<n>]`
+    chips, the `⇄ <peer>` link markers and the selected box's band are all fixed colour —
+    nothing on the map blinks, pulses, shimmers or travels. The chart's GEOMETRY is a pure
+    function of the agent list and the pane width: `renderFamilyTree` reads `opts.tick`
+    only to pass it to `statusGlyph`, so the tick can never move a box, a connector glyph
+    or a row's band membership (test-pinned: the same `MapOptions` at any tick yields
+    byte-identical geometry, and the tick never changes which box a row belongs to).
   - Still tick-driven and test-pinned: the header cat face walks `LOGO_PINK` (`cycleColor`)
     and the running status spinner glyph cycles (`statusGlyph`). `CURSOR_BLINK_PERIOD` /
     `BRAND_PULSE` / `breatheColor` are gone.
@@ -585,9 +638,9 @@ data swap with no render code change. Nothing in the module does I/O, reads the 
 depends on another module — every theme is a literal, so `getTheme()` is deterministic and
 side-effect free. Those eight names are the contract; do not rename them.
 
-- **Seven themes, in `THEMES` (== `/theme` display) order:** `midnight` (Midnight — "the classic
+- **Eight themes, in `THEMES` (== `/theme` display) order:** `midnight` (Midnight — "the classic
   slate-blue look", the default), `sunset`, `forest`, `violet`, `amber`, `daylight` (high
-  contrast for bright terminals), `mono` (greyscale, no colour). `themeIds()` returns the ids in
+  contrast for bright terminals), `light` (true-colour surfaces), `mono` (greyscale, no colour). `themeIds()` returns the ids in
   that order as a fresh array the caller may keep/sort.
 - **`midnight` is the legacy palette.** `DEFAULT_THEME_ID` is `midnight` and it mirrors the
   pre-theme hard-coded literals in `src/render.ts` one-for-one — brand 110, accent 110,
@@ -632,7 +685,7 @@ side-effect free. Those eight names are the contract; do not rename them.
   Every colour in `src/render.ts` comes from that bag; the module-private `CURRENT_ROLES` /
   `CURRENT_THEME_ID` are never read from outside.
 - **Tests:** `test/theme.test.ts` (registry contract, fallbacks, immutability, the
-  user-vs-assistant invariant for all seven themes), `test/render-theme.test.ts` (midnight is
+  user-vs-assistant invariant for all eight themes), `test/render-theme.test.ts` (midnight is
   byte-identical to the legacy look, per-theme render smoke, the 3.0:1 banner-band contrast
   assertion in every theme), `test/theme-command.test.ts` (`/theme`, the picker, persistence).
 
@@ -741,15 +794,14 @@ no name targets the session's root agent; never falls through to a prompt); othe
 `state.attachments` is non-empty, so a plain prompt's params stay `{ sessionId, text }`);
 clear input, select TO, scroll bottom. Backspace, Ctrl+U, Esc (dictation cancel first, then
 the three tiers below), Ctrl+N
-(cycle to the next session tab, forward only), Tab /
-Shift-Tab cycle the selected agent (tree order via `renderTreeRows`), Up/Down scroll the
+(cycle to the next session tab, forward only), Tab toggles pane focus and Shift-Tab selects the previous agent. Up/Down selects agents in map focus; otherwise it scrolls the
 transcript `WHEEL_STEP_LINES` (3) lines per press, PgUp/PgDn scroll a page, Left/Right move
 the prompt caret one codepoint (`moveInputCaret`), Home/End jump the caret
 (`setInputCaret` 0 / end), Delete removes the codepoint at the caret (`deleteInputAtCaret`),
 Ctrl+A toggles
 `state.mapFullscreen` (full-screen map — the map takes the whole body and shows the WHOLE
-family tree, all depths with `idle` / `cancelled` agents included, instead of the split
-pane's live-work view; see the render.ts contract above), Ctrl+T toggles
+family, every agent boxed, all depths with `idle` / `cancelled` agents included, instead
+of the split pane's live-work view; see the render.ts contract above), Ctrl+T toggles
 `state.collapsed` (folds reasoning and tool_call / tool_result rows to single lines; in
 collapsed mode a run of ≥1 consecutive tool calls folds into one counted summary row via
 `toolRunSummary`), Ctrl+G starts dictation (`launchDictation`; on by default on Windows,
@@ -819,7 +871,7 @@ the caret hints (`Left / Right / Home / End: move caret · Del: delete at caret`
 `Ctrl+G: dictate` on the key tail. Both halves, verbatim:
 
     /image /maxagents /model /models /providers /cleanup /cancel /theme /sessions /select /help /quit /paste /compact /new /version /recall /dictate
-    Tab / Shift-Tab: agent · Up / Down / PgUp / PgDn: scroll · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+U: clear input + images · Ctrl+V: paste image · Ctrl+C: detach · Esc Esc: interrupt · Ctrl+N: next session tab · Left / Right / Home / End: move caret · Del: delete at caret · Ctrl+G: dictate
+    Tab: focus pane · ↑/↓: select agent on map or scroll chat · Shift-Tab: previous agent · Ctrl+B: show/hide map · Ctrl+A: full-screen map · Ctrl+T: collapse thinking/tool calls · Ctrl+E: inspect tool group
 
 The literal is
 hand-maintained, NOT derived from `SLASH_COMMANDS`: its order is not the registry order and
@@ -1288,7 +1340,7 @@ tree and wired.
   quantiser. Still live and still green-tested; `src/tui.ts` is its only importer.
 - **`src/mapgfx.ts` no longer exists** — the pixel renderer for the agent map was deleted
   together with the radial canvas it painted, and `test/mapgfx.test.ts` went with it. The
-  AGENT MAP is the plain-CLI family tree (`src/mapview.ts`). The overlay plumbing left in
+  AGENT MAP is the plain-CLI boxed genealogy chart (`src/mapview.ts`). The overlay plumbing left in
   `src/tui.ts` (`MapOverlayRenderer`, `setMapOverlayRenderer`, `graphicsOverlayFor`,
   `currentGraphicsCap`, `setGraphicsCap`, `OVERLAY_MIN_REFRESH_MS`, `frameTickPlan`) is
   **inert**: `mapOverlayRenderer` starts `null`, no `src/` module installs one, and
@@ -1333,8 +1385,10 @@ tree and wired.
   byte-level by unit tests, not by end-to-end terminal runs.
 - **Tests.** Two files cover the library: `test/graphics.test.ts` (77 tests) and
   `test/graphics-wire.test.ts` (21) — 98 in total, green, with `bun run typecheck` clean.
-  `test/mapgfx.test.ts` was deleted with the module it covered; the map's own guard is
-  `test/family-tree.test.ts` (31 tests). Two loose ends worth naming: `readGraphicsConfig` has no
+  `test/mapgfx.test.ts` was deleted with the module it covered; the map's own guards are
+  `test/mapchart.test.ts` (75 tests — the boxed-chart geometry contract) and
+  `test/family-tree.test.ts` (31 tests — the same map pinned through the renderer). Two
+  loose ends worth naming: `readGraphicsConfig` has no
   test reference (the tests inject `configGraphics` and read the cap back through
   `graphicsOverlayFor`), and no test isolates the
   `width * height > MAX_PIXELS` branch inside the `dim`/`dims` guard. `currentGraphicsCap`,
@@ -1349,7 +1403,9 @@ test/<module>.test.ts`. Report files written, tests run, and any contract deviat
 
 ---
 
-## v0.1.12 pending features — implementation contract (R1–R8)
+## Historical implementation notes (v0.1.12 onward)
+
+For the current map, keyboard and status bar behaviour, see the renderer and TUI sections above.
 
 This section records the shipped design of the pending-request batches (`PENDING-v0.1.12-REQUESTS.md`).
 
@@ -1394,14 +1450,19 @@ This section records the shipped design of the pending-request batches (`PENDING
 ### R3 — agent map names + animation (`src/mapview.ts`, `src/render.ts`) — historical — `mapgfx.ts` deleted
 
 > **Superseded (v0.1.17):** `src/mapgfx.ts` and the radial canvas were deleted; the agent
-> map is now the plain-CLI family tree in `src/mapview.ts`. Everything below about robot
-> faces, orbit dots, halos and `mapgfx` geometry is historical and no longer in the tree.
+> map is now the plain-CLI boxed genealogy chart in `src/mapview.ts` (a 3-row box per
+> agent, root on top, one connector row between generation bands). Everything below about
+> robot faces, orbit dots, halos and `mapgfx` geometry is historical and no longer in the
+> tree.
 
-> What survives of R3 in the live tree: a tree row carries the full agent name and the ROW
-> is fitted instead (connector prefix elided left with `…`, row clipped right), the map is
-> steady (no shimmer, no blink, no pulse ring), and the only tick-driven value on a map row
-> is the `running` status spinner glyph from `statusGlyph(status, tick)`. `statusColor` is
-> static. `test/family-tree.test.ts` is the map contract now.
+> What survives of R3 in the live tree: a box carries the full agent name and the BOX is
+> fitted instead (the box width adapts inside `[8, 22]` columns and the status word, the
+> `[L<n>]` chip, the `⇄` marker and the status glyph are dropped in that order, with the name
+> `…`-truncated only as a last resort; the whole chart is then shifted horizontally so the
+> selected box stays visible), the map is steady (no shimmer, no blink, no pulse ring), and
+> the only tick-driven value on a map row is the `running` status spinner glyph from
+> `statusGlyph(status, tick)`. `statusColor` is static. `test/mapchart.test.ts` is the map
+> geometry contract now, with `test/family-tree.test.ts` as its renderer-level companion.
 
 - Face labels scale with width: `maxLabel = max(LABEL_MIN + 2, min(14, floor(width * 0.3)))`
   and step through caps `[maxLabel, 12, 10, 8, 6, 5, 4]` (never below `LABEL_MIN + 2` for a
@@ -1421,7 +1482,8 @@ This section records the shipped design of the pending-request batches (`PENDING
   Period 6 divides the overlay's `lcm(6, 8) = 24` period, so `tick` vs `tick+24` stay
   byte-identical and the memo contract is preserved.
 - *Historical tests:* `test/mapview.test.ts` `R3 — agent map shows fuller agent names` is
-  gone (the map suite is now `test/family-tree.test.ts`). `test/render.test.ts` still
+  gone (the map suites are now `test/mapchart.test.ts` and `test/family-tree.test.ts`).
+  `test/render.test.ts` still
   carries a `describe("R3 map animation with only face nodes")` block — the block kept its
   R3 title but now asserts the steady map: a face/agent row renders as a tree row, and the
   only tick-driven value on a map row is the `running` spinner.
@@ -1645,8 +1707,8 @@ This section records the shipped design of the pending-request batches (`PENDING
     queuing `body` (full expanded text) in `pendingUser` for the model.
 - **Render fallback strip (`src/render.ts`, historically also `src/mapgfx.ts`):**
   > **Superseded (v0.1.17):** `src/mapgfx.ts` and the radial canvas were deleted; the agent
-  > map is now the plain-CLI family tree in `src/mapview.ts`. The `mapgfx.attachRows`
-  > mirror described below is historical and no longer in the tree.
+  > map is now the plain-CLI boxed genealogy chart in `src/mapview.ts`. The
+  > `mapgfx.attachRows` mirror described below is historical and no longer in the tree.
   - `renderAttachmentsLine` slices off `min(queued.length, countPastedImageTokens(
     state.input))` leading attachments; if none remain it returns null, so inline-token
     images render no `📎` strip. Leftover/unrepresented paths still get the strip.
@@ -1753,8 +1815,9 @@ This section records the shipped design of the pending-request batches (`PENDING
   wrapped by `frameBodyRow`.
 - **`src/mapgfx.ts` geometry mirror (historical):**
   > **Superseded (v0.1.17):** `src/mapgfx.ts` and the radial canvas were deleted; the agent
-  > map is now the plain-CLI family tree in `src/mapview.ts`. Everything below about
-  > `mapPaneGeometry` and `test/mapgfx.test.ts` is historical and no longer in the tree.
+  > map is now the plain-CLI boxed genealogy chart in `src/mapview.ts`. Everything below
+  > about `mapPaneGeometry` and `test/mapgfx.test.ts` is historical and no longer in the
+  > tree.
   `mapPaneGeometry` used the framed interior: `framed = W >= 12`, `interiorW = W - 2`,
   `interiorCol0 = 1`, fullscreen/stacked `col = 2`, split `leftW = floor(W * 0.66) - 2`,
   `col = interiorCol0 + leftW + 2` (1-based), `paneW = interiorW - 1 - leftW`. The

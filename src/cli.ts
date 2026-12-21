@@ -149,8 +149,10 @@ TUI KEYS
   /cancel <name>         interrupt TO's current run or cancel an agent
   /sessions              list sessions
   /quit                  exit the UI (daemon and agents keep running)
-  Tab / Shift-Tab        switch which agent's conversation you are viewing
-  Up / Down              scroll the conversation (3 lines per press)
+  Tab / Shift-Tab        switch pane focus / previous agent
+  Up / Down              scroll chat or select an agent on the map
+  Ctrl+B                 show or hide the agent map
+  Ctrl+E                 inspect tool groups (arrows select, Ctrl+E toggles, Esc exits)
   PgUp / PgDn            scroll the conversation (one page)
   Ctrl+A                 full-screen agent map
   Ctrl+T                 collapse thinking/tool calls

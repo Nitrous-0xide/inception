@@ -470,6 +470,11 @@ export interface ClientState {
 	collapsed: boolean;
 	/** True when the agent map is shown full-screen (Ctrl+A). */
 	mapFullscreen?: boolean;
+	mapHidden?: boolean;
+	mapFocused?: boolean;
+	/** First log id of the tool run currently being inspected. */
+	toolCursor?: string;
+	expandedTools?: Set<string>;
 	/** Image paths attached to the next prompt (see /image). */
 	attachments?: string[];
 	/** True when the daemon is older than this CLI (it survived an update because busy). */

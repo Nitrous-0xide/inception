@@ -11,16 +11,18 @@
  *   1. theme registry        — a distinct theme id changes the escape sequence
  *   2. border FX             — the "working" state animates the frame border
  *   3. collapsed chat        — agent<->TO traffic compresses to a header row
- *   4. family tree           — `◆ AGENT MAP` renders a plain-CLI top-down tree
+ *   4. family tree           — `◆ AGENT MAP` renders a top-down boxed chart
+ *                               (one box per agent, one band per depth)
  *   5. menu dialog           — `renderMenu` produces a real bordered dialog
  *   6. `/theme` slash command— registered in SLASH_COMMANDS and handled
  *   7. markdown pipe tables  — a GFM table renders as a real box table
  *   8. tool-call folding     — a lone call folds into ONE summary row
  *   9. Shift+Enter           — inserts a newline, never submits
  *
- * NOTE: `src/mapgfx.ts` was deleted on purpose. The AGENT MAP is a plain-CLI
- * family tree (`src/mapview.ts`); this suite must never import the deleted
- * module and never asserts the old `══●══` wire-connector look.
+ * NOTE: `src/mapgfx.ts` was deleted on purpose. The AGENT MAP is a boxed
+ * genealogy chart (`src/mapview.ts`, `renderFamilyTree()`); this suite must
+ * never import the deleted module and never asserts the old `══●══`
+ * wire-connector look.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -155,8 +157,8 @@ function acceptanceState(over: Partial<ClientState> = {}): ClientState {
 			task: "Draft the implementation plan",
 			createdAt: 3,
 		}),
-		// A SECOND L1 sibling, so the map draws BOTH branch connectors
-		// (`├─ ` for Scout, `└─ ` for the last child) — the plain-CLI tree look.
+		// A SECOND L1 sibling, so the L1 BAND holds TWO boxes side by side on one
+		// content row — the boxed genealogy chart's defining layout property.
 		a3: mkAgent({
 			id: "a3",
 			name: "Fixer",
@@ -256,16 +258,18 @@ describe("acceptance: the whole feature set in a single rendered frame", () => {
 	test("all eight rendered features appear together in that one frame", () => {
 		// 2. border FX: the working state lights perimeter cells
 		expect(perimeterFxGlyphs(frame).length).toBeGreaterThan(0);
-		// 4. family tree pane title + plain-CLI tree connectors
+		// 4. family tree pane title + boxed genealogy chart: one BOX per agent,
+		// one BAND per depth — the two L1 children share a single content row
 		expect(text).toContain("◆ AGENT MAP");
-		expect(plain.some((l) => l.includes("├─ [L1]") || l.includes("└─ [L1]"))).toBe(true);
+		expect(plain.some((l) => /┌─+┐/.test(l))).toBe(true);
+		expect(plain.some((l) => l.includes("│ [L1] Scout") && l.includes("│ [L1] Fixer"))).toBe(true);
 		// 3. collapsed chat header, body dropped
 		expect(text).toContain("← Scout → TO");
 		expect(text).not.toContain("INBODY-9c41");
 		// 7. markdown pipe table drawn as a real box table
 		expect(plain.some((l) => l.includes("│ Alice │ admin │"))).toBe(true);
 		// 8. lone tool call folded into ONE counted summary row
-		expect(plain.some((l) => l.includes("⚙ 1 tool call · read ×1"))).toBe(true);
+		expect(plain.some((l) => l.includes("[✓] 1 tool call · read ×1"))).toBe(true);
 	});
 
 	test("rendering the same state twice is byte-identical (deterministic)", () => {
@@ -283,8 +287,11 @@ describe("acceptance: the whole feature set in a single rendered frame", () => {
 describe("1. theme registry: a distinct theme id repaints the same element", () => {
 	const ids = themeIds();
 
-	test("the registry ships 7 themes with midnight as the default", () => {
-		expect(ids.length).toBe(7);
+	test("the registry ships 8 themes with midnight as the default", () => {
+		// 8 = midnight, sunset, forest, violet, amber, daylight, light, mono.
+		// (`light` is the soft paper-white light theme, added alongside the
+		// high-contrast `daylight` one; the count pin is extended, not relaxed.)
+		expect(ids.length).toBe(8);
 		expect(ids[0]).toBe(DEFAULT_THEME_ID);
 		expect(DEFAULT_THEME_ID).toBe("midnight");
 		// every id resolves to a distinct role bag
@@ -406,17 +413,41 @@ describe("4. family tree: the pane is `◆ AGENT MAP` drawn as a plain-CLI tree"
 	});
 
 	test("the map is a top-down tree: TO first, children indented under `├─` / `└─`", () => {
+		// (Test NAME kept as-is for continuity; the indentation grammar is gone —
+		// depth is now expressed by the band ROW plus the connector rows between
+		// bands, so the assertions below are the box-chart equivalent.)
 		const text = plainText(frame);
-		// TO (the root) is unprefixed, then the L1 child carries a connector
+		// every agent sits in its own BOX; the box content row is the only row
+		// that carries the layer chip
 		expect(text).toContain("[L0] TO");
-		expect(plain.some((l) => l.includes("├─ [L1] Scout"))).toBe(true);
-		// the grandchild is indented one rail further, and Scribe is the last child
-		expect(plain.some((l) => l.includes("└─ [L2] Scribe"))).toBe(true);
-		// the root row comes BEFORE its child in the frame
+		expect(plain.some((l) => l.includes("│ [L0] TO"))).toBe(true);
+		// the two L1 children share ONE band, side by side, each in its own box
+		expect(plain.some((l) => l.includes("│ [L1] Scout") && l.includes("│ [L1] Fixer"))).toBe(true);
+		// the grandchild gets its own band one level down
+		expect(plain.some((l) => l.includes("│ [L2] Scribe"))).toBe(true);
+		// the bands are ordered by depth: root row above the L1 row, above L2
 		const rootRow = plain.findIndex((l) => l.includes("[L0] TO"));
 		const childRow = plain.findIndex((l) => l.includes("[L1] Scout"));
+		const grandRow = plain.findIndex((l) => l.includes("[L2] Scribe"));
 		expect(rootRow).toBeGreaterThanOrEqual(0);
 		expect(childRow).toBeGreaterThan(rootRow);
+		expect(grandRow).toBeGreaterThan(childRow);
+		// each box is 3 rows (top frame / content / bottom frame) ...
+		expect(plain.some((l) => /┌─+┐/.test(l))).toBe(true);
+		expect(plain.some((l) => /└─+┘/.test(l))).toBe(true);
+		// ... and the BANDS are wired together by connector rows: a `┬` dropping
+		// out of a parent box's bottom edge, a `┴` entering a child box's top edge,
+		// and a bare `│` rail between the two
+		expect(plain.some((l) => /└─+┬─+┘/.test(l))).toBe(true);
+		expect(plain.some((l) => /┌─+┴─+┐/.test(l))).toBe(true);
+		// ... and the vertical rail between the L1 band and the L2 band: a row
+		// inside the map pane whose only ink is the `│` connector (the pane's own
+		// two side rails are stripped, so the connector is the single `│` left)
+		const paneCol = plain[plain.findIndex((l) => l.includes("AGENT MAP"))]!.indexOf("│");
+		const mapBodyRows = plain
+			.slice(plain.findIndex((l) => l.includes("AGENT MAP")) + 1, plain.findIndex((l) => /^├[─┴]+┤$/.test(l)))
+			.map((l) => l.slice(paneCol + 1).replace(/│\s*$/, "").trimEnd());
+		expect(mapBodyRows.some((r) => /^\s*│\s*$/.test(r))).toBe(true);
 	});
 
 	test("the deleted wire-connector look is gone: no `══●══` anywhere", () => {
@@ -625,8 +656,8 @@ describe("8. tool-call folding: a lone call + result folds into ONE summary row"
 	const shut = renderFrame(acceptanceState({ collapsed: true }), W, H);
 	const open = renderFrame(acceptanceState({ collapsed: false }), W, H);
 
-	test("collapsed mode shows `⚙ 1 tool call · read ×1` on exactly one row", () => {
-		const rows = plainLines(shut).filter((r) => r.includes("⚙ 1 tool call · read ×1"));
+	test("collapsed mode shows `[✓] 1 tool call · read ×1` on exactly one row", () => {
+		const rows = plainLines(shut).filter((r) => r.includes("[✓] 1 tool call · read ×1"));
 		expect(rows.length).toBe(1);
 		// nothing else in the frame claims to be a tool-call summary
 		expect(plainLines(shut).filter((r) => r.includes("⚙ ") && !r.includes("1 tool call")).length).toBe(0);

@@ -8,6 +8,7 @@ import {
 	contextUseOf,
 } from "../src/render";
 import { markdownToPlain } from "../src/markdown";
+import { inspectTool, navigatePane, parseKeys, switchPane, toggleCollapsed, toggleMapFullscreen, toggleMapVisibility } from "../src/tui";
 import { getTheme } from "../src/theme";
 import { openModelPickerState } from "../src/modelpick";
 import { charWidth, plainWidth, stripAnsi, strWidth, formatShortClock } from "../src/format";
@@ -597,11 +598,11 @@ describe("header, input and footer", () => {
 	const frame = unmoved(renderFrame(STATE, 120, 40));
 	const plain = plainText(frame);
 
-	test("header is clean: brand, session title and connection only, no counters or session id", () => {
+	test("header shows the brand, session title and help shortcut", () => {
 		const header = plainLines(frame)[0]!;
 		expect(header).toContain("INCEPTION");
 		expect(header).toContain("Build the inception renderer");
-		expect(header).toContain("● connected");
+		expect(header).toContain("/help");
 		// The old cluttered metadata is gone from the top bar.
 		expect(header).not.toContain("session s1");
 		expect(header).not.toContain("slots ");
@@ -626,12 +627,12 @@ describe("header, input and footer", () => {
 		expect(frame).toContain("█");
 	});
 
-	test("footer shows concise key help and send → TO", () => {
+	test("footer shows compact pane controls and missing context", () => {
 		const footer = plainLines(frame)[plainLines(frame).length - 1]!;
 		expect(footer).toContain("Tab");
 		expect(footer).toContain("^T");
-		expect(footer).toContain("/help");
-		expect(footer).toContain("send → TO");
+		expect(footer).toContain("^B map");
+		expect(footer).toContain("ctx —");
 		// clean footer: scroll/quit noise is moved to /help and HELP_TEXT
 		expect(footer).not.toContain("PgUp/PgDn");
 		expect(footer).not.toContain("^C quit");
@@ -687,7 +688,7 @@ describe("header, input and footer", () => {
 		expect(plainText(f)).toContain("TAILEND");
 		// still exactly one footer at the bottom and one header at the top
 		expect(lines[0]).toContain("INCEPTION");
-		expect(lines[lines.length - 1]).toContain("send → TO");
+		expect(lines[lines.length - 1]).toContain("ctx —");
 		// the wrapped input eats body rows: the same frame with a short input has more transcript rows
 		const shortFrame = renderFrame(mkState({ input: "short" }), 60, 15);
 		assertDims(shortFrame, 60, 15);
@@ -884,7 +885,7 @@ describe("conversation pane", () => {
 		expect(titleRow).not.toContain("(Tab ⇄)");
 		const footer = rows[rows.length - 1]!;
 		expect(footer).toContain("Tab");
-		expect(footer).toContain("switch");
+		expect(footer).toContain("focus");
 	});
 
 	test("every log type renders with an icon and its text", () => {
@@ -1084,7 +1085,7 @@ describe("image attachments", () => {
 		expect(plainRows[att + 1]).toMatch(/^├[─┴]+┤$/);
 		expect(plainRows[att + 2]).toContain("> ");
 		// the footer is still the last row (never amputated)
-		expect(lines[lines.length - 1]).toContain("send → TO");
+		expect(lines[lines.length - 1]).toContain("ctx —");
 	});
 
 	test("a single attachment keeps the same shape and is not pluralised", () => {
@@ -1181,7 +1182,7 @@ describe("image attachments", () => {
 		expect(att).toBeGreaterThan(cmd);
 		expect(plainRows[plainRows.length - 3]).toMatch(/^├[─┴]+┤$/);
 		expect(plainRows[plainRows.length - 2]).toContain("> ");
-		expect(plainRows[plainRows.length - 1]).toContain("send → TO");
+		expect(plainRows[plainRows.length - 1]).toContain("ctx —");
 	});
 
 	test("renderInputLines is unaffected by queued attachments", () => {
@@ -1313,7 +1314,7 @@ describe("full-screen agent map", () => {
 		expect(plain).not.toContain("(no messages yet)");
 		// the normal frame still has the pair of sections
 		const normalPlain = plainText(normal);
-		expect(normalPlain).toContain("◆ ROUND TABLE");
+		expect(normalPlain).not.toContain("◆ ROUND TABLE");
 		expect(normalPlain).toContain("◆ AGENT MAP");
 		expect(normalPlain).not.toContain("full screen");
 	});
@@ -1326,60 +1327,17 @@ describe("full-screen agent map", () => {
 		expect(lines[lines.length - 3]).not.toContain("┴");
 		expect(lines[0]).not.toContain("┬");
 		expect(lines[lines.length - 2]).toContain("> please run the tests█");
-		expect(lines[lines.length - 1]).toContain("send → TO");
+		expect(lines[lines.length - 1]).toContain("ctx —");
 		expect(lines[lines.length - 1]).toContain("Tab");
 	});
 
-	test("the map is laid out across the whole frame, not confined to the right pane", () => {
-		// In full screen the family tree starts at column 1 (just inside the frame
-		// rail) and each row has the whole frame width to itself, so the TASK
-		// snippet — clipped away in the 34% right pane of the split layout — is
-		// printed in full. In the split layout the very same tree is squeezed into
-		// the right pane, right of the divider column.
-		for (const [w, h] of [
-			[120, 40],
-			[200, 40],
-		] as const) {
-			const f = renderFrame(fsState(), w, h);
-			assertDims(f, w, h);
-			const rows = plainLines(f);
-			const geo = frameGeo(w);
-
-			// the root row starts at the left edge of the body, far left of the
-			// divider the split layout would put there
-			const rootRow = rows.find((r) => r.includes("[L0] TO"));
-			expect(rootRow).toBeDefined();
-			expect(rootRow!.indexOf("[L0] TO")).toBeLessThan(geo.divider);
-			expect(rootRow!.indexOf("[L0] TO")).toBeLessThanOrEqual(4);
-
-			// the child connector is drawn at the same left-hand origin
-			const childRow = rows.find((r) => r.includes("[L1] Scout"));
-			expect(childRow).toBeDefined();
-			expect(childRow!.indexOf("├─")).toBeLessThan(geo.divider);
-			expect(childRow!).toContain("Inspect the repository layout");
-
-			// every map row crosses the divider column, which a right-pane-only map
-			// could never do (rows are padded to the full width, so measure the
-			// RIGHTMOST NON-SPACE column)
-			const rightmost = Math.max(...rows.slice(2, -3).map((r) => r.replace(/\s+$/, "").length));
-			expect(rightmost).toBeGreaterThan(geo.divider + 5);
-
-			// in the normal split the same tree lives inside the right pane instead:
-			// the map starts AT the divider and never crosses back over it
-			const splitRows = plainLines(renderFrame(STATE, w, 40));
-			const splitRoot = splitRows.find((r) => r.includes("[L0] TO"));
-			expect(splitRoot).toBeDefined();
-			expect(splitRoot!.indexOf("[L0] TO")).toBeGreaterThan(geo.divider);
-			expect(splitRoot![geo.divider]).toBe("│");
-			// the map band of the split frame stays entirely right of the divider:
-			// strip everything up to and including the divider and the tree is intact
-			const splitMap = mapPane(renderFrame(STATE, w, 40), w);
-			expect(splitMap).toContain("▸ [L0] TO");
-			expect(splitMap).toContain("├─ [L1] Scout");
-			// the full-screen tree reaches columns the split tree cannot (it is the
-			// same rows, but the split one is indented past the divider)
-			expect(rootRow!.indexOf("[L0] TO")).toBeLessThan(splitRoot!.indexOf("[L0] TO"));
-		}
+	test("full-screen sibling boxes span the normal pane divider", () => {
+		const w = 100;
+		const divider = frameGeo(w).divider;
+		const children = fsMapRows(renderFrame(fsState(), w, 40)).find(r => r.includes("Scout ◒"))!;
+		expect(children.indexOf("Scout")).toBeLessThan(divider);
+		expect(children.lastIndexOf("│", w - 2)).toBeGreaterThan(divider);
+		expect(mapPane(renderFrame(STATE, w, 40), w)).toContain("Scout");
 	});
 
 	test("toggling back restores the normal frame byte-for-byte", () => {
@@ -1457,7 +1415,7 @@ describe("full-screen agent map", () => {
 
 	/** `[Lx] Name` rows actually drawn (the overflow row is not one of them). */
 	function drawnAgentRows(frame: string): string[] {
-		return fsMapRows(frame).filter((r) => /\[L\d+\] /.test(r));
+		return fsMapRows(frame).flatMap(r => r.slice(1, -1).match(/│[^│]*[\p{L}\p{N}][^│]*│/gu) ?? []);
 	}
 
 	/** The header's `N agents · M links` right-hand label, if it fits the width. */
@@ -1482,7 +1440,7 @@ describe("full-screen agent map", () => {
 		expect(body).toContain("[L5] Deep");
 		expect(body).toContain("[L2] Verifier");
 		expect(body).toContain("[L1] Relay"); // cancelled
-		expect(body).toContain("⊘ cancelled");
+		expect(body).toContain("⊘");
 		expect(body).toContain("○ idle");
 		// …while the split pane's right-pane map shows only the live work: the
 		// idle Renée and the cancelled Relay are absent from it
@@ -1498,19 +1456,15 @@ describe("full-screen agent map", () => {
 		const body = fsMapRows(renderFrame(fsState(), 120, 30)).join("\n");
 		// TO -> Scout -> Scribe -> Fixer -> Renée -> Deep (5 levels deep) and the
 		// Verifier branch, all drawn with their true depth, not flattened.
-		expect(body).toContain("▸ [L0] TO");
-		expect(body).toContain("├─ [L1] Scout");
-		expect(body).toContain("│  ├─ [L2] Scribe");
-		expect(body).toContain("│  │  └─ [L3] Fixer");
-		expect(body).toContain("│  │     └─ [L4] Renée");
-		expect(body).toContain("│  │        └─ [L5] Deep");
-		expect(body).toContain("│  └─ [L2] Verifier");
-		expect(body).toContain("└─ [L1] Relay");
-		// the deepest row is indented further than any 2-level tree could be
-		const rows = fsMapRows(renderFrame(fsState(), 120, 30));
-		const deepRow = rows.find((r) => r.includes("[L5] Deep"))!;
-		const rootRow = rows.find((r) => r.includes("[L0] TO"))!;
-		expect(deepRow.indexOf("[L5]")).toBeGreaterThan(rootRow.indexOf("[L0]") + 10);
+		const rows = body.split("\n");
+		for (const [depth, name] of ["TO", "Scout", "Scribe", "Fixer", "Renée", "Deep"].entries()) {
+			const index = depth * 4 + 1;
+			expect(rows[index]).toContain("[L" + depth + "] " + name);
+			if (depth) expect(rows[index - 1]).toContain("┴");
+			if (depth < 5) expect(rows[index + 1]).toContain("┬");
+		}
+		expect(rows[5]).toContain("Relay");
+		expect(rows[9]).toContain("Verifier");
 	});
 
 	test("the header counts describe what is drawn: totals in full screen, live work in split", () => {
@@ -1529,11 +1483,11 @@ describe("full-screen agent map", () => {
 		// 8 agents and 3 links, including the one pointing at the cancelled Relay
 		expect(mapCountLabel(full)).toBe("8 agents · 3 links");
 		const toRow = fsMapRows(full).find((r) => r.includes("[L0] TO"))!;
-		expect(toRow).toContain("⇄ Scout, Relay");
+		expect(toRow).toContain("⇄ Scout…");
 		// the split pane drops the dangling link (and its endpoint)
 		const split = renderFrame(st, 120, 30);
 		expect(mapCountLabel(split)).toBe("6 agents · 2 links");
-		const splitTo = mapPane(split, 120).split("\n").find((r) => r.includes("[L0] TO"))!;
+		const splitTo = mapPane(renderFrame(st, 280, 30), 280).split("\n").find(r => r.includes("[L0] TO"))!;
 		expect(splitTo).toContain("⇄ Scout");
 		expect(splitTo).not.toContain("Relay");
 	});
@@ -1609,20 +1563,16 @@ describe("full-screen agent map", () => {
 			const over = overflowCounts(frame);
 			// the map body never overflows its band
 			expect(rows.length).toBeLessThanOrEqual(h);
-			expect(drawn.length).toBeLessThanOrEqual(rows.length);
-			// exactly one overflow row, and the arithmetic closes on the total
-			expect(over).toHaveLength(1);
-			expect(over[0]!).toBeGreaterThan(0);
-			expect(drawn.length + over[0]!).toBe(TOTAL);
-			// no row is wider than the frame
-			for (const r of rows) expect(plainWidth(r)).toBeLessThanOrEqual(w);
+			expect(drawn.length).toBeGreaterThan(0);
+			// Horizontal clipping can hide whole siblings. Hints count vertical cuts only.
+			expect(drawn.length + over.reduce((a,b) => a+b, 0)).toBeLessThanOrEqual(TOTAL);
+			if (h < 30) expect(over.length).toBeGreaterThan(0);
+			for (const r of rows) expect(plainWidth(r)).toBe(w);
 		}
-
-		// 120x40 draws 34 agents and says `… 53 more agents`
-		const frame = renderFrame(big(), 120, 40);
-		expect(drawnAgentRows(frame)).toHaveLength(34);
-		expect(overflowCounts(frame)).toEqual([53]);
-		expect(plainText(frame)).toContain("… 53 more agents");
+		for (const h of [15, 24, 40]) {
+			const frame = renderFrame(big(), 2200, h);
+			expect(drawnAgentRows(frame).length + overflowCounts(frame).reduce((a,b) => a+b, 0)).toBe(TOTAL);
+		}
 	});
 
 	test("a deep off-screen selection slides the window and still sums to the total", () => {
@@ -1678,15 +1628,12 @@ describe("full-screen agent map", () => {
 				const rows = fsMapRows(frame);
 				const drawn = drawnAgentRows(frame);
 				const over = overflowCounts(frame);
-				// the selected row is on screen, marked with the `▸` caret
-				const selRow = rows.find((r) => r.includes("▸ "));
-				expect(selRow).toBeDefined();
-				expect(selRow!).toContain(family[sel]!.name);
-				expect(selRow!).toContain(`[L${family[sel]!.layer}]`);
-				// rows above and below the selection are accounted for by overflow
-				// rows, and the whole family still adds up
+				const selected = family[sel]!;
+				const prefix = selected.name.slice(0, 3);
+				expect(drawn.some(box => box.includes(prefix))).toBe(true);
+				expect(frame.split("\n").some(line => stripAnsi(line).includes(prefix) && line.includes("\x1b[48;5;236m"))).toBe(true);
 				expect(over.length).toBeGreaterThanOrEqual(1);
-				expect(drawn.length + over.reduce((a, b) => a + b, 0)).toBe(TOTAL);
+				expect(drawn.length + over.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(TOTAL);
 				expect(rows.length).toBeLessThanOrEqual(h);
 				for (const r of rows) expect(plainWidth(r)).toBeLessThanOrEqual(w);
 			}
@@ -1700,11 +1647,11 @@ describe("full-screen agent map", () => {
 			"X".repeat(9800) +
 			"\u0007bell\u001b[31mred\u0000nul";
 		const st = mkState({
-			agents: { ...STATE.agents, a1: { ...STATE.agents.a1!, task: nasty } },
+			selectedAgentId: "a1", agents: { ...STATE.agents, a1: { ...STATE.agents.a1!, task: nasty } },
 		});
 		const frame = renderFrame(fsState(st as unknown as Partial<ClientState>), 120, 40);
 		assertDims(frame, 120, 40);
-		const row = plainLines(frame).find((r) => r.includes("[L1] Scout"));
+		const row = plainLines(frame).find((r) => r.includes("▸ [L1] Scout"));
 		expect(row).toBeDefined();
 		// the task is flattened onto one line and clipped with an ellipsis
 		expect(row!).toContain("line one line two tabbed XXXX");
@@ -1765,6 +1712,7 @@ describe("context gauge", () => {
 	test("the title row shows the gauge right after the status and no switch hint", () => {
 		const f = renderFrame(withCtx(4200), 120, 30);
 		assertDims(f, 120, 30);
+		expect(plainLines(f).at(-1)).toContain("ctx 42%");
 		const title = plainLines(f)[1]!;
 		expect(title).toContain("▸ TO [L0]");
 		expect(title).toContain("◒ running");
@@ -1998,25 +1946,27 @@ function mapArrowCount(frame: string): number {
 
 /** The right-pane rows between the AGENT MAP header and the ROUND TABLE header. */
 function mapPane(frame: string, width: number): string {
-	const rows = rightText(frame, width);
-	const start = rows.findIndex((r) => r.includes("◆ AGENT MAP"));
-	const end = rows.findIndex((r) => r.includes("◆ ROUND TABLE"));
-	expect(start).toBeGreaterThanOrEqual(0);
-	return (end > start ? rows.slice(start + 1, end) : rows.slice(start + 1)).join("\n");
+	return mapBand(frame, width).split("\n").slice(1).join("\n");
 }
 
-/** The map band INCLUDING its section header (for header assertions). */
 function mapBand(frame: string, width: number): string {
 	const rows = rightText(frame, width);
-	const start = rows.findIndex((r) => r.includes("◆ AGENT MAP"));
-	const end = rows.findIndex((r) => r.includes("◆ ROUND TABLE"));
+	const start = rows.findIndex(r => r.includes("◆ AGENT MAP"));
+	const end = plainLines(frame).findIndex(r => /^├[─┴]+┤$/.test(r));
 	expect(start).toBeGreaterThanOrEqual(0);
-	return (end > start ? rows.slice(start, end) : rows.slice(start)).join("\n");
+	expect(end).toBeGreaterThan(start);
+	return rows.slice(start, end).join("\n");
 }
 
-/** Agent rows drawn in the map band: one `[Lx] Name` per visible agent. */
 function mapAgentCount(frame: string, width: number): number {
-	return (mapPane(frame, width).match(/\[L\d+\] /g) ?? []).length;
+	// Count PER LINE: a negated class matches `\n`, so running the regex over the
+	// joined pane would happily match across row boundaries and swallow a box's
+	// bottom edge (`│\n┌─────┴────┐\n│`) as if it were an agent cell.
+	let n = 0;
+	for (const row of mapPane(frame, width).split("\n")) {
+		n += (row.match(/│[^│]*│/g) ?? []).length;
+	}
+	return n;
 }
 
 describe("agent map", () => {
@@ -2025,12 +1975,12 @@ describe("agent map", () => {
 	const plain = plainText(frame);
 	const map = mapPane(frame, 120);
 	// 9 extra layer-1 workers force the row/tree fallback at any frame size
-	const rowFrame = renderFrame(ROW_STATE, 200, 40);
-	const rowPane = mapPane(rowFrame, 200);
+	const rowFrame = renderFrame(STATE, 280, 40);
+	const rowPane = mapPane(rowFrame, 280);
 
-	test("section headers are AGENT MAP and ROUND TABLE (no TREE / LIVE LINKS)", () => {
+	test("only AGENT MAP is visible (no TREE / LIVE LINKS)", () => {
 		expect(rows.some((r) => r.includes("◆ AGENT MAP"))).toBe(true);
-		expect(rows.some((r) => r.includes("◆ ROUND TABLE"))).toBe(true);
+		expect(rows.some((r) => r.includes("◆ ROUND TABLE"))).toBe(false);
 		// the old sections are gone for good
 		expect(plain).not.toContain("AGENT TREE");
 		expect(plain).not.toContain("LIVE LINKS");
@@ -2039,7 +1989,7 @@ describe("agent map", () => {
 	test("the family tree is the ONLY map, at any pane size", () => {
 		// TO first, then the family depth-first with `├─ `/`└─ ` connectors.
 		expect(map).toContain("[L0] TO");
-		expect(map).toContain("├─");
+		expect(map).toContain("┬");
 		expect(map).toContain("└─");
 		expect(map).toContain("│");
 		// the graphical stack is gone for good: no robot faces, no ring, no wire
@@ -2053,36 +2003,20 @@ describe("agent map", () => {
 			[80, 24],
 		] as const) {
 			const m = mapPane(renderFrame(STATE, w, h), w);
-			expect(m).toContain("[L0] TO");
+			expect(m).toMatch(/│ (?:\[L0\] )?TO/);
 			expect(m).toContain("└─");
 			for (const glyph of ["o_o", "═", "●"]) expect(m).not.toContain(glyph);
 		}
 	});
 
-	test("the tree shows every visible agent with layer labels and tree connectors", () => {
-		for (const label of ["[L0]", "[L1]", "[L2]", "[L3]", "[L5]"]) {
+	test("the tree shows each live agent in its own box", () => {
+		expect(mapAgentCount(rowFrame, 280)).toBe(6);
+		for (const label of ["[L0] TO", "[L1] Scout", "[L2] Scribe", "[L3] Fixer", "[L5] Deep", "[L2] Verifier"]) {
 			expect(rowPane).toContain(label);
 		}
-		// TO + every live agent + every live worker
-		for (const name of ["TO", "Scout", "Scribe", "Fixer", "Deep", "Verifier", "Workers0", "Workers8"]) {
-			expect(rowPane).toContain(name);
-		}
-		// hidden: the cancelled Relay and the idle Renée (neither is selected)
-		expect(rowPane).not.toContain("Relay");
-		expect(rowPane).not.toContain("Renée");
-		expect(rowPane).toContain("├─");
-		expect(rowPane).toContain("└─");
-		expect(rowPane).toContain("│");
-		// the root is unprefixed; a child carries `├─ `, the last child `└─ `
-		expect(rightRow(rowFrame, 200, "▸ [L0] TO")).toBeDefined();
-		expect(rightRow(rowFrame, 200, "├─ [L1] Scout")).toBeDefined();
-		expect(rightRow(rowFrame, 200, "└─ [L5] Deep")).toBeDefined();
-		// nesting: Scribe is a child of Scout, so its connector carries the │ rail,
-		// and Fixer (Scribe's only child) hangs off it with `│  │  └─ `
-		expect(rightRow(rowFrame, 200, "│  ├─ [L2] Scribe")).toBeDefined();
-		expect(rightRow(rowFrame, 200, "│  │  └─ [L3] Fixer")).toBeDefined();
-		// Verifier is Scout's last child: `│  └─ `
-		expect(rightRow(rowFrame, 200, "│  └─ [L2] Verifier")).toBeDefined();
+		expect(rowPane).not.toMatch(/Relay|Renée/);
+		expect(rowPane).toContain("┬");
+		expect(rowPane).toContain("┴");
 	});
 
 	test("layer labels sit in the row map with the right layer colors", () => {
@@ -2093,84 +2027,34 @@ describe("agent map", () => {
 		}
 	});
 
-	test("row fallback renders status glyphs and labels", () => {
-		for (const label of ["running", "queued", "error"]) {
-			expect(rowPane).toContain(label);
+	test("boxes keep status glyphs and peer labels as space permits", () => {
+		expect(rowPane).toContain("TO ◒ ⇄ Scout");
+		expect(rowPane).toContain("Scribe ◒ ⇄ S…");
+		expect(rowPane).toContain("Fixer ◌");
+		expect(rowPane).toContain("Verifier ✕");
+		expect(rowPane).not.toMatch(/⊘|○/);
+	});
+
+	test("the selected task follows the chart and changes with selection", () => {
+		for (const [id, task] of [["a0", "Orchestrate the session"], ["a1", "Inspect the repository layout"], ["a2", "Draft the implementation plan with care"]] as const) {
+			const pane = mapPane(renderFrame(mkState({ selectedAgentId: id }), 280, 40), 280);
+			expect(pane).toContain("— " + task);
+			expect(pane.match(/▸ /g)).toHaveLength(1);
 		}
-		// tick 3 spinner for running agents, static glyphs for the rest
-		expect(rowPane).toContain("◒ running");
-		expect(rowPane).toContain("◌ queued");
-		expect(rowPane).toContain("✕ error");
-		// idle and cancelled agents are hidden here (neither is selected)
-		expect(rowPane).not.toContain("○ idle");
-		expect(rowPane).not.toContain("⊘ cancelled");
 	});
 
-	test("talking peers surface the link: ⇄ and the peer name on the sender's row", () => {
-		// a0|a1 is lastFrom "a" -> the marker is drawn on TO's own row
-		const toRow = rightRow(rowFrame, 200, "[L0] TO")!;
-		expect(toRow).toBeDefined();
-		expect(toRow).toContain("⇄ Scout");
-		// a1|a2 is lastFrom "b" -> the marker is drawn on Scribe's row, peer Scout
-		const scribeRow = rightRow(rowFrame, 200, "[L2] Scribe")!;
-		expect(scribeRow).toBeDefined();
-		expect(scribeRow).toContain("⇄ Scout");
-		// the tree carries no wire and no moving dot any more
-		expect(rowPane).not.toContain("═");
-		expect(rowPane).not.toContain("●");
-		// a non-talking (but visible) agent gets no marker at all
-		const quietRow = rightRow(rowFrame, 200, "[L1] Workers1")!;
-		expect(quietRow).toBeDefined();
-		expect(quietRow).not.toContain("⇄");
-		// the cancelled Relay and the idle Renée are filtered out entirely
-		expect(rowPane).not.toContain("Relay");
-		expect(rowPane).not.toContain("Renée");
-	});
-
-	test("the task snippet rides along on a wide map row", () => {
-		// a short frame at 280 cols leaves room for the `— <task>` snippet; the
-		// tree shows the agent's TASK, not a quoted link preview (the map no longer
-		// draws link bodies, only the `⇄ <peer>` marker).
-		const wide = renderFrame(ROW_STATE, 280, 16);
-		assertDims(wide, 280, 16);
-		const rightWide = mapPane(wide, 280);
-		expect(rightWide).toContain("— Orchestrate the session");
-		expect(rightWide).toContain("— Inspect the repository layout");
-		expect(rightWide).toContain("— Draft the implementation plan with care");
-		expect(rightWide).not.toContain('"inspect the repository layout"');
-		// the peer marker is still there, in front of the snippet
-		expect(rightWide).toMatch(/⇄ Scout +— /);
-	});
-
-	test("selected row is highlighted with ▸ and bg 236; talking rows with bg 235", () => {
-		const toRow = rightRow(rowFrame, 200, "[L0] TO")!;
-		expect(toRow).toContain("▸ [L0] TO");
-		expect(rowFrame).toContain("\x1b[48;5;236m"); // selected row background
-		expect(rowFrame).toContain("\x1b[48;5;235m"); // talking row background
-		// selected background appears on the TO row line specifically
+	test("selection and talking rows use distinct highlights", () => {
 		expect(rawLineHas(rowFrame, "[L0] TO", "\x1b[48;5;236m")).toBe(true);
-		expect(rawLineHas(rowFrame, "[L1] Workers1", "\x1b[48;5;236m")).toBe(false);
+		expect(rawLineHas(rowFrame, "[L2] Scribe", "\x1b[48;5;235m")).toBe(true);
+		expect(rawLineHas(rowFrame, "[L1] Scout", "\x1b[48;5;236m")).toBe(false);
 	});
 
-	test("map text stays within its pane and names are readable", () => {
-		// a short frame at 280 cols keeps the row fallback with the task snippet visible
-		const wide = renderFrame(ROW_STATE, 280, 16);
-		assertDims(wide, 280, 16);
-		const toRow = rightRow(wide, 280, "[L0] TO")!;
-		expect(toRow).toContain("Orchestrate");
-		expect(rightRow(wide, 280, "[L1] Workers0")).toBeDefined();
-		// the map never pushes the pane divider around in the body rows
-		const geo = frameGeo(280);
-		for (const raw of wide.split("\n").slice(1, -3)) {
-			expect(strWidth(raw)).toBe(280);
-			expect(stripAnsi(raw)[geo.divider]).toBe("│");
-		}
-		// nothing from the map leaks into the conversation pane slice
-		const leftOnly = leftText(frame, 120);
-		expect(leftOnly).not.toContain("AGENT MAP");
-		expect(leftOnly).not.toContain("ROUND TABLE");
-		// the right pane never bleeds into the left pane slice either
-		expect(leftText(wide, 280)).not.toContain("Scout[L1]");
+	test("wide families stay inside the right pane", () => {
+		const wide = renderFrame(ROW_STATE, 280, 40);
+		assertDims(wide, 280, 40);
+		expect(mapPane(wide, 280)).toContain("Wor…");
+		expect(leftText(wide, 280)).not.toContain("AGENT MAP");
+		for (const row of plainLines(wide).slice(1, -3)) expect(row[frameGeo(280).divider]).toBe("│");
 	});
 
 	test("map window keeps the selected row visible when rows overflow", () => {
@@ -2191,18 +2075,13 @@ describe("agent map", () => {
 		const f = renderFrame(big, 80, 24);
 		assertDims(f, 80, 24);
 		const lines = plainLines(f);
-		const selectedTreeRow = lines.find((r) => r.includes("▸") && r.includes("Worker23") && r.includes("[L1]"));
-		expect(selectedTreeRow).toBeDefined();
-		// the map is windowed: the selected row is shown, the earliest workers scroll out
-		expect(lines.some((r) => r.includes("◆ AGENT MAP"))).toBe(true);
-		expect(plainText(f)).not.toContain("Worker0 ");
-		expect(plainText(f)).not.toContain("Worker5 ");
-		// selecting the root instead windows back to the top
+		expect(mapPane(f, 80)).toContain("Worker23");
+		expect(mapPane(f, 80)).toContain("Wor…");
+		expect(rawLineHas(f, "Wor…", "\x1b[48;5;236m")).toBe(true);
 		const top = renderFrame({ ...big, selectedAgentId: "a0" }, 80, 24);
 		assertDims(top, 80, 24);
-		expect(plainLines(top).some((r) => r.includes("[L0] TO") && r.includes("▸"))).toBe(true);
-		expect(plainLines(top).some((r) => r.includes("Worker23"))).toBe(false);
-		expect(plainLines(top).some((r) => r.includes("Worker0"))).toBe(true);
+		expect(mapPane(top, 80)).toContain("▸ [L0] TO");
+		expect(mapPane(top, 80)).not.toContain("Worker23");
 	});
 
 	test("empty agent map renders a placeholder", () => {
@@ -2231,7 +2110,7 @@ describe("agent map", () => {
 		expect(mapBand(revived, 120)).toContain("7 agents");
 		// it comes back as a layer-1 child of TO, under the live branch
 		expect(mapAgentCount(revived, 120)).toBe(7); // TO + 6 live agents
-		expect(mapPane(revived, 120)).toContain("├─ [L1] Relay");
+		expect(mapPane(revived, 120)).toContain("Rel…");
 		// a cancelled TO keeps TO on the map
 		const toCancelled = renderFrame(
 			mkState({ agents: { ...STATE.agents, a0: { ...STATE.agents.a0!, status: "cancelled" } } }),
@@ -2241,7 +2120,7 @@ describe("agent map", () => {
 		assertDims(toCancelled, 120, 40);
 		const toCancelledMap = mapPane(toCancelled, 120);
 		expect(toCancelledMap).toContain("▸ [L0] TO");
-		expect(toCancelledMap).toContain("⊘ cancelled");
+		expect(toCancelledMap).toContain("⊘");
 		expect(mapAgentCount(toCancelled, 120)).toBe(6);
 		// with only TO visible the map still renders, never a placeholder
 		const lonely = renderFrame(
@@ -2261,7 +2140,7 @@ describe("agent map", () => {
 		expect(lonelyMap).not.toContain("Scout");
 		// a lone root has no children, so no branch connector at all
 		expect(lonelyMap).not.toContain("├─");
-		expect(lonelyMap).not.toContain("└─");
+		expect(lonelyMap).not.toContain("┬");
 		expect(plainText(lonely)).toContain("1 agent · 0 links");
 	});
 
@@ -2303,13 +2182,13 @@ describe("agent map", () => {
 		expect(rawLineHas(selected, "[L4] Renée", "\x1b[48;5;236m")).toBe(true);
 		const reneeRow = rightRow(selected, 120, "[L4] Renée")!;
 		expect(reneeRow).toBeDefined();
-		expect(reneeRow).toContain("▸");
-		expect(reneeRow).toContain("└─");
-		expect(reneeRow).toContain("○ idle");
+		expect(selectedMap).toContain("▸ [L4] Renée");
+		expect(reneeRow).toContain("│");
+		expect(reneeRow).toContain("○");
 		// the selected row carries no `⇄` marker: the a3|a4 link is lastFrom "a"
 		// (Fixer), so the marker sits on Fixer's row instead
 		expect(reneeRow).not.toContain("⇄");
-		expect(rightRow(selected, 120, "[L3] Fixer")!).toContain("⇄ Renée");
+		expect(rightRow(selected, 120, "Fixer")!).toContain("⇄ Renée");
 		// at a wider pane the task snippet has room to start (still truncated)
 		const wideSel = renderFrame(mkState({ selectedAgentId: "a4", links: reneeLinks }), 160, 40);
 		assertDims(wideSel, 160, 40);
@@ -2353,9 +2232,9 @@ describe("agent map", () => {
 		const toIdleMap = mapPane(toIdle, 120);
 		expect(toIdleMap).toContain("▸ [L0] TO");
 		expect(toIdleMap).toContain("○ idle");
-		expect(toIdleMap).toContain("├─ [L1] Scout");
+		expect(toIdleMap).toContain("Scout");
 		// an idle ROOT is never hidden: its whole branch still hangs off it
-		expect(toIdleMap).toContain("│  ├─ [L2] Scribe");
+		expect(toIdleMap).toContain("Scribe");
 		// TO cancelled -> still drawn, still marked selected
 		const toCancelled = renderFrame(
 			mkState({ agents: { ...STATE.agents, a0: { ...STATE.agents.a0!, status: "cancelled" } } }),
@@ -2390,13 +2269,14 @@ describe("agent map", () => {
 		expect(mapAgentCount(allIdle, 120)).toBe(1);
 		// a lone root has no children, so no branch connector is drawn at all
 		expect(allIdleMap).not.toContain("├─");
-		expect(allIdleMap).not.toContain("└─");
+		expect(allIdleMap).not.toContain("┬");
 	});
 
 	test("links to hidden agents are dropped from the map", () => {
 		// every link in the fixture points at visible agents -> 2 `⇄` markers
 		const live = renderFrame(STATE, 120, 40);
-		expect(mapArrowCount(live)).toBe(2);
+		expect(mapBand(live, 120)).toContain("2 links");
+		expect(mapPane(rowFrame, 280).match(/⇄/g)).toHaveLength(2);
 		// re-point one link at the cancelled Relay: no marker, no peer for it
 		const deadLinks = {
 			"a0|a7": {
@@ -2433,8 +2313,8 @@ describe("agent map", () => {
 			expect(mapBandText).toContain(name);
 		}
 		// the family tree connectors are still there — they are structure, not links
-		expect(mapBandText).toContain("├─ [L1] Scout");
-		expect(mapBandText).toContain("└─ [L5] Deep");
+		expect(mapBandText).toContain("Scout");
+		expect(mapBandText).toContain("Deep");
 		// … but there is no wire, no dot and no `⇄ peer` marker anywhere
 		expect(mapBandText).not.toContain("·");
 		expect(mapBandText).not.toContain("●");
@@ -2455,88 +2335,21 @@ describe("agent map", () => {
 // ---------------------------------------------------------------------------
 
 describe("round table", () => {
-	// 280 columns -> a 95-column right pane: the table rows are not truncated
-	const frame = renderFrame(STATE, 280, 40);
-	const rows = plainLines(frame);
-
-	/**
-	 * The ROUND TABLE feed rows only: the right-pane lines BELOW the
-	 * `◆ ROUND TABLE` header, down to the body's bottom rule.
-	 *
-	 * Scoping matters. The AGENT MAP above it is a family tree now and prints
-	 * each agent's `task`, and a wire preview is often a PREFIX of that task
-	 * (`"Draft the implementation plan"` vs Scribe's `"Draft the implementation
-	 * plan with care"`). A whole-frame `includes(preview)` search matches the
-	 * tree row first — row 4 instead of row 35 — and reads the ordering
-	 * backwards. Scope the search to the table band and it can only match the
-	 * table.
-	 */
-	function tableRows(f: string, width = 280): string[] {
-		const lines = rightText(f, width);
-		const header = lines.findIndex((r) => r.includes("◆ ROUND TABLE"));
-		expect(header).toBeGreaterThanOrEqual(0);
-		const out: string[] = [];
-		for (let i = header + 1; i < lines.length; i++) {
-			const row = lines[i]!;
-			// The band ends at the body's bottom rule. Detect it by CONTENT — a
-			// row that is nothing but box-drawing rule glyphs and padding — not
-			// by its first character: `rightText` slices the right pane only, so
-			// the `├`/`╰` cap of the rule sits at column 1, outside the slice.
-			if (/^[─━═]+\s*$/.test(row)) break;
-			out.push(row);
-		}
-		return out;
+	for (const [w, h] of [[280, 40], [120, 24], [60, 15], [24, 15]] as const) {
+		test(`wire stays intact and invisible at ${w}×${h}`, () => {
+			const state = mkState();
+			const before = structuredClone(state.wire);
+			expect(before.length).toBeGreaterThan(0);
+			const frame = renderFrame(state, w, h);
+			expect(frame).toBe(renderFrame({ ...state, wire: [] }, w, h));
+			expect(plainText(frame)).not.toMatch(/ROUND TABLE|no messages yet/);
+			expect(state.wire).toEqual(before);
+		});
 	}
-
-	test("renders recent wire entries as HH:MM A[Lx] → B[Ly]: preview", () => {
-		for (const w of STATE.wire) {
-			const expected = `${formatShortClock(w.ts)} ${w.fromName}[L${w.fromLayer}] → ${w.toName}[L${w.toLayer}]: ${w.preview}`;
-			expect(tableRows(frame).some((r) => r.includes(expected))).toBe(true);
-			expect(plainText(frame)).toContain(formatShortClock(w.ts));
-		}
-	});
-
-	test("newest message is at the bottom", () => {
-		const table = tableRows(frame);
-		const idx = (id: string) => table.findIndex((r) => r.includes(STATE.wire.find((w) => w.id === id)!.preview));
-		expect(idx("w1")).toBeGreaterThanOrEqual(0);
-		expect(idx("w4")).toBeGreaterThan(idx("w3"));
-		expect(idx("w3")).toBeGreaterThan(idx("w2"));
-		expect(idx("w2")).toBeGreaterThan(idx("w1"));
-	});
-
-	test("round table is anchored at the bottom of the right pane, below the agent map", () => {
-		// table header sits below the agent map and the newest wire row is the last right-pane content
-		const tableHeader = rows.findIndex((r) => r.includes("◆ ROUND TABLE"));
-		const mapHeader = rows.findIndex((r) => r.includes("◆ AGENT MAP"));
-		expect(mapHeader).toBeGreaterThanOrEqual(0);
-		expect(tableHeader).toBeGreaterThan(mapHeader);
-		const newest = tableRows(frame).findIndex((r) =>
-			r.includes(STATE.wire[STATE.wire.length - 1]!.preview),
-		);
-		expect(newest).toBeGreaterThanOrEqual(0);
-		// …and it is the LAST piece of right-pane content: nothing but padding below it
-		const table = tableRows(frame);
-		expect(table.slice(newest + 1).every((r) => r.trim() === "")).toBe(true);
-	});
-
-	test("empty wire shows a placeholder", () => {
-		const f = renderFrame(mkState({ wire: [] }), 120, 40);
-		assertDims(f, 120, 40);
-		expect(plainText(f)).toContain("(no messages yet)");
-	});
-
-	test("fewer rows than messages keeps only the newest ones", () => {
-		const f = renderFrame(STATE, 60, 15);
-		assertDims(f, 60, 15);
-		const p = plainText(f);
-		// w4, w3 and w2 (the newest three) are visible in the tiny round table; w1 is cut off
-		expect(p).toContain("Patc");
-		expect(p).toContain("Draf");
-		expect(p).toContain("Layo");
-		expect(p).not.toContain("inspec");
-		// the chips are dropped at this width, so the first message is not on screen
-		expect(p).not.toContain("TO[L0] → Scout[L1]");
+	test("the full right pane belongs to the map, including live peer links", () => {
+		const frame = renderFrame(STATE, 280, 40);
+		expect(mapBand(frame, 280).split("\n")).toHaveLength(36);
+		expect(mapPane(frame, 280)).toContain("⇄ Scout");
 	});
 });
 
@@ -2613,8 +2426,8 @@ describe("collapsed details", () => {
 		// collapsed: exactly ONE row for the run — the counted summary, ×1
 		const summaryRows = plainLines(shut).filter((r) => r.includes("1 tool call"));
 		expect(summaryRows.length).toBe(1);
-		expect(summaryRows[0]).toContain("⚙");
-		expect(shutLeft).toContain("⚙ 1 tool call · spawn_agent ×1");
+		expect(summaryRows[0]).toContain("[✓]");
+		expect(shutLeft).toContain("[✓] 1 tool call · spawn_agent ×1");
 		// expanded: the call spans several wrapped rows
 		expect(plainLines(open).filter((r) => r.includes("spawn_agent") || r.includes("repository layout")).length).toBeGreaterThan(1);
 	});
@@ -2701,16 +2514,15 @@ describe("narrow and stress cases", () => {
 		const p = plainText(f);
 		expect(p).toContain("INCEPTION");
 		expect(p).toContain("AGENT MAP");
-		expect(p).toContain("ROUND TABLE");
+		expect(p).not.toContain("ROUND TABLE");
 		expect(p).not.toContain("AGENT TREE");
 		expect(p).not.toContain("LIVE LINKS");
 		expect(p).toContain("[L0]");
-		expect(p).toContain("[L1]");
-		expect(p).toContain("[L2]");
-		expect(p).toContain("Scout");
+		expect(p).toContain("Sco…");
+		expect(p).toContain("more agents");
 		expect(p).toContain("TO");
-		expect(p).toContain("send → TO");
-		expect(p).toContain("Tab");
+		expect(p).toContain("ctx —");
+		expect(p).toContain("connected");
 		expect(p).toContain("> ");
 		expect(p).toContain("█");
 		expect(lines[0]).toContain("INCEPTION");
@@ -2723,14 +2535,14 @@ describe("narrow and stress cases", () => {
 		expect(p).toContain("INCEPTION");
 		expect(p).toContain("AGENT MAP");
 		expect(p).toContain("TO");
-		expect(p).toContain("ROUND TABLE");
+		expect(p).not.toContain("ROUND TABLE");
 		expect(p).not.toContain("AGENT TREE");
 		expect(p).not.toContain("LIVE LINKS");
 		expect(p).toContain("> ");
 		expect(p).toContain("█");
-		expect(p).toContain("send → TO");
+		expect(p).toContain("ctx —");
 		// newest round-table timestamp visible
-		expect(p).toContain(formatShortClock(STATE.wire[STATE.wire.length - 1]!.ts));
+		expect(p).not.toContain(formatShortClock(STATE.wire[STATE.wire.length - 1]!.ts));
 		expect(lines.length).toBe(10);
 	});
 
@@ -3163,6 +2975,47 @@ describe("empty-transcript cat face", () => {
 // R3 (map names / animation), R4 (calmer main pane)
 // ---------------------------------------------------------------------------
 
+describe("pane controls", () => {
+	test("Tab switches navigation without changing the agent or draft", () => {
+		const state = mkState();
+		switchPane(state);
+		expect(state.selectedAgentId).toBe("a0");
+		expect(plainText(renderFrame(state, 120, 30))).toContain("AGENT MAP ▸ ↑↓");
+		navigatePane(state, 1);
+		expect(state.selectedAgentId).toBe("a1");
+		switchPane(state);
+		navigatePane(state, -1);
+		expect(state.scrollOffset).toBe(3);
+		expect(state.input).toBe(STATE.input);
+	});
+	test("Ctrl+B reclaims the map area and fullscreen returns to the previous layout", () => {
+		expect(parseKeys("\x1b[98;5u\x1b[27;5;101~")).toEqual([{type: "ctrl", key: "b"}, {type: "ctrl", key: "e"}]);
+		const state = mkState();
+		toggleMapVisibility(state);
+		for (const w of [15, 29, 30, 80, 120]) {
+			const frame = renderFrame(state, w, 24);
+			assertDims(frame, w, 24);
+			expect(plainText(frame)).not.toMatch(/AGENT MAP|┴/);
+		}
+		toggleMapFullscreen(state);
+		expect(plainText(renderFrame(state, 120, 24))).toContain("full screen");
+		toggleMapFullscreen(state);
+		expect(plainText(renderFrame(state, 120, 24))).not.toContain("AGENT MAP");
+		toggleMapVisibility(state);
+		expect(renderFrame(state, 120, 24)).toBe(renderFrame(STATE, 120, 24));
+	});
+	test("light surfaces survive resets, resizing and switching back to midnight", () => {
+		const state = mkState({ theme: "light", pending: {}, logs: { a0: [mkLog({ id: "md", type: "assistant", text: "# Heading\n`code`" })] } });
+		for (const w of [24, 80, 120]) {
+			const frame = renderFrame(state, w, 32);
+			assertDims(frame, w, 32);
+			for (const rgb of ["248;249;252", "255;255;255", "241;243;248"]) expect(frame).toContain(`\x1b[48;2;${rgb}m`);
+			expect(frame).not.toContain("\x1b[38;5;227m");
+			expect(renderFrame({ ...state, theme: "midnight" }, w, 32)).not.toContain("\x1b[48;2;");
+		}
+	});
+});
+
 describe("R1 collapsed tool-call runs fold into one counted line", () => {
 	const call = (id: string, name: string, offset = 0): LogEntry =>
 		mkLog({
@@ -3185,6 +3038,28 @@ describe("R1 collapsed tool-call runs fold into one counted line", () => {
 	const withLogs = (logs: LogEntry[], collapsed: boolean) =>
 		mkState({ logs: { a0: logs }, pending: {}, collapsed });
 
+	test("Ctrl+E expands individual runs and recomputes outcomes as results arrive", () => {
+		const logs = [call("one", "read"), result("r1", "read"), mkLog({ id: "gap", type: "assistant", text: "Next" }), call("two", "shell")];
+		const state = withLogs(logs, true);
+		const text = () => plainText(renderFrame(state, 120, 32));
+		expect(text()).toContain("[⚙] 1 tool call");
+		logs.push(result("r2", "shell", false));
+		inspectTool(state, 0);
+		expect(text()).toContain("▸ [✕] 1 tool call");
+		expect(text()).toContain("shell output failed");
+		expect(text()).not.toContain("read output ok");
+		navigatePane(state, -1);
+		expect(text()).toContain("▸ [✓] 1 tool call");
+		inspectTool(state, 0);
+		expect(text()).toContain("read output ok");
+		expect(text()).toContain("shell output failed");
+		inspectTool(state, 0);
+		expect(text()).not.toContain("read output ok");
+		toggleCollapsed(state);
+		expect(text()).toContain("read output ok");
+		expect(text()).not.toContain("1 tool call");
+	});
+
 	test("a mixed run of >=2 calls collapses to ONE line with per-tool counts; expanded is untouched", () => {
 		const logs: LogEntry[] = [
 			mkLog({ id: "r1-a", ts: T0 + 1, type: "assistant", text: "Working on it." }),
@@ -3206,7 +3081,7 @@ describe("R1 collapsed tool-call runs fold into one counted line", () => {
 		const rows = plainLines(shut);
 		const summaryRows = rows.filter((r) => r.includes("4 tool calls"));
 		expect(summaryRows.length).toBe(1);
-		expect(summaryRows[0]).toContain("⚙");
+		expect(summaryRows[0]).toContain("[✓]");
 		// the per-call / per-result rows are all folded away
 		expect(left).not.toContain("↳");
 		expect(rows.filter((r) => r.includes("⚙ ") && !r.includes("4 tool calls")).length).toBe(0);
@@ -3345,7 +3220,7 @@ describe("R2 cleaner conversation frame", () => {
 		expect(leftBody.some((r) => /^─+$/.test(r))).toBe(false);
 		const footer = rows[rows.length - 1]!;
 		expect(footer).toContain("Tab");
-		expect(footer).toContain("switch");
+		expect(footer).toContain("focus");
 	});
 });
 
@@ -3403,14 +3278,10 @@ describe("R4 calmer main pane — fewer flashing lights", () => {
 		expect(new Set(rightHeader).size).toBe(1);
 	});
 
-	test("the newest round-table row no longer shimmers", () => {
-		const frames = [0, 1, 2, 3, 4].map((tick) => unmoved(renderFrame({ ...STATE, tick }, 280, 40)));
-		const previews = frames.map((f) => {
-			const rows = f.split("\n");
-			const target = STATE.wire[STATE.wire.length - 1]!.preview;
-			return rows.find((l) => stripAnsi(l).includes(target))!;
-		});
-		expect(new Set(previews).size).toBe(1);
+	test("the newest wire preview stays hidden across ticks", () => {
+		for (const tick of [0, 1, 2, 3, 4]) {
+			expect(mapPane(renderFrame({ ...STATE, tick }, 280, 40), 280)).not.toContain(STATE.wire.at(-1)!.preview);
+		}
 	});
 
 	test("the empty-transcript splash face does not pulse with the tick", () => {
@@ -3421,37 +3292,15 @@ describe("R4 calmer main pane — fewer flashing lights", () => {
 	});
 });
 
-describe("R3 map animation with only face nodes", () => {
-	test("the map pane still animates across ticks when no links or orbit dots exist", () => {
-		const state = mkState({
-			agents: {
-				a0: mkAgent({ id: "a0", name: "TO", layer: 0, status: "idle" }),
-				a1: mkAgent({ id: "a1", name: "Scout", layer: 1, parentId: "a0", status: "queued" }),
-			},
-			logs: { a0: [] },
-			pending: {},
-			links: {},
-			wire: [],
-		});
-		const f0 = renderFrame({ ...state, tick: 0 }, 120, 40);
-		const f2 = renderFrame({ ...state, tick: 2 }, 120, 40);
-		assertDims(f0, 120, 40);
-		assertDims(f2, 120, 40);
-		// mapPane() is plain text, so compare the RAW map rows: the label shimmer is
-		// colour-only — the plain canvas stays exact while the ANSI bytes animate.
-		const rawMapRows = (frame: string): string[] => {
-			const lines = frame.split("\n");
-			const start = lines.findIndex((l) => stripAnsi(l).includes("◆ AGENT MAP"));
-			const end = lines.findIndex((l) => stripAnsi(l).includes("◆ ROUND TABLE"));
-			expect(start).toBeGreaterThanOrEqual(0);
-			return lines.slice(start + 1, end > start ? end : undefined);
-		};
-		const r0 = rawMapRows(f0);
-		const r2 = rawMapRows(f2);
-		expect(r0.length).toBeGreaterThan(0);
-		expect(r0.join("\n")).not.toBe(r2.join("\n"));
-		expect(mapPane(f0, 120)).toBe(mapPane(f2, 120)); // plain text is unchanged
-		expect(mapPane(f0, 120)).toContain("Scout");
+describe("map animation", () => {
+	test("a queued agent stays steady, a running agent animates without shifting the boxes", () => {
+		const pane = (tick: number, status: AgentSnapshot["status"]) => mapPane(renderFrame(mkState({
+			agents: { a0: { ...STATE.agents.a0!, status: "idle" }, a1: { ...STATE.agents.a1!, status } },
+			links: {}, wire: [], tick,
+		}), 120, 40), 120);
+		expect(pane(0, "queued")).toBe(pane(2, "queued"));
+		expect(pane(0, "running")).not.toBe(pane(2, "running"));
+		expect(pane(0, "running").indexOf("Scout")).toBe(pane(2, "running").indexOf("Scout"));
 	});
 });
 
@@ -3477,10 +3326,11 @@ describe("OpenCode-style prompt bar", () => {
 		expect(inputRow).toContain("> please run the tests█");
 		const foot = rows[rows.length - 1]!;
 		expect(foot).toMatch(/^╰─.*─╯$/);
-		expect(foot).toContain("Tab switch");
-		expect(foot).toContain("^T details");
-		expect(foot).toContain("/help");
-		expect(foot).toContain("send → TO");
+		expect(foot).toContain("Tab focus");
+		expect(foot).toContain(`session ${state.session.id}`);
+		expect(foot).toContain("● connected");
+		expect(foot).toContain("^B map");
+		expect(foot).toContain("ctx —");
 		expect(foot).toContain("openai/gpt-4o");
 	});
 
@@ -3674,10 +3524,9 @@ describe("softer chrome (rounded header + palette)", () => {
 		const header = plainLines(f)[0]!;
 		expect(header.startsWith(`╭ ${CAT_FACE_ONE_LINE} INCEPTION`)).toBe(true);
 		expect(header.endsWith("╮")).toBe(true);
-		expect(header).toContain("● connected");
+		expect(header).not.toContain("● connected");
 		expect(rawHeader).not.toContain("\x1b[48;5;236m");
-		// clean header: the connection state sits on the right of the title only
-		expect(header.indexOf("● connected")).toBeGreaterThan(header.indexOf("Build the inception renderer"));
+		expect(header.indexOf("/help")).toBeGreaterThan(header.indexOf("Build the inception renderer"));
 		expect(header).not.toContain("slots ");
 		expect(header).not.toContain("queued ");
 		expect(header).not.toContain("agents ");

@@ -166,6 +166,19 @@ function rawRow(frame: string, needle: string): string {
 	return hit!;
 }
 
+/**
+ * The SGR sequence that IMMEDIATELY precedes `needle` on `row` — i.e. the
+ * colour the renderer actually painted that element with. Used instead of a
+ * bare `frame.includes(fgOf(n))` when the same palette index is legitimately
+ * shared by two different roles.
+ */
+function sgrBefore(row: string, needle: string): string {
+	const at = row.indexOf(needle);
+	expect(at).toBeGreaterThanOrEqual(0);
+	const before = row.slice(0, at).match(/\x1b\[[0-9;]*m/g);
+	return before && before.length > 0 ? before[before.length - 1]! : "";
+}
+
 // ---------------------------------------------------------------------------
 // Geometry — no theme may break the frame
 // ---------------------------------------------------------------------------
@@ -357,12 +370,26 @@ describe("theme threading: memo invalidation", () => {
 		// ANSI. Without the theme key the frame would still be midnight-coloured.
 		const state = mkState({ theme: "midnight" });
 		const first = renderFrame(state, 120, 40);
-		expect(first).toContain(fgOf(getTheme("midnight").roles.user));
+		// The colour is asserted on the SPEAKER BAR of each transcript row, not
+		// with a bare `frame.includes(fgOf(n))`: sunset's `accentSoft` is 215,
+		// which is midnight's `user`, so the connector rails legitimately keep
+		// 215 alive in the sunset frame and a whole-frame "must not contain"
+		// would be wrong. What the memo must prove is that the CACHED rows are
+		// repainted with the new theme's own user / assistant roles.
+		const midnight = getTheme("midnight").roles;
+		const sunset = getTheme("sunset").roles;
+		expect(midnight.user).not.toBe(sunset.user);
+		expect(midnight.assistant).not.toBe(sunset.assistant);
+		expect(sgrBefore(rawRow(first, "YOU: "), "YOU: ")).toBe(fgOf(midnight.user));
+		expect(sgrBefore(rawRow(first, "assistant: "), "assistant: ")).toBe(fgOf(midnight.assistant));
 
 		state.theme = "sunset";
 		const second = renderFrame(state, 120, 40);
-		expect(second).toContain(fgOf(getTheme("sunset").roles.user));
-		expect(second).not.toContain(fgOf(getTheme("midnight").roles.user));
+		expect(sgrBefore(rawRow(second, "YOU: "), "YOU: ")).toBe(fgOf(sunset.user));
+		expect(sgrBefore(rawRow(second, "assistant: "), "assistant: ")).toBe(fgOf(sunset.assistant));
+		// ... and the midnight role indices are genuinely gone from those rows
+		expect(rawRow(second, "YOU: ")).not.toContain(fgOf(midnight.user));
+		expect(rawRow(second, "assistant: ")).not.toContain(fgOf(midnight.assistant));
 		expect(second).not.toBe(first);
 	});
 
@@ -585,9 +612,10 @@ describe("theme threading: banner bands stay legible in every theme", () => {
 	});
 
 	test("the tail keeps the theme's `text` role wherever it is legible", () => {
-		// The fallback must fire for EXACTLY daylight and mono. For the other five
-		// the tail is the `text` role, so midnight's tail stays 252 rather than
-		// being repainted to the derived band ink (231).
+		// The fallback must fire for EXACTLY the light themes and mono (a light
+		// theme's body text is near-black, invisible on the dark error band). For
+		// the other five the tail is the `text` role, so midnight's tail stays 252
+		// rather than being repainted to the derived band ink (231).
 		const fallback: string[] = [];
 		for (const id of themeIds()) {
 			const roles = getTheme(id).roles;
@@ -599,9 +627,9 @@ describe("theme threading: banner bands stay legible in every theme", () => {
 				expect(contrastOf(roles.text, tail.band)).toBeGreaterThanOrEqual(BAND_FLOOR);
 			}
 		}
-		expect(fallback.sort()).toEqual(["daylight", "mono"]);
-		// and the raw role really was below the floor in exactly those two
-		for (const id of ["daylight", "mono"]) {
+		expect(fallback.sort()).toEqual(["daylight", "light", "mono"]);
+		// and the raw role really was below the floor in exactly those three
+		for (const id of ["daylight", "light", "mono"]) {
 			const roles = getTheme(id).roles;
 			const band = inkOn(disconnected(id), "daemon unreachable").band;
 			expect(contrastOf(roles.text, band)).toBeLessThan(BAND_FLOOR);

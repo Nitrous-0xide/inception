@@ -880,7 +880,7 @@ describe("derived greys (render.ts helpers) versus theme roles", () => {
 		// And the six non-default themes really do diverge from the hardcode:
 		// the literal 236 is only right for midnight and sunset.
 		const wrong = THEMES.filter((t) => t.roles.selectionBg !== 236).map((t) => t.id).sort();
-		expect(wrong).toEqual(["amber", "daylight", "forest", "mono", "violet"]);
+		expect(wrong).toEqual(["amber", "daylight", "forest", "light", "mono", "violet"]);
 	});
 
 	test("the property, not the snapshot, is what the registry must satisfy", () => {
@@ -994,6 +994,9 @@ describe("derived greys (render.ts helpers) versus theme roles", () => {
 			violet: [5.48, 9.97],
 			amber: [5.6, 6.24],
 			daylight: [9.41, 15.28],
+			// The soft light theme: error band 88 takes selectionBg 146
+			// (4.89), info band 147 takes selectionFg 234 (8.44).
+			light: [4.89, 8.44],
 			mono: [3.1, 7.17],
 		};
 		expect(THEMES.map((t) => t.id).sort()).toEqual(Object.keys(measured).sort());
@@ -1052,6 +1055,9 @@ describe("derived greys (render.ts helpers) versus theme roles", () => {
 			violet: 3.93,
 			amber: 4.18,
 			daylight: 9.41,
+			// The soft light theme: `text` 235 on the error band 88 is only
+			// 1.46, so `readableOn` falls back to the band ink 146 (4.89).
+			light: 4.89,
 			mono: 3.1,
 		};
 		expect(THEMES.map((t) => t.id).sort()).toEqual(Object.keys(measured).sort());
@@ -1063,6 +1069,7 @@ describe("derived greys (render.ts helpers) versus theme roles", () => {
 		}
 		// The fallback fires exactly where the role is unreadable...
 		expect(discTailInk(getTheme("daylight"))).toBe(bandInk(getTheme("daylight"), errorPanelBg(getTheme("daylight"))));
+		expect(discTailInk(getTheme("light"))).toBe(bandInk(getTheme("light"), errorPanelBg(getTheme("light"))));
 		expect(discTailInk(getTheme("mono"))).toBe(bandInk(getTheme("mono"), errorPanelBg(getTheme("mono"))));
 		// ...and does NOT fire in the other five: the role is kept as-is, so
 		// midnight's tail stays 252 (not repainted to 231).
@@ -1074,6 +1081,10 @@ describe("derived greys (render.ts helpers) versus theme roles", () => {
 		// mono, so `readableOn` is load-bearing, not decorative.
 		expect(contrastRatio(getTheme("daylight").roles.text, errorPanelBg(getTheme("daylight")))).toBeLessThan(3.0);
 		expect(contrastRatio(getTheme("mono").roles.text, errorPanelBg(getTheme("mono")))).toBeLessThan(3.0);
+		// The soft light theme joins them: its `text` 235 is near-black, and the
+		// error band 88 is dark red, so 1.46 < 3.0 — the fallback is load-bearing
+		// here too (its tail is the band ink 146, not `text`).
+		expect(contrastRatio(getTheme("light").roles.text, errorPanelBg(getTheme("light")))).toBeLessThan(3.0);
 	});
 
 	test("readableOn keeps a legible role and only falls back when it is not", () => {

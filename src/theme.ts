@@ -60,6 +60,7 @@ export interface ThemeRoles {
 }
 
 export interface Theme {
+	surfaces?: { frame: string; conversation: string; map: string };
 	id: string;
 	name: string;
 	description: string;
@@ -68,7 +69,8 @@ export interface Theme {
 
 /**
  * Order of `THEMES` is the `/theme` display order: the default first, then the
- * dark themes, then the high-contrast light one.
+ * dark themes, then the two light ones (`daylight` = high contrast for bright
+ * terminals, `light` = the soft, low-glare light theme), then `mono`.
  */
 const THEMES_SOURCE: Theme[] = [
 	{
@@ -250,6 +252,59 @@ const THEMES_SOURCE: Theme[] = [
 		},
 	},
 	{
+		id: "light",
+		surfaces: { frame: "248;249;252", conversation: "255;255;255", map: "241;243;248" },
+		name: "Light",
+		description: "Soft paper-white light theme, easy on the eyes",
+		// The MODERN light theme (as opposed to `daylight`, which is a HIGH
+		// CONTRAST theme for bright terminals: near-black ink, saturated
+		// mid-tones). This one is deliberately LOW contrast and calm — soft
+		// greys instead of black, a muted violet accent instead of a saturated
+		// blue, and a pale periwinkle selection bar instead of a solid fill.
+		//
+		// Every ink is dark enough to read on white, and every role is a step
+		// off the extremes so an all-day session does not glare:
+		//   text 235 (38,38,38) 15.13:1 · textDim 242 5.25:1 · muted 245 3.45:1
+		//   faint 247 2.68:1 (timestamps, never body copy)
+		//   rule 253 (218,218,218) — the ~#E5E7EB border the brief asks for
+		//   accent/brand/assistant 98 (135,95,215) 4.52:1 — a violet, not a
+		//     primary blue, so it reads as an accent rather than as a link
+		//   accentSoft 104 (135,135,215) 3.24:1 — a lighter tint of the accent
+		//   user 31 (0,135,175) cyan 4.13:1 — hue 195 against the violet
+		//     assistant's 265: different hue families, so the user can tell
+		//     their own message from TO's at a glance (the midnight invariant)
+		//   ok 28 / warn 130 / error 160 — accessible green / amber / red
+		//   selectionBg 146 (175,175,215) with selectionFg 234 (28,28,28)
+		//     8.06:1 on the bar; 146 + 1 = 147 is the neutral info band and
+		//     146 - 1 = 145 the map's talking row, so the derived chrome stays
+		//     neutral instead of turning a hue (146 is the cube's blue-grey).
+		//   layer 98→104: violet to blue, LIGHTENING with depth so the ramp
+		//     reads as a descent on a white page (all >= 3.24:1 on white).
+		//
+		// No role is left undefined: all 18 scalars plus the 6-entry ramp.
+		roles: {
+			brand: 98,
+			accent: 98,
+			accentSoft: 104,
+			text: 235,
+			textDim: 242,
+			muted: 245,
+			faint: 247,
+			rule: 253,
+			user: 31, // cyan
+			assistant: 98, // violet
+			messageIn: 61,
+			messageOut: 67,
+			ok: 28,
+			warn: 130,
+			error: 160,
+			info: 25,
+			selectionBg: 146,
+			selectionFg: 234,
+			layer: [98, 99, 67, 68, 69, 104],
+		},
+	},
+	{
 		id: "mono",
 		name: "Mono",
 		description: "Greyscale, no colour",
@@ -282,6 +337,7 @@ const THEMES_SOURCE: Theme[] = [
 
 /** Freeze a theme and everything reachable through it (roles + layer ramp). */
 function freezeTheme(theme: Theme): Theme {
+	if (theme.surfaces) Object.freeze(theme.surfaces);
 	Object.freeze(theme.roles.layer);
 	Object.freeze(theme.roles);
 	return Object.freeze(theme);
