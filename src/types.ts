@@ -472,6 +472,9 @@ export interface ClientState {
 	mapFullscreen?: boolean;
 	mapHidden?: boolean;
 	mapFocused?: boolean;
+	mapZoom?: number;
+	mapPanX?: number;
+	mapPanY?: number;
 	/** First log id of the tool run currently being inspected. */
 	toolCursor?: string;
 	expandedTools?: Set<string>;

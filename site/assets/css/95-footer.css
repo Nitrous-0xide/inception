@@ -1,0 +1,123 @@
+/* ==========================================================================
+   95-footer.css — compact footer   (OWNER: TO)
+   ========================================================================== */
+
+.foot {
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.foot__inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-6);
+  padding-block: var(--s-8);
+}
+
+.foot__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+}
+
+.foot__cat {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  letter-spacing: -0.06em;
+  color: var(--accent);
+}
+
+.foot__word {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+}
+
+.foot__links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2) var(--s-5);
+}
+
+.foot__links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  transition: color var(--t-fast) var(--e-out);
+}
+
+.foot__links a:hover {
+  color: var(--text);
+}
+
+.foot__theme {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  transition: color var(--t-fast) var(--e-out), border-color var(--t-fast) var(--e-out);
+}
+
+.foot__theme:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.foot__base {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  padding-bottom: var(--s-8);
+  padding-top: var(--s-2);
+  --gutter: clamp(20px, 4.5vw, 40px);
+}
+
+.foot__legal,
+.foot__source {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+.foot__source {
+  color: color-mix(in srgb, var(--muted) 72%, transparent);
+}
+
+@media (max-width: 640px) {
+  .foot__inner {
+    gap: var(--s-4);
+  }
+
+  .foot__links {
+    order: 3;
+    width: 100%;
+    gap: var(--s-2) var(--s-4);
+  }
+
+  .foot__links a,
+  .foot__theme {
+    min-height: 44px;
+  }
+
+  .foot__base {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

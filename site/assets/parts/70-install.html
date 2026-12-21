@@ -1,0 +1,298 @@
+<section class="install section" id="install" aria-labelledby="install-title">
+  <div class="wrap">
+    <header class="install__head">
+      <p class="label">Installation</p>
+      <h2 class="install__title" id="install-title">Start your first session.</h2>
+      <p class="lede install__lede">
+        Prebuilt binaries for Linux and Windows, no Bun required. The installer picks the right
+        architecture, verifies the SHA-256 checksum, and puts <code>inception</code> on your
+        <code>PATH</code>.
+      </p>
+    </header>
+
+    <ol class="install__steps">
+      <!-- ---------------------------------------------------------------- 01 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">01</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Install the binary</h3>
+          <p class="install-step__copy">
+            One command. Choose your platform.
+          </p>
+
+          <div class="install-tabs" data-install-tabs>
+            <div class="install-tabs__list" role="tablist" aria-label="Operating system">
+              <button
+                class="install-tabs__tab"
+                type="button"
+                role="tab"
+                id="install-tab-linux"
+                aria-controls="install-panel-linux"
+                aria-selected="false"
+                data-install-os="linux"
+              >
+                Linux
+              </button>
+              <button
+                class="install-tabs__tab"
+                type="button"
+                role="tab"
+                id="install-tab-windows"
+                aria-controls="install-panel-windows"
+                aria-selected="false"
+                data-install-os="windows"
+              >
+                Windows
+              </button>
+            </div>
+
+            <div
+              class="install-tabs__panel"
+              role="tabpanel"
+              id="install-panel-linux"
+              aria-labelledby="install-tab-linux"
+              data-install-panel="linux"
+              hidden
+            >
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the Linux install command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <ul class="install-notes">
+                <li>Installs <code>/usr/local/bin/inception</code>, with a <code>/usr/bin/inception</code> symlink so minimal <code>PATH</code>s resolve it.</li>
+                <li>Detects <code>x86_64</code> → <code>inception-linux-x64</code>, <code>aarch64</code> → <code>inception-linux-arm64</code>.</li>
+                <li>Overrides: <code>INCEPTION_VERSION</code>, <code>INCEPTION_INSTALL_DIR</code> (no sudo when writable), <code>INCEPTION_RELEASE_URL</code>.</li>
+              </ul>
+            </div>
+
+            <div
+              class="install-tabs__panel"
+              role="tabpanel"
+              id="install-panel-windows"
+              aria-labelledby="install-tab-windows"
+              data-install-panel="windows"
+              hidden
+            >
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the Windows install command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <ul class="install-notes">
+                <li>In an Administrator PowerShell (or with <code>-Machine</code>) it installs to <code>%ProgramFiles%\Inception</code> and adds a Machine <code>PATH</code> entry.</li>
+                <li>Otherwise it installs per user to <code>%LOCALAPPDATA%\Programs\Inception</code> and adds a User <code>PATH</code> entry — no admin prompt.</li>
+                <li>Detects ARM64 vs x64, verifies the checksum, and works from PowerShell, <code>cmd.exe</code>, Git Bash and Windows Terminal. Open a new shell afterwards.</li>
+              </ul>
+            </div>
+          </div>
+
+          <details class="install-more">
+            <summary class="install-more__summary">Download a binary manually</summary>
+            <div class="install-more__body">
+              <p class="install-more__copy">
+                Every release attaches the binaries, the two installers and the checksum file. Use
+                the releases page as the source of truth.
+              </p>
+              <ul class="install-assets">
+                <li><code>inception-linux-x64</code></li>
+                <li><code>inception-linux-arm64</code></li>
+                <li><code>inception-windows-x64.exe</code></li>
+                <li><code>inception-windows-arm64.exe</code></li>
+                <li><code>install.sh</code></li>
+                <li><code>install.ps1</code></li>
+                <li><code>SHA256SUMS</code></li>
+              </ul>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">curl -fsSL -o inception https://github.com/Nitrous-0xide/inception/releases/latest/download/inception-linux-x64</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the manual download command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">chmod +x inception &amp;&amp; sudo install -m 0755 inception /usr/local/bin/inception</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the manual install command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <p class="install-more__note">
+                All releases live at
+                <a class="ext" href="https://github.com/Nitrous-0xide/inception/releases" rel="noopener">github.com/Nitrous-0xide/inception/releases</a>.
+              </p>
+            </div>
+          </details>
+        </div>
+      </li>
+
+      <!-- ---------------------------------------------------------------- 02 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">02</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Point it at a model</h3>
+          <p class="install-step__copy">
+            INCEPTION talks to any OpenAI-compatible endpoint. Thirty provider presets ship built
+            in, each reading its standard API-key variable — <code>OPENAI_API_KEY</code>,
+            <code>OPENROUTER_API_KEY</code>, <code>DEEPSEEK_API_KEY</code>, <code>GROQ_API_KEY</code>,
+            <code>GEMINI_API_KEY</code> and so on. Local runtimes need no key at all.
+          </p>
+
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">export OPENROUTER_API_KEY=...</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the provider key export command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception providers use openrouter --model auto</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the provider selection command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception providers list</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the providers list command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+
+          <ul class="install-notes">
+            <li>On Windows set the key with <code>$env:OPENROUTER_API_KEY = "..."</code> or <code>setx</code>; the provider commands are identical.</li>
+            <li>Provider changes take effect on the next model call — no restart, even while the daemon is running.</li>
+            <li>Inside the TUI, <code>/model</code> switches model and <code>/models</code> opens a searchable picker.</li>
+          </ul>
+
+          <details class="install-more">
+            <summary class="install-more__summary">Install from source with Bun</summary>
+            <div class="install-more__body">
+              <p class="install-more__copy">
+                The repository has no runtime dependencies. Bun is the only requirement.
+              </p>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">git clone https://github.com/Nitrous-0xide/inception.git &amp;&amp; cd inception</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the clone command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">bun install</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy bun install">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">bun src/cli.ts</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the source run command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <p class="install-more__note">
+                <code>bun install</code> pulls dev dependencies only (types and the type checker).
+                Auto-update is skipped in source mode.
+              </p>
+            </div>
+          </details>
+        </div>
+      </li>
+
+      <!-- ---------------------------------------------------------------- 03 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">03</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Launch it</h3>
+          <p class="install-step__copy">
+            Start a session, or check what you have first. On every launch INCEPTION looks for a
+            newer release and updates itself, verifying the checksum before it swaps the binary.
+          </p>
+
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception --version</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the version check command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the launch command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+
+          <ul class="install-notes">
+            <li>The first launch starts the background daemon. The TUI is only a client attached to it.</li>
+            <li><code>inception --resume &lt;sessionId&gt;</code> reopens an earlier session; <code>inception sessions</code> lists them.</li>
+            <li>The daemon keeps agents running if you close the terminal — <code>Ctrl+C</code> detaches.</li>
+          </ul>
+        </div>
+      </li>
+
+      <!-- ---------------------------------------------------------------- 04 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">04</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Give it something to do</h3>
+          <p class="install-step__copy">
+            Type a task in the prompt and press <kbd>Enter</kbd>. TO reads it, splits it, and starts
+            spawning layer-1 agents into the map on the right. An example of the kind of request the
+            hierarchy handles well:
+          </p>
+
+          <div class="install-task">
+            <p class="install-task__text">
+              Find the authentication bug, implement a fix, add regression tests and update the
+              documentation.
+            </p>
+            <button
+              class="cmd__btn install-task__btn"
+              type="button"
+              data-copy
+              data-copy-text="Find the authentication bug, implement a fix, add regression tests and update the documentation."
+              aria-label="Copy the example task"
+            >
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+
+          <ul class="install-notes">
+            <li><code>Tab</code> moves focus from the conversation to the agent map; <code>Up</code>/<code>Down</code> selects an agent.</li>
+            <li><code>/maxagents [N]</code> raises or lowers the global concurrency cap (default 20). Extra work queues and starts when a slot frees.</li>
+            <li><code>Ctrl+A</code> opens the full-family-tree view; <code>Ctrl+B</code> hides the map entirely.</li>
+          </ul>
+        </div>
+      </li>
+    </ol>
+
+    <p class="install__foot">
+      Not sure where a flag belongs?
+      <a class="ext" href="https://github.com/Nitrous-0xide/inception#readme" rel="noopener">Read the README</a>
+      — it is the reference documentation.
+    </p>
+  </div>
+</section>

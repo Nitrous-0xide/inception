@@ -155,6 +155,7 @@ TUI KEYS
   Ctrl+E                 inspect tool groups (arrows select, Ctrl+E toggles, Esc exits)
   PgUp / PgDn            scroll the conversation (one page)
   Ctrl+A                 full-screen agent map
+  Full-screen map         Arrows pan · + / - zoom · 0 reset viewport
   Ctrl+T                 collapse thinking/tool calls
   Ctrl+U                 clear input + images
   Ctrl+V                 paste an image from the clipboard

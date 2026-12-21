@@ -1,432 +1,622 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>INCEPTION — layered, autonomous, high-concurrency CLI agent harness</title>
-<meta name="description" content="INCEPTION runs a live family tree of LLM agents on your machine. You talk to TO (The Orchestrator, layer 0); TO delegates to layer 1 agents, they spawn layer 2 agents, and so on. Bun/TypeScript, zero runtime dependencies.">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#080b10">
-<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="styles.css">
-</head>
-<body>
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script>
+      /* theme applied before first paint — no flash */
+      (function () {
+        try {
+          var q = new URLSearchParams(location.search).get("theme");
+          var t = localStorage.getItem("inception-theme");
+          if (q === "light" || q === "dark") {
+            t = q;
+          } else if (t !== "light" && t !== "dark") {
+            t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+          }
+          document.documentElement.setAttribute("data-theme", t);
+        } catch (e) {}
+        document.documentElement.classList.add("js");
+      })();
+    </script>
+    <title>INCEPTION — One prompt. An entire engineering team.</title>
+    <meta name="description" content="INCEPTION is an open-source CLI that coordinates recursive hierarchies of autonomous AI agents. They split complex tasks, work in parallel, delegate to specialists and report back to one orchestrator." />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#090A0C" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F8F9FC" media="(prefers-color-scheme: light)" />
+    <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" as="font" type="font/woff2" href="assets/fonts/Geist-Variable.woff2" crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="assets/fonts/GeistMono-Variable.woff2" crossorigin />
+<!-- ==========================================================================
+     _head.html — SEO / social / structured data   (OWNER: TO)
+     Injected into <head> by the assembler, after the preloads and before CSS.
+     ========================================================================== -->
+<!-- no <link rel="canonical"> : the site has no deployed origin yet, and a
+     canonical pointing at the repository would be a false claim. Add one when
+     a real origin exists. For the same reason og:image/twitter:image are
+     root-relative — swap them for absolute URLs at the same time. -->
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="INCEPTION" />
+<meta property="og:title" content="INCEPTION — One prompt. An entire engineering team." />
+<meta
+  property="og:description"
+  content="An open-source CLI that coordinates recursive hierarchies of autonomous AI agents. They divide complex tasks, work in parallel, delegate to specialists and report back to one orchestrator."
+/>
+<meta property="og:image" content="assets/og.png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="INCEPTION — a cat-face mark and the words One prompt. An entire engineering team." />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="INCEPTION — One prompt. An entire engineering team." />
+<meta
+  name="twitter:description"
+  content="An open-source CLI that coordinates recursive hierarchies of autonomous AI agents."
+/>
+<meta name="twitter:image" content="assets/og.png" />
+<meta name="application-name" content="INCEPTION" />
+<meta name="robots" content="index,follow" />
+<script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "INCEPTION",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, Windows",
+    "description": "An open-source CLI that coordinates recursive hierarchies of autonomous AI agents. They divide complex tasks, work in parallel, delegate to specialists and report back to one orchestrator.",
+    "version": "0.1.18",
+    "softwareVersion": "0.1.18",
+    "url": "https://github.com/Nitrous-0xide/inception",
+    "downloadUrl": "https://github.com/Nitrous-0xide/inception/releases/latest",
+    "codeRepository": "https://github.com/Nitrous-0xide/inception",
+    "programmingLanguage": "TypeScript",
+    "runtimePlatform": "Bun",
+    "isAccessibleForFree": true,
+    "author": {
+      "@type": "Organization",
+      "name": "Nitrous-0xide",
+      "url": "https://github.com/Nitrous-0xide"
+    }
+  }
+</script>
+    <link rel="stylesheet" href="assets/css/00-tokens.css" />
+    <link rel="stylesheet" href="assets/css/05-fonts.css" />
+    <link rel="stylesheet" href="assets/css/10-base.css" />
+    <link rel="stylesheet" href="assets/css/10-nav.css" />
+    <link rel="stylesheet" href="assets/css/20-copy.css" />
+    <link rel="stylesheet" href="assets/css/20-hero.css" />
+    <link rel="stylesheet" href="assets/css/70-install.css" />
+    <link rel="stylesheet" href="assets/css/90-cta.css" />
+    <link rel="stylesheet" href="assets/css/95-footer.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+<!-- ===== 05-main-open.html ===== -->
+<main id="main" class="main">
 
-<a class="skip" href="#main">Skip to content</a>
-
-<header class="site-head">
-  <div class="wrap head-in">
-    <a class="brand" href="#top">
-      <span class="brand-face" aria-hidden="true">≽^•⩊•^≼</span>
-      <span>Inception</span>
+<!-- ===== 10-nav.html ===== -->
+<header class="nav" data-nav>
+  <div class="nav__inner wrap">
+    <a class="nav__brand" href="#top" aria-label="INCEPTION — home">
+      <span class="nav__cat" aria-hidden="true">≽^•⩊•^≼</span>
+      <span class="nav__word">INCEPTION</span>
     </a>
-    <nav aria-label="Sections">
-      <ul>
-        <li><a href="#install">Install</a></li>
-        <li><a href="#showcases">Showcases</a></li>
-        <li><a href="https://github.com/Nitrous-0xide/inception" target="_blank" rel="noopener">GitHub</a></li>
-      </ul>
+
+    <nav class="nav__links" aria-label="Sections">
+      <a href="#how">How it works</a>
+      <a href="#features">Features</a>
+      <a href="#install">Installation</a>
+      <a class="ext" href="https://github.com/Nitrous-0xide/inception#readme">Documentation</a>
     </nav>
+
+    <div class="nav__actions">
+      <a class="nav__gh" href="https://github.com/Nitrous-0xide/inception" rel="noopener">
+        <svg class="nav__mark" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+          <path
+            fill="currentColor"
+            d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.34c-2.23.49-2.7-1.07-2.7-1.07-.36-.93-.89-1.18-.89-1.18-.73-.5.05-.49.05-.49.81.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+          />
+        </svg>
+        <span class="nav__gh-label">GitHub</span>
+        <span class="nav__stars" data-gh-stars hidden></span>
+      </a>
+
+      <button class="theme" type="button" data-theme-toggle aria-label="Switch colour theme" title="Switch colour theme">
+        <span class="theme__icon" aria-hidden="true"></span>
+      </button>
+    </div>
   </div>
 </header>
 
-<main id="main">
+<!-- ===== 20-hero.html ===== -->
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <div class="hero__plate" aria-hidden="true"></div>
 
-  <!-- ================= HERO ================= -->
-  <section class="hero wrap" id="top" aria-labelledby="hero-title">
-    <div class="hero-grid">
-      <div>
-        <p class="cat" aria-hidden="true">≽^•⩊•^≼</p>
-        <h1 id="hero-title">INCEPTION</h1>
-        <p class="pitch">
-          <b>Layered, autonomous, high-concurrency CLI agent harness</b> — Bun/TypeScript,
-          zero runtime dependencies.
-        </p>
-        <p class="pitch">
-          INCEPTION runs a live family tree of LLM agents that work in parallel on your
-          machine. You talk to <b>TO</b> (<b>The Orchestrator</b>, layer 0); TO delegates to
-          layer&nbsp;1 agents, they spawn layer&nbsp;2 agents, and so on — with no depth limit.
-        </p>
-
-        <div class="cmd">
-          <button class="copy" type="button" hidden
-                  data-copy="curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh">Copy</button>
-<pre><code>curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh</code></pre>
-        </div>
-
-        <p class="hero-cta">
-          <a class="btn btn-primary" href="#install">Install</a>
-          <a class="btn" href="#showcases">Showcases</a>
-          <a class="btn" href="https://github.com/Nitrous-0xide/inception/releases" target="_blank" rel="noopener">Releases</a>
-        </p>
-
-        <ul class="stats">
-          <li><b>30</b><span>provider presets</span></li>
-          <li><b>20</b><span>agent slots, default cap</span></li>
-          <li><b>0</b><span>runtime dependencies</span></li>
-          <li><b>4</b><span>prebuilt binaries</span></li>
-        </ul>
-      </div>
-
-      <div class="term">
-        <div class="term-bar">
-          <span class="dot" aria-hidden="true"></span>
-          <span class="dot" aria-hidden="true"></span>
-          <span class="dot" aria-hidden="true"></span>
-          <span>inception — the TUI</span>
-        </div>
-<pre aria-label="Simulated INCEPTION TUI frame, 78 columns by 16 rows: the conversation transcript on the left, a top-down AGENT MAP boxed genealogy chart on the right (TO in a three-row box, A1 and A2 in boxes below it, joined by ┬ and ┴ tee connectors), a one-line detail row for the selected agent under the chart, and the prompt bar at the bottom."><code>╭ ≽^•⩊•^≼ INCEPTION · fix the flaky login test ───┬─────────────────── /help ╮
-▓▸ TO [L0]  ◐ running                             │◆ AGENT MAP               │
-▒                                                 │       ┌──────────┐       │
-░                                                 │       │ TO ◐     │       │
-░                                                 │       └─────┬────┘       │
-░                                                 │      ┌──────┴──────┐     │
-░                                                 │┌─────┴────┐  ┌─────┴────┐│
-░▌ ❯ YOU: why does auth.test.ts fail?             ││ A1 ◐     │  │ A2 ◌     ││
-│▌ ● assistant: Reproducing, then splitting.      │└──────────┘  └──────────┘░
-│⚙ shell {"cmd": "bun test auth"}                 │▸ [L0] TO ◐ running — fix…░
-│✗ shell 1 fail - token refresh race              │                          ░
-│▌ → A1: auth fails                               │                          ░
-│▌ ← A1: confirmed, token read twice              │                          ░
-├─────────────────────────────────────────────────┴──────────────────────────┤
-│ &gt; █                                                                        ▓
-╰─ ● connected · ctx 42% · openai/gpt-4o · session s1 ── Tab focus · ^B map █╯</code></pre>
-      </div>
-    </div>
-  </section>
-
-  <!-- ================= INSTALL ================= -->
-  <section class="sec wrap" id="install" aria-labelledby="install-title">
-    <p class="sec-kicker">01 — Install</p>
-    <h2 id="install-title">Three ways in</h2>
-    <p class="sec-lead">
-      Standalone binaries for Linux and Windows (x86_64 + arm64) are attached to every
-      release. The installers pick the right one for your machine, verify it against the
-      release <code class="k">SHA256SUMS</code> when that asset is available (a mismatch
-      aborts the install), install it, and put
-      <code class="k">inception</code> on your <code class="k">PATH</code> so it works from
-      any shell. No Bun required.
+  <div class="wrap hero__inner">
+    <p class="hero__meta">
+      <span class="hero__meta-item">Open-source CLI</span>
+      <span class="hero__meta-sep" aria-hidden="true"></span>
+      <span class="hero__meta-item"><span data-gh-release>v0.1.18</span></span>
+      <span class="hero__meta-sep" aria-hidden="true"></span>
+      <span class="hero__meta-item">Linux &amp; Windows</span>
     </p>
 
-    <div class="chan">
-      <div class="chan-head">
-        <span class="tag">Linux</span>
-        <h3>One line, system-wide</h3>
-      </div>
-      <div class="cmd">
-        <button class="copy" type="button" hidden
-                data-copy="curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh">Copy</button>
-<pre><code>curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh</code></pre>
-      </div>
-      <ul>
-        <li>Installs <code class="k">/usr/local/bin/inception</code> (plus a <code class="k">/usr/bin/inception</code> symlink so even minimal <code class="k">PATH</code>s find it).</li>
-        <li>Detects <code class="k">x86_64</code> → <code class="k">inception-linux-x64</code>, <code class="k">aarch64</code> → <code class="k">inception-linux-arm64</code>.</li>
-        <li>Optional env overrides: <code class="k">INCEPTION_VERSION</code>, <code class="k">INCEPTION_INSTALL_DIR</code> (no sudo needed if writable), <code class="k">INCEPTION_RELEASE_URL</code>.</li>
-      </ul>
-    </div>
+    <h1 class="hero__title" id="hero-title">
+      <span class="hero__line">One prompt.</span>
+      <span class="hero__line hero__line--dim">An entire engineering team.</span>
+    </h1>
 
-    <div class="chan">
-      <div class="chan-head">
-        <span class="tag">Windows</span>
-        <h3>PowerShell 5.1+</h3>
-      </div>
-      <div class="cmd">
-        <button class="copy" type="button" hidden
-                data-copy="irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex">Copy</button>
-<pre><code>irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex</code></pre>
-      </div>
-      <ul>
-        <li>In an <b>Administrator</b> PowerShell (or with <code class="k">-Machine</code>): installs <code class="k">%ProgramFiles%\Inception\inception.exe</code> and adds it to the Machine <code class="k">PATH</code> for all users.</li>
-        <li>Otherwise: installs per-user to <code class="k">%LOCALAPPDATA%\Programs\Inception\inception.exe</code> and adds it to the User <code class="k">PATH</code> — no admin prompt.</li>
-        <li>Detects ARM64 vs x64 (<code class="k">inception-windows-arm64.exe</code> / <code class="k">inception-windows-x64.exe</code>) and verifies the download against SHA-256 when <code class="k">SHA256SUMS</code> is available — a mismatch aborts the install. The installer itself is aimed at PowerShell, <code class="k">cmd.exe</code>, Git Bash and Windows Terminal. Open a new shell after installing, then run <code class="k">inception</code>.</li>
-      </ul>
-    </div>
-
-    <div class="chan">
-      <div class="chan-head">
-        <span class="tag">From source</span>
-        <h3>Requires Bun — no external runtime dependencies</h3>
-      </div>
-      <div class="cmd">
-        <button class="copy" type="button" hidden
-                data-copy="cd /path/to/inception
-bun install                 # dev deps only (types + type checker)
-bun src/cli.ts              # or: ./bin/inception">Copy</button>
-<pre><code>cd /path/to/inception
-bun install                 # dev deps only (types + type checker)
-bun src/cli.ts              # or: ./bin/inception</code></pre>
-      </div>
-      <p>
-        <code class="k">./bin/inception</code> is a launcher around
-        <code class="k">bun src/cli.ts "$@"</code>. On Windows, use the launchers:
-      </p>
-      <div class="cmd">
-        <button class="copy" type="button" hidden
-                data-copy=".\bin\inception.ps1
-bin\inception.cmd --version
-bun bin\inception.mjs">Copy</button>
-<pre><code>.\bin\inception.ps1
-bin\inception.cmd --version
-bun bin\inception.mjs</code></pre>
-      </div>
-      <p>
-        Data directory is <code class="k">%USERPROFILE%\.inception</code> on Windows and
-        <code class="k">~/.inception</code> elsewhere — override with
-        <code class="k">INCEPTION_HOME</code> to run isolated instances.
-      </p>
-    </div>
-
-    <div class="chan">
-      <div class="chan-head">
-        <span class="tag">After install</span>
-        <h3>Verify, then run</h3>
-      </div>
-      <div class="cmd">
-        <button class="copy" type="button" hidden
-                data-copy="inception --version
-inception">Copy</button>
-<pre><code>inception --version
-inception</code></pre>
-      </div>
-      <p>
-        The compiled binary embeds Bun and the full harness (daemon, TUI, providers, tools)
-        — no separate runtime or Node/Bun install is required.
-      </p>
-      <ul>
-        <li><b>Auto-update.</b> Installed standalone binaries check for a newer release on every start and update themselves: download the matching asset, verify its <b>SHA-256</b> against the release <code class="k">SHA256SUMS</code> (a missing or mismatched checksum aborts the update), replace the binary (an atomic <code class="k">rename</code> on POSIX; on Windows the running exe is renamed aside and the new one renamed into place, rolling back if that fails), then re-exec with the same arguments. A daemon with running or queued agents is left alone, so autonomous work is never interrupted. Disable with <code class="k">INCEPTION_NO_UPDATE=1</code>.</li>
-        <li><b>Release assets:</b> <code class="k">inception-linux-x64</code>, <code class="k">inception-linux-arm64</code>, <code class="k">inception-windows-x64.exe</code>, <code class="k">inception-windows-arm64.exe</code>, <code class="k">install.sh</code>, <code class="k">install.ps1</code>, <code class="k">SHA256SUMS</code>.</li>
-        <li><b>Current release:</b> v0.1.18 — see the <a href="https://github.com/Nitrous-0xide/inception/releases" target="_blank" rel="noopener">releases page</a>.</li>
-      </ul>
-    </div>
-  </section>
-
-  <!-- ================= SHOWCASES ================= -->
-  <section class="sec wrap" id="showcases" aria-labelledby="showcases-title">
-    <p class="sec-kicker">02 — Showcases</p>
-    <h2 id="showcases-title">What it actually does</h2>
-    <p class="sec-lead">
-      Every card below describes behaviour documented in the project README. The little
-      terminal panels are illustrations of the shapes involved, not screenshots.
+    <p class="hero__sub">
+      INCEPTION coordinates recursive hierarchies of autonomous AI agents. They divide a complex
+      task, work in parallel, delegate to specialists, and report back to a single orchestrator.
     </p>
 
-    <ul class="cards">
+    <div class="hero__install">
+      <div class="hero__tabs" role="tablist" aria-label="Operating system">
+        <button
+          class="hero__tab"
+          type="button"
+          role="tab"
+          id="hero-tab-windows"
+          aria-controls="hero-cmd-windows"
+          aria-selected="false"
+          data-os="windows"
+        >
+          Windows
+        </button>
+        <button
+          class="hero__tab"
+          type="button"
+          role="tab"
+          id="hero-tab-linux"
+          aria-controls="hero-cmd-linux"
+          aria-selected="false"
+          data-os="linux"
+        >
+          Linux
+        </button>
+      </div>
 
-      <li class="card">
-        <h3>A live family tree of agents</h3>
-        <p>
-          You talk to TO at layer 0. TO delegates to layer 1 agents, they spawn layer 2
-          agents, and so on — there is no depth limit. The right-hand pane draws that
-          hierarchy as a plain-CLI, top-down <b>boxed genealogy chart</b>: TO sits on the
-          top band, every other agent hangs below its parent, one horizontal band per
-          generation, each agent a three-row box — a top rule, one content row reading
-          <code class="k">[L1] A1 ◐ running</code>, a bottom rule — joined to its parent by
-          one connector row of pure <code class="k">│ ┬ ┴ ┌ ┐ ─</code> geometry. Box drawing
-          only — no canvas, no robot face, no ring, no orbit dot. The task snippet is not
-          squeezed into a box: it appears for the <b>selected agent only</b>, as one trailing
-          <code class="k">▸</code> detail row under the chart, so every agent's name and
-          status stay on screen while exactly one task is readable at a time.
-          <code class="k">Ctrl+A</code> expands the same chart to the full screen, whole
-          family included.
-        </p>
-        <pre class="vis" aria-hidden="true">           ┌───────────────────┐
-           │ [L0] TO ◐ running │
-           └─────────┬─────────┘
-          ┌──────────┴───────────┐
-┌─────────┴─────────┐  ┌─────────┴─────────┐
-│ [L1] A1 ◐ running │  │ [L1] A3 ◌ queued  │
-└─────────┬─────────┘  └───────────────────┘
-          │
-┌─────────┴─────────┐
-│ [L2] A2 ◐ running │
-└───────────────────┘
-<span class="g">◆ AGENT MAP          4 agents · 0 links</span></pre>
-      </li>
-
-      <li class="card">
-        <h3>The daemon outlives the UI</h3>
-        <p>
-          A background daemon owns all runtime state — agents, sessions, the concurrency
-          cap, providers, persistence, LLM calls. Closing the UI with
-          <code class="k">Ctrl+C</code> or <code class="k">/quit</code> only detaches:
-          agents keep running, messages keep flowing, results are persisted. It exits on
-          its own after 15 minutes with no clients and no work.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="a">$</span> inception sessions
-<span class="g">s3f9a1  fix the flaky login test  2 agents</span>
-<span class="a">$</span> inception --resume s3f9a1
-<span class="g">re-attached — work continued</span></pre>
-      </li>
-
-      <li class="card">
-        <h3>Global concurrency slots</h3>
-        <p>
-          One cap governs how many agents run at once across <em>all</em> sessions —
-          20 by default, set with <code class="k">/maxagents N</code> or
-          <code class="k">inception maxagents N</code>. Agents that need to run while the
-          cap is full queue FIFO and start automatically when a slot frees. TO is never
-          blocked by the cap.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="g">slots</span> 20/20  <span class="a">█</span><span class="a">█</span><span class="a">█</span><span class="a">█</span><span class="a">█</span><span class="a">█</span><span class="a">█</span><span class="a">█</span>
-  A07 ◉ running   A08 ◉ running
-  A09 ◌ queued    A10 ◌ queued</pre>
-      </li>
-
-      <li class="card">
-        <h3>Direct agent messages</h3>
-        <p>
-          You talk to TO only; TO talks to layer 1 only; layer 2 and deeper escalate through
-          their layer 1 ancestor. Every other pair of agents — any layer, any branch — can
-          message each other directly. The map marks active conversations with ⇄.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="g">Agent messages</span>
-09:41 TO → A1: repro the failure
-09:42 A1 → TO: confirmed — stale
-09:44 A2 → A3: <span class="a">same branch, no ladder</span></pre>
-      </li>
-
-      <li class="card">
-        <h3>30 provider presets, auto-detected models</h3>
-        <p>
-          Works with any OpenAI-compatible endpoint. Presets ship for OpenAI, OpenRouter,
-          DeepSeek, Groq, Mistral, xAI, Gemini, GitHub, Hugging Face and more — plus local
-          Ollama, LM Studio, llama.cpp and vLLM that need no key. Adding a custom route
-          probes <code class="k">/models</code> and picks a chat model for you.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="a">$</span> inception providers use openrouter \
-    --model auto
-<span class="g">probing /models … 214 models</span>
-<span class="g">active:</span> openrouter/anthropic/claude-…</pre>
-      </li>
-
-      <li class="card">
-        <h3>Skills, custom tools, prompt MD files</h3>
-        <p>
-          Drop a playbook at
-          <code class="k">$INCEPTION_HOME/skills/&lt;slug&gt;/SKILL.md</code> — one directory
-          per skill, lower-case slug — and every agent's system prompt lists it by name,
-          description and path; the agent <code class="k">read</code>s the file before using
-          it. Custom tools are a metadata JSON plus a bash, python, node or
-          powershell script that receives its arguments as JSON on stdin. The role prompts
-          themselves are plain Markdown.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="g">skills/</span>release-checklist/SKILL.md
-<span class="g">tools/</span>lint.json + lint.ps1
-<span class="g">prompts/</span>to.md · layer1.md · layer.md</pre>
-      </li>
-
-      <li class="card">
-        <h3>A TUI built for long sessions</h3>
-        <p>
-          A slash-command palette that filters as you type, a searchable model picker, a
-          context gauge with compaction, an image queue (<code class="k">/image</code>,
-          <code class="k">/paste</code>, <code class="k">Ctrl+V</code>), and a composer
-          that collapses a huge paste into one inline token instead of flooding the screen.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="g">╭─ ◆ COMMANDS ───────────────╮</span>
-<span class="g">│</span> <span class="a">▸</span> /model   show or switch model <span class="g">│</span>
-<span class="g">│</span>   /compact summarise history   <span class="g">│</span>
-<span class="g">╰─</span> ↑/↓ select · Tab complete <span class="g">─╯</span></pre>
-      </li>
-
-      <li class="card">
-        <h3>Lossless RAG: <code class="k">/recall</code></h3>
-        <p>
-          Compaction never loses information. Everything dropped from a context window is
-          archived verbatim to a per-session index, and
-          <code class="k">/recall &lt;query&gt;</code> — or the model's own
-          <code class="k">recall</code> tool — brings it back: BM25 search with a
-          char-3-gram fallback. No embeddings, no network, deterministic.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="a">/recall</span> flaky fixture
-<span class="g">archived · A02[L2] · 14:07</span>
-<span class="g">"confirmed — the fixture is stale"</span></pre>
-      </li>
-
-      <li class="card">
-        <h3>Voice dictation on <code class="k">Ctrl+G</code></h3>
-        <p>
-          Built-in speech-to-prompt dictation, on by default on Windows and offline only —
-          Windows SAPI desktop recognition, no network provider. The transcript lands at
-          the caret of the prompt, not blindly appended. <code class="k">Esc</code> cancels
-          the listen window first.
-        </p>
-        <pre class="vis" aria-hidden="true"><span class="g">listening… speak now (Esc cancels)</span>
-<span class="a">&gt;</span> refactor the parser and run the
-<span class="a">&gt;</span> tests on windows<span class="a">▍</span></pre>
-      </li>
-
-    </ul>
-
-    <!-- ---------- border FX simulation ---------- -->
-    <div class="fx-wrap">
-      <div class="fx" id="fx" aria-hidden="true">
-        <div class="fx-core">
-          <p class="fx-k">◆ working border <span>simulation</span></p>
-<pre class="fx-tree"><code>  [L0] TO  ◐ running
-  ├─ [L1] Auth Scout  ◐ running
-  ├─ [L1] Render Reader  ○ idle
-  └─ [L1] Fold Probe  ◌ queued</code></pre>
+      <div
+        class="hero__panel"
+        role="tabpanel"
+        id="hero-cmd-windows"
+        aria-labelledby="hero-tab-windows"
+        data-os-panel="windows"
+        hidden
+      >
+        <div class="cmd cmd--lg" data-cmd>
+          <code class="cmd__text">irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex</code>
+          <button class="cmd__btn" type="button" data-copy aria-label="Copy the Windows install command">
+            <span class="cmd__icon" aria-hidden="true"></span>
+            <span class="cmd__label">Copy</span>
+          </button>
+          <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
         </div>
       </div>
-      <div>
-        <h3>The animated “working” border</h3>
-        <p class="fx-note">
-          While work is in flight, two bright square blocks travel the frame's rails,
-          each dragging a decaying trail — <b>8 lit cells per square</b>, advancing
-          <b>2 cells per 100&nbsp;ms tick</b>, through a fixed de-saturated blue ramp from
-          256-colour&nbsp;39 (<code class="k">#00afff</code>) down to&nbsp;19. Corners are
-          joints, not track: they are never lit, so the frame's silhouette stays intact.
-          Idle frames keep the plain, undecorated border.
-        </p>
-        <p class="fx-meta">
-          <em>This panel is a browser simulation</em> of the TUI animation, not the real
-          renderer. It is a pure function of a tick counter in the original too — the whole
-          animation derives from one integer, so the same frame always renders the same
-          bytes. With <code class="k">prefers-reduced-motion</code> set, it holds still.
-        </p>
+
+      <div
+        class="hero__panel"
+        role="tabpanel"
+        id="hero-cmd-linux"
+        aria-labelledby="hero-tab-linux"
+        data-os-panel="linux"
+        hidden
+      >
+        <div class="cmd cmd--lg" data-cmd>
+          <code class="cmd__text">curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh</code>
+          <button class="cmd__btn" type="button" data-copy aria-label="Copy the Linux install command">
+            <span class="cmd__icon" aria-hidden="true"></span>
+            <span class="cmd__label">Copy</span>
+          </button>
+          <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+        </div>
       </div>
     </div>
 
-    <!-- ---------- also in the box ---------- -->
-    <h3 class="sec-kicker" style="margin-top:2.6rem">Also in the box</h3>
-    <ul class="more">
-      <li><b>Markdown rendering.</b> Headings, bold, italic, code, lists, blockquotes, rules, links — and GFM pipe tables drawn as a box-drawn grid that fits the pane.</li>
-      <li><b>Themes.</b> Eight themes — Midnight (the default), Sunset, Forest, Violet, Amber, Daylight, Light and Mono. <code class="k">/theme</code> with no argument opens a searchable picker (filter as you type, <code class="k">↑</code>/<code class="k">↓</code> to move, <code class="k">Enter</code> to apply, <code class="k">Esc</code> to close unchanged); <code class="k">/theme &lt;id&gt;</code> applies one directly, and an unknown id prints an error and changes nothing. The choice is saved to <code class="k">config.json</code> and re-read at boot; Midnight is the default and renders exactly as the TUI did before themes existed. <code class="k">daylight</code> is the high-contrast light palette, <code class="k">mono</code> is greyscale.</li>
-      <li><b>Pane controls.</b> Tab switches focus. Use the arrow keys to select an agent, Ctrl+B to hide the map and Ctrl+E to inspect a tool group.</li>
-      <li><b>Full-screen family tree.</b> <code class="k">Ctrl+A</code> gives the agent map the whole body — the transcript steps aside — and the live-work filter is bypassed, so the tree shows the <em>whole</em> family, idle and cancelled agents included, with every link kept.</li>
-      <li><b>One-shot print mode.</b> <code class="k">inception -p "&lt;message&gt;"</code> streams TO's answer to stdout, concise activity to stderr, and exits 0 or 1 — scriptable.</li>
-      <li><b>Zero runtime dependencies.</b> <code class="k">package.json</code> has dev dependencies only (types + a type checker); tests run on Bun's built-in runner. The compiled binary embeds Bun and the whole harness.</li>
-      <li><b>Session tabs.</b> <code class="k">/new</code> creates a session and attaches you to it; <code class="k">Ctrl+N</code> cycles forward. The tab strip itself is not drawn yet.</li>
-      <li><b>Keep-awake.</b> While the interactive TUI runs on Windows, the machine will not idle-sleep and the display will not turn off. <code class="k">INCEPTION_KEEP_AWAKE=off</code> disables it.</li>
-      <li><b>Everything in one directory.</b> <code class="k">$INCEPTION_HOME</code> (default <code class="k">~/.inception</code>) holds config, sessions, the RAG archive, prompts, skills and tools, plus the daemon socket/pid/log and a models cache — point it elsewhere for a clean slate.</li>
-    </ul>
-  </section>
+    <p class="hero__alt">
+      <a class="hero__gh ext" href="https://github.com/Nitrous-0xide/inception" rel="noopener">View on GitHub</a>
+      <span class="hero__dot" aria-hidden="true">·</span>
+      <a class="hero__doc" href="#install">Installation notes</a>
+    </p>
+  </div>
+</section>
 
+<!-- ===== 70-install.html ===== -->
+<section class="install section" id="install" aria-labelledby="install-title">
+  <div class="wrap">
+    <header class="install__head">
+      <p class="label">Installation</p>
+      <h2 class="install__title" id="install-title">Start your first session.</h2>
+      <p class="lede install__lede">
+        Prebuilt binaries for Linux and Windows, no Bun required. The installer picks the right
+        architecture, verifies the SHA-256 checksum, and puts <code>inception</code> on your
+        <code>PATH</code>.
+      </p>
+    </header>
+
+    <ol class="install__steps">
+      <!-- ---------------------------------------------------------------- 01 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">01</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Install the binary</h3>
+          <p class="install-step__copy">
+            One command. Choose your platform.
+          </p>
+
+          <div class="install-tabs" data-install-tabs>
+            <div class="install-tabs__list" role="tablist" aria-label="Operating system">
+              <button
+                class="install-tabs__tab"
+                type="button"
+                role="tab"
+                id="install-tab-linux"
+                aria-controls="install-panel-linux"
+                aria-selected="false"
+                data-install-os="linux"
+              >
+                Linux
+              </button>
+              <button
+                class="install-tabs__tab"
+                type="button"
+                role="tab"
+                id="install-tab-windows"
+                aria-controls="install-panel-windows"
+                aria-selected="false"
+                data-install-os="windows"
+              >
+                Windows
+              </button>
+            </div>
+
+            <div
+              class="install-tabs__panel"
+              role="tabpanel"
+              id="install-panel-linux"
+              aria-labelledby="install-tab-linux"
+              data-install-panel="linux"
+              hidden
+            >
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the Linux install command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <ul class="install-notes">
+                <li>Installs <code>/usr/local/bin/inception</code>, with a <code>/usr/bin/inception</code> symlink so minimal <code>PATH</code>s resolve it.</li>
+                <li>Detects <code>x86_64</code> → <code>inception-linux-x64</code>, <code>aarch64</code> → <code>inception-linux-arm64</code>.</li>
+                <li>Overrides: <code>INCEPTION_VERSION</code>, <code>INCEPTION_INSTALL_DIR</code> (no sudo when writable), <code>INCEPTION_RELEASE_URL</code>.</li>
+              </ul>
+            </div>
+
+            <div
+              class="install-tabs__panel"
+              role="tabpanel"
+              id="install-panel-windows"
+              aria-labelledby="install-tab-windows"
+              data-install-panel="windows"
+              hidden
+            >
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the Windows install command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <ul class="install-notes">
+                <li>In an Administrator PowerShell (or with <code>-Machine</code>) it installs to <code>%ProgramFiles%\Inception</code> and adds a Machine <code>PATH</code> entry.</li>
+                <li>Otherwise it installs per user to <code>%LOCALAPPDATA%\Programs\Inception</code> and adds a User <code>PATH</code> entry — no admin prompt.</li>
+                <li>Detects ARM64 vs x64, verifies the checksum, and works from PowerShell, <code>cmd.exe</code>, Git Bash and Windows Terminal. Open a new shell afterwards.</li>
+              </ul>
+            </div>
+          </div>
+
+          <details class="install-more">
+            <summary class="install-more__summary">Download a binary manually</summary>
+            <div class="install-more__body">
+              <p class="install-more__copy">
+                Every release attaches the binaries, the two installers and the checksum file. Use
+                the releases page as the source of truth.
+              </p>
+              <ul class="install-assets">
+                <li><code>inception-linux-x64</code></li>
+                <li><code>inception-linux-arm64</code></li>
+                <li><code>inception-windows-x64.exe</code></li>
+                <li><code>inception-windows-arm64.exe</code></li>
+                <li><code>install.sh</code></li>
+                <li><code>install.ps1</code></li>
+                <li><code>SHA256SUMS</code></li>
+              </ul>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">curl -fsSL -o inception https://github.com/Nitrous-0xide/inception/releases/latest/download/inception-linux-x64</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the manual download command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">chmod +x inception &amp;&amp; sudo install -m 0755 inception /usr/local/bin/inception</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the manual install command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <p class="install-more__note">
+                All releases live at
+                <a class="ext" href="https://github.com/Nitrous-0xide/inception/releases" rel="noopener">github.com/Nitrous-0xide/inception/releases</a>.
+              </p>
+            </div>
+          </details>
+        </div>
+      </li>
+
+      <!-- ---------------------------------------------------------------- 02 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">02</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Point it at a model</h3>
+          <p class="install-step__copy">
+            INCEPTION talks to any OpenAI-compatible endpoint. Thirty provider presets ship built
+            in, each reading its standard API-key variable — <code>OPENAI_API_KEY</code>,
+            <code>OPENROUTER_API_KEY</code>, <code>DEEPSEEK_API_KEY</code>, <code>GROQ_API_KEY</code>,
+            <code>GEMINI_API_KEY</code> and so on. Local runtimes need no key at all.
+          </p>
+
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">export OPENROUTER_API_KEY=...</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the provider key export command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception providers use openrouter --model auto</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the provider selection command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception providers list</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the providers list command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+
+          <ul class="install-notes">
+            <li>On Windows set the key with <code>$env:OPENROUTER_API_KEY = "..."</code> or <code>setx</code>; the provider commands are identical.</li>
+            <li>Provider changes take effect on the next model call — no restart, even while the daemon is running.</li>
+            <li>Inside the TUI, <code>/model</code> switches model and <code>/models</code> opens a searchable picker.</li>
+          </ul>
+
+          <details class="install-more">
+            <summary class="install-more__summary">Install from source with Bun</summary>
+            <div class="install-more__body">
+              <p class="install-more__copy">
+                The repository has no runtime dependencies. Bun is the only requirement.
+              </p>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">git clone https://github.com/Nitrous-0xide/inception.git &amp;&amp; cd inception</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the clone command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">bun install</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy bun install">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <div class="cmd cmd--block" data-cmd>
+                <code class="cmd__text">bun src/cli.ts</code>
+                <button class="cmd__btn" type="button" data-copy aria-label="Copy the source run command">
+                  <span class="cmd__icon" aria-hidden="true"></span>
+                  <span class="cmd__label">Copy</span>
+                </button>
+                <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+              </div>
+              <p class="install-more__note">
+                <code>bun install</code> pulls dev dependencies only (types and the type checker).
+                Auto-update is skipped in source mode.
+              </p>
+            </div>
+          </details>
+        </div>
+      </li>
+
+      <!-- ---------------------------------------------------------------- 03 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">03</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Launch it</h3>
+          <p class="install-step__copy">
+            Start a session, or check what you have first. On every launch INCEPTION looks for a
+            newer release and updates itself, verifying the checksum before it swaps the binary.
+          </p>
+
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception --version</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the version check command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+          <div class="cmd cmd--block" data-cmd>
+            <code class="cmd__text">inception</code>
+            <button class="cmd__btn" type="button" data-copy aria-label="Copy the launch command">
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+
+          <ul class="install-notes">
+            <li>The first launch starts the background daemon. The TUI is only a client attached to it.</li>
+            <li><code>inception --resume &lt;sessionId&gt;</code> reopens an earlier session; <code>inception sessions</code> lists them.</li>
+            <li>The daemon keeps agents running if you close the terminal — <code>Ctrl+C</code> detaches.</li>
+          </ul>
+        </div>
+      </li>
+
+      <!-- ---------------------------------------------------------------- 04 -->
+      <li class="install-step">
+        <div class="install-step__rail" aria-hidden="true">04</div>
+        <div class="install-step__body">
+          <h3 class="install-step__title">Give it something to do</h3>
+          <p class="install-step__copy">
+            Type a task in the prompt and press <kbd>Enter</kbd>. TO reads it, splits it, and starts
+            spawning layer-1 agents into the map on the right. An example of the kind of request the
+            hierarchy handles well:
+          </p>
+
+          <div class="install-task">
+            <p class="install-task__text">
+              Find the authentication bug, implement a fix, add regression tests and update the
+              documentation.
+            </p>
+            <button
+              class="cmd__btn install-task__btn"
+              type="button"
+              data-copy
+              data-copy-text="Find the authentication bug, implement a fix, add regression tests and update the documentation."
+              aria-label="Copy the example task"
+            >
+              <span class="cmd__icon" aria-hidden="true"></span>
+              <span class="cmd__label">Copy</span>
+            </button>
+            <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+          </div>
+
+          <ul class="install-notes">
+            <li><code>Tab</code> moves focus from the conversation to the agent map; <code>Up</code>/<code>Down</code> selects an agent.</li>
+            <li><code>/maxagents [N]</code> raises or lowers the global concurrency cap (default 20). Extra work queues and starts when a slot frees.</li>
+            <li><code>Ctrl+A</code> opens the full-family-tree view; <code>Ctrl+B</code> hides the map entirely.</li>
+          </ul>
+        </div>
+      </li>
+    </ol>
+
+    <p class="install__foot">
+      Not sure where a flag belongs?
+      <a class="ext" href="https://github.com/Nitrous-0xide/inception#readme" rel="noopener">Read the README</a>
+      — it is the reference documentation.
+    </p>
+  </div>
+</section>
+
+<!-- ===== 89-main-close.html ===== -->
 </main>
 
-<footer class="site-foot">
+<!-- ===== 90-cta.html ===== -->
+<section class="cta section" aria-labelledby="cta-title">
   <div class="wrap">
-    <div class="foot-grid">
-      <p style="margin:0">
-        <span aria-hidden="true" class="brand-face">≽^•⩊•^≼</span>
-        INCEPTION v0.1.18 — built with <a href="https://bun.sh" target="_blank" rel="noopener">Bun</a>.
+    <div class="cta__inner">
+      <svg class="cta__tree" viewBox="0 0 1200 260" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+        <g class="cta__tree-lines" fill="none" stroke="currentColor" stroke-width="1">
+          <path d="M600 0 V54" />
+          <path d="M600 54 H360 V92" />
+          <path d="M600 54 H840 V92" />
+          <path d="M360 112 V150 H210 V188" />
+          <path d="M360 112 V150 H510 V188" />
+          <path d="M840 112 V150 H690 V188" />
+          <path d="M840 112 V150 H990 V188" />
+        </g>
+        <g fill="currentColor">
+          <rect class="cta__node" x="594" y="54" width="12" height="12" rx="2" />
+          <rect class="cta__node" x="354" y="92" width="12" height="12" rx="2" />
+          <rect class="cta__node" x="834" y="92" width="12" height="12" rx="2" />
+          <rect class="cta__node" x="204" y="188" width="12" height="12" rx="2" />
+          <rect class="cta__node" x="504" y="188" width="12" height="12" rx="2" />
+          <rect class="cta__node" x="684" y="188" width="12" height="12" rx="2" />
+          <rect class="cta__node" x="984" y="188" width="12" height="12" rx="2" />
+        </g>
+      </svg>
+
+      <h2 class="cta__title" id="cta-title">What will you delegate?</h2>
+      <p class="cta__sub">
+        Install INCEPTION, describe the task, and let the hierarchy divide it.
       </p>
-      <ul class="foot-links">
-        <li><a href="https://github.com/Nitrous-0xide/inception" target="_blank" rel="noopener">Repository</a></li>
-        <li><a href="https://github.com/Nitrous-0xide/inception/releases" target="_blank" rel="noopener">Releases</a></li>
-        <li><a href="https://github.com/Nitrous-0xide/inception/blob/main/README.md" target="_blank" rel="noopener">README</a></li>
-        <li><a href="#top">Back to top</a></li>
-      </ul>
+
+      <div class="cta__actions">
+        <div class="cmd cmd--lg" data-cmd>
+          <code class="cmd__text">curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh</code>
+          <button class="cmd__btn" type="button" data-copy aria-label="Copy the Linux install command">
+            <span class="cmd__icon" aria-hidden="true"></span>
+            <span class="cmd__label">Copy</span>
+          </button>
+          <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+        </div>
+
+        <a class="btn" href="https://github.com/Nitrous-0xide/inception" rel="noopener">
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+            <path
+              fill="currentColor"
+              d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.34c-2.23.49-2.7-1.07-2.7-1.07-.36-.93-.89-1.18-.89-1.18-.73-.5.05-.49.05-.49.81.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+            />
+          </svg>
+          Star on GitHub
+        </a>
+      </div>
+
+      <p class="cta__note">
+        Windows PowerShell command is in the <a href="#install">installation section</a>.
+      </p>
     </div>
-    <p class="foot-note">
-      Every claim on this page is taken from the project README, <code class="k">docs/SPEC.md</code>
-      or the source itself. The terminal panels are illustrations of the real layout, not
-      screenshots — the hero frame is verbatim renderer output. No licence file is present
-      in the repository at the time of writing, so none is stated here.
+  </div>
+</section>
+
+<!-- ===== 95-footer.html ===== -->
+<footer class="foot">
+  <div class="wrap foot__inner">
+    <div class="foot__brand">
+      <span class="foot__cat" aria-hidden="true">≽^•⩊•^≼</span>
+      <span class="foot__word">INCEPTION</span>
+    </div>
+
+    <nav class="foot__links" aria-label="Project links">
+      <a class="ext" href="https://github.com/Nitrous-0xide/inception" rel="noopener">GitHub</a>
+      <a class="ext" href="https://github.com/Nitrous-0xide/inception#readme" rel="noopener">Documentation</a>
+      <a class="ext" href="https://github.com/Nitrous-0xide/inception/releases" rel="noopener">Releases</a>
+      <a class="ext" href="https://github.com/Nitrous-0xide/inception/issues" rel="noopener">Issues</a>
+    </nav>
+
+    <button class="foot__theme" type="button" data-theme-toggle aria-label="Switch colour theme">
+      <span class="theme__icon" aria-hidden="true"></span>
+      <span class="foot__theme-label">Theme</span>
+    </button>
+  </div>
+
+  <div class="wrap foot__base">
+    <p class="foot__legal">
+      INCEPTION is an open-source project. Distributed as <span data-gh-release>v0.1.18</span> for
+      Linux and Windows.
     </p>
+    <p class="foot__source">Built with Bun · TypeScript</p>
   </div>
 </footer>
 
-<script src="app.js" defer></script>
-</body>
+    <script defer src="assets/js/10-reveal.js"></script>
+    <script defer src="assets/js/11-nav.js"></script>
+    <script defer src="assets/js/15-github.js"></script>
+    <script defer src="assets/js/20-copy.js"></script>
+    <script defer src="assets/js/21-hero-os.js"></script>
+    <script defer src="assets/js/71-install-tabs.js"></script>
+  </body>
 </html>

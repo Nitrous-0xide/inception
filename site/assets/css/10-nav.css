@@ -1,0 +1,230 @@
+/* ==========================================================================
+   10-nav.css — top navigation + theme toggle   (OWNER: TO)
+   ========================================================================== */
+
+.nav {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 100;
+  height: var(--nav-h);
+  border-bottom: 1px solid transparent;
+  background: transparent;
+  transition: background-color var(--t-med) var(--e-out), border-color var(--t-med) var(--e-out);
+}
+
+.nav.is-stuck {
+  background: var(--nav-bg);
+  border-bottom-color: var(--border);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+}
+
+.nav__inner {
+  display: flex;
+  align-items: center;
+  gap: var(--s-6);
+  height: 100%;
+}
+
+.nav__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+  min-height: 44px;
+}
+
+.nav__cat {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1;
+  letter-spacing: -0.06em;
+  color: var(--accent);
+  transition: color var(--t-fast) var(--e-out);
+}
+
+.nav__brand:hover .nav__cat {
+  color: var(--text);
+}
+
+.nav__word {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+}
+
+.nav__links {
+  display: none;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.nav__links a {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--r-1);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  transition: color var(--t-fast) var(--e-out), background-color var(--t-fast) var(--e-out);
+}
+
+.nav__links a:hover {
+  color: var(--text);
+  background: var(--surface);
+}
+
+.nav__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.nav__gh {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  transition: color var(--t-fast) var(--e-out), border-color var(--t-fast) var(--e-out),
+    background-color var(--t-fast) var(--e-out);
+}
+
+.nav__gh:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+.nav__mark {
+  flex: none;
+}
+
+.nav__gh-label {
+  display: none;
+}
+
+.nav__stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 8px;
+  margin-left: 2px;
+  border-left: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--muted);
+}
+
+.nav__stars[hidden] {
+  display: none;
+}
+
+.nav__stars::before {
+  content: "★";
+  font-size: 0.7em;
+  color: var(--accent);
+}
+
+/* ------------------------------ theme toggle ----------------------------- */
+
+.theme {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  color: var(--text-2);
+  transition: color var(--t-fast) var(--e-out), border-color var(--t-fast) var(--e-out),
+    background-color var(--t-fast) var(--e-out);
+}
+
+.theme:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+/* a small disc that is a sun in dark mode and a moon in light mode: the disc
+   is drawn once, and the mask rays/occlusion appear per theme — no icon swap
+   flicker, purely CSS, animates on hover only */
+.theme__icon {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: inset -4px -1px 0 0 var(--bg);
+  transition: transform var(--t-med) var(--e-out), box-shadow var(--t-med) var(--e-out),
+    background-color var(--t-med) var(--e-out);
+}
+
+:root[data-theme="light"] .theme__icon {
+  box-shadow: inset 0 0 0 0 var(--bg);
+  background: currentColor;
+  transform: scale(0.78);
+}
+
+:root[data-theme="light"] .theme__icon::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  opacity: 0.35;
+  transform: scale(0.55);
+}
+
+.theme:hover .theme__icon {
+  transform: rotate(-18deg);
+}
+
+:root[data-theme="light"] .theme:hover .theme__icon {
+  transform: scale(0.78) rotate(18deg);
+}
+
+@media (min-width: 900px) {
+  .nav__links {
+    display: flex;
+  }
+
+  .nav__gh-label {
+    display: inline;
+  }
+}
+
+@media (max-width: 520px) {
+  .nav__inner {
+    gap: var(--s-3);
+  }
+
+  .nav__word {
+    font-size: 0.875rem;
+    letter-spacing: 0.08em;
+  }
+
+  .nav__gh {
+    padding: 0 10px;
+  }
+
+  .theme,
+  .nav__gh {
+    min-height: 44px;
+    width: 44px;
+    justify-content: center;
+  }
+
+  .nav__gh {
+    width: auto;
+  }
+}

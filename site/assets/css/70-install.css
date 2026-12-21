@@ -1,0 +1,388 @@
+/* ==========================================================================
+   70-install.css — installation section   (OWNER: TO)
+   A numbered rail, not a card grid. Every command is the shared .cmd atom.
+   ========================================================================== */
+
+.install__head {
+  max-width: 62ch;
+}
+
+.install__title {
+  margin-top: 14px;
+}
+
+.install__lede {
+  margin-top: 20px;
+}
+
+.install__lede code,
+.install-step__copy code,
+.install-notes code,
+.install-more__note code,
+.install-more__copy code {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.86em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* ------------------------------- the rail -------------------------------- */
+
+.install__steps {
+  margin-top: clamp(48px, 5vw, 72px);
+  display: flex;
+  flex-direction: column;
+}
+
+.install-step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: clamp(16px, 2.6vw, 36px);
+  padding-bottom: clamp(44px, 5vw, 72px);
+}
+
+/* the hairline that threads the numbered markers together */
+.install-step::before {
+  content: "";
+  position: absolute;
+  left: 13px;
+  top: 34px;
+  bottom: 0;
+  width: 1px;
+  background: linear-gradient(to bottom, var(--border), var(--border-soft));
+}
+
+.install-step:last-child {
+  padding-bottom: 0;
+}
+
+.install-step:last-child::before {
+  display: none;
+}
+
+.install-step__rail {
+  position: relative;
+  align-self: start;
+  display: grid;
+  place-items: center;
+  width: 27px;
+  height: 27px;
+  margin-top: 4px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.install-step__body {
+  min-width: 0;
+  max-width: 84ch;
+}
+
+.install-step__title {
+  font-size: var(--fs-h3);
+  letter-spacing: -0.018em;
+}
+
+.install-step__copy {
+  margin-top: 12px;
+  margin-bottom: 24px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  max-width: 68ch;
+}
+
+/* ------------------------------- os tabs --------------------------------- */
+
+.install-tabs {
+  margin-bottom: 8px;
+}
+
+.install-tabs__list {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--surface);
+}
+
+.install-tabs__tab {
+  min-height: 34px;
+  padding: 0 16px;
+  border-radius: var(--r-1);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  transition: color var(--t-fast) var(--e-out), background-color var(--t-fast) var(--e-out);
+}
+
+.install-tabs__tab:hover {
+  color: var(--text);
+}
+
+.install-tabs__tab[aria-selected="true"] {
+  color: var(--text);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.install-tabs__panel[hidden] {
+  display: none;
+}
+
+/* no JS: the tabs cannot switch, so show both platforms stacked */
+html:not(.js) .install-tabs__list {
+  display: none;
+}
+
+html:not(.js) .install-tabs__panel {
+  display: block;
+}
+
+html:not(.js) .install-tabs__panel + .install-tabs__panel {
+  margin-top: 24px;
+}
+
+/* ------------------------------- notes ---------------------------------- */
+
+.install-notes {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-width: 72ch;
+}
+
+.install-notes li {
+  position: relative;
+  padding-left: 18px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+}
+
+.install-notes li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.66em;
+  width: 6px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+/* --------------------------- command stacking ---------------------------- */
+
+.install-step__body > .cmd--block,
+.install-more__body > .cmd--block {
+  margin-top: 10px;
+}
+
+.install-step__body > .cmd--block:first-of-type {
+  margin-top: 0;
+}
+
+/* ------------------------- collapsible sub-blocks ------------------------ */
+
+.install-more {
+  margin-top: 26px;
+  border-top: 1px solid var(--border-soft);
+  padding-top: 16px;
+}
+
+.install-more__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.02em;
+  transition: color var(--t-fast) var(--e-out);
+}
+
+.install-more__summary::-webkit-details-marker {
+  display: none;
+}
+
+/* a small plus that becomes a minus — a shape, not an icon font */
+.install-more__summary::before {
+  content: "";
+  position: relative;
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background-image: linear-gradient(var(--text-2), var(--text-2)),
+    linear-gradient(var(--text-2), var(--text-2));
+  background-repeat: no-repeat;
+  background-position: center, center;
+  background-size: 5px 1px, 1px 5px;
+  transition: background-size var(--t-fast) var(--e-out), border-color var(--t-fast) var(--e-out);
+}
+
+.install-more__summary:hover {
+  color: var(--text);
+}
+
+.install-more__summary:hover::before {
+  border-color: var(--text);
+}
+
+.install-more[open] .install-more__summary::before {
+  background-size: 5px 1px, 1px 0;
+}
+
+.install-more__body {
+  padding-top: 6px;
+  padding-left: 21px;
+  max-width: 84ch;
+}
+
+.install-more__copy,
+.install-more__note {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  max-width: 68ch;
+}
+
+.install-more__note {
+  margin-top: 16px;
+}
+
+.install-assets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 14px 0 18px;
+}
+
+.install-assets li {
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+/* ----------------------------- example task ------------------------------ */
+
+.install-task {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: 68ch;
+  padding: 14px 14px 14px 18px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent-line);
+  border-radius: var(--r-2);
+  background: var(--term-bg);
+}
+
+.install-task__text {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.75;
+  color: var(--text);
+}
+
+.install-task__btn {
+  flex: none;
+  touch-action: manipulation;
+}
+
+/* --------------------------------- foot ---------------------------------- */
+
+.install__foot {
+  margin-top: clamp(36px, 4vw, 56px);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+
+.install__foot a {
+  color: var(--text);
+  border-bottom: 1px solid var(--border-strong);
+  transition: border-color var(--t-fast) var(--e-out);
+}
+
+.install__foot a:hover {
+  border-color: var(--text);
+}
+
+.install__foot a.ext {
+  border-bottom: 0;
+}
+
+/* ------------------------------- responsive ------------------------------ */
+
+@media (max-width: 720px) {
+  .install-step {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+
+  .install-step::before {
+    display: none;
+  }
+
+  .install-step__rail {
+    width: 26px;
+    height: 26px;
+    margin-top: 0;
+  }
+
+  .install-tabs__list {
+    display: flex;
+    width: 100%;
+    max-width: 320px;
+  }
+
+  .install-tabs__tab {
+    flex: 1;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 600px) {
+  /* keep the long commands readable instead of clipped */
+  .install-step__body .cmd--block .cmd__text,
+  .install-more__body .cmd--block .cmd__text {
+    font-size: var(--fs-2xs);
+  }
+
+  .install-task {
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .install-task__btn {
+    min-height: 44px;
+  }
+}

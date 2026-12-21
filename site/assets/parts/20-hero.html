@@ -1,0 +1,92 @@
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <div class="hero__plate" aria-hidden="true"></div>
+
+  <div class="wrap hero__inner">
+    <p class="hero__meta">
+      <span class="hero__meta-item">Open-source CLI</span>
+      <span class="hero__meta-sep" aria-hidden="true"></span>
+      <span class="hero__meta-item"><span data-gh-release>v0.1.18</span></span>
+      <span class="hero__meta-sep" aria-hidden="true"></span>
+      <span class="hero__meta-item">Linux &amp; Windows</span>
+    </p>
+
+    <h1 class="hero__title" id="hero-title">
+      <span class="hero__line">One prompt.</span>
+      <span class="hero__line hero__line--dim">An entire engineering team.</span>
+    </h1>
+
+    <p class="hero__sub">
+      INCEPTION coordinates recursive hierarchies of autonomous AI agents. They divide a complex
+      task, work in parallel, delegate to specialists, and report back to a single orchestrator.
+    </p>
+
+    <div class="hero__install">
+      <div class="hero__tabs" role="tablist" aria-label="Operating system">
+        <button
+          class="hero__tab"
+          type="button"
+          role="tab"
+          id="hero-tab-windows"
+          aria-controls="hero-cmd-windows"
+          aria-selected="false"
+          data-os="windows"
+        >
+          Windows
+        </button>
+        <button
+          class="hero__tab"
+          type="button"
+          role="tab"
+          id="hero-tab-linux"
+          aria-controls="hero-cmd-linux"
+          aria-selected="false"
+          data-os="linux"
+        >
+          Linux
+        </button>
+      </div>
+
+      <div
+        class="hero__panel"
+        role="tabpanel"
+        id="hero-cmd-windows"
+        aria-labelledby="hero-tab-windows"
+        data-os-panel="windows"
+        hidden
+      >
+        <div class="cmd cmd--lg" data-cmd>
+          <code class="cmd__text">irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex</code>
+          <button class="cmd__btn" type="button" data-copy aria-label="Copy the Windows install command">
+            <span class="cmd__icon" aria-hidden="true"></span>
+            <span class="cmd__label">Copy</span>
+          </button>
+          <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+
+      <div
+        class="hero__panel"
+        role="tabpanel"
+        id="hero-cmd-linux"
+        aria-labelledby="hero-tab-linux"
+        data-os-panel="linux"
+        hidden
+      >
+        <div class="cmd cmd--lg" data-cmd>
+          <code class="cmd__text">curl -fsSL https://github.com/Nitrous-0xide/inception/releases/latest/download/install.sh | sudo sh</code>
+          <button class="cmd__btn" type="button" data-copy aria-label="Copy the Linux install command">
+            <span class="cmd__icon" aria-hidden="true"></span>
+            <span class="cmd__label">Copy</span>
+          </button>
+          <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+    </div>
+
+    <p class="hero__alt">
+      <a class="hero__gh ext" href="https://github.com/Nitrous-0xide/inception" rel="noopener">View on GitHub</a>
+      <span class="hero__dot" aria-hidden="true">·</span>
+      <a class="hero__doc" href="#install">Installation notes</a>
+    </p>
+  </div>
+</section>

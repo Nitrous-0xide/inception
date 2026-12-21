@@ -1,0 +1,93 @@
+/* ==========================================================================
+   90-cta.css — closing call to action   (OWNER: TO)
+   ========================================================================== */
+
+.cta {
+  padding-block: clamp(96px, 11vw, 168px);
+  overflow: hidden;
+}
+
+.cta__inner {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding-block: clamp(24px, 4vw, 48px);
+  isolation: isolate;
+}
+
+/* the hierarchy motif: static geometry, fading at the edges, no animation */
+.cta__tree {
+  position: absolute;
+  inset: -18% auto auto 50%;
+  width: min(1400px, 124%);
+  height: min(100%, 320px);
+  transform: translateX(-50%);
+  z-index: -1;
+  color: var(--accent);
+  opacity: 0.16;
+  mask-image: radial-gradient(ellipse 54% 78% at 50% 34%, #000 0%, transparent 72%);
+  -webkit-mask-image: radial-gradient(ellipse 54% 78% at 50% 34%, #000 0%, transparent 72%);
+}
+
+.cta__node {
+  opacity: 0.9;
+}
+
+.cta__title {
+  max-width: 20ch;
+}
+
+.cta__sub {
+  margin-top: var(--s-5);
+  max-width: 46ch;
+  color: var(--text-2);
+  font-size: var(--fs-lead);
+}
+
+.cta__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: clamp(32px, 3.4vw, 44px);
+}
+
+.cta__actions .cmd {
+  text-align: left;
+}
+
+.cta__note {
+  margin-top: var(--s-6);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.cta__note a {
+  color: var(--text-2);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  transition: color var(--t-fast) var(--e-out);
+}
+
+.cta__note a:hover {
+  color: var(--text);
+}
+
+@media (max-width: 700px) {
+  .cta__actions {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    max-width: 460px;
+  }
+
+  .cta__actions .btn {
+    justify-content: center;
+  }
+}

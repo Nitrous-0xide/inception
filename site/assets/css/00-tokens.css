@@ -1,0 +1,154 @@
+/* ==========================================================================
+   INCEPTION — design tokens  (OWNER: TO. Do not edit from section agents.)
+   Single source of truth for colour, type, space, radius, motion.
+   ========================================================================== */
+
+:root {
+  /* ---- layout ---- */
+  --container: 1280px;
+  --container-narrow: 980px;
+  --gutter: clamp(20px, 4.5vw, 40px);
+  --section-y: clamp(84px, 9.5vw, 148px);
+  --nav-h: 64px;
+
+  /* ---- type scale ---- */
+  --font-sans: "Geist", "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui,
+    -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", "IBM Plex Mono", ui-monospace,
+    "SFMono-Regular", "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+
+  --fs-hero: clamp(2.75rem, 5.9vw, 5.25rem);
+  --fs-h2: clamp(2.05rem, 4.4vw, 3.4rem);
+  --fs-h3: clamp(1.3rem, 1.9vw, 1.7rem);
+  --fs-h4: 1.125rem;
+  --fs-lead: clamp(1.0625rem, 1.15vw, 1.1875rem);
+  --fs-body: 1.0625rem;
+  --fs-sm: 0.9375rem;
+  --fs-xs: 0.8125rem;
+  --fs-2xs: 0.75rem;
+
+  --lh-tight: 1.04;
+  --lh-head: 1.12;
+  --lh-body: 1.62;
+
+  /* ---- space (4px base) ---- */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-7: 32px;
+  --s-8: 40px;
+  --s-9: 48px;
+  --s-10: 64px;
+  --s-11: 80px;
+  --s-12: 112px;
+
+  /* ---- radius (6–12px discipline) ---- */
+  --r-1: 6px;
+  --r-2: 8px;
+  --r-3: 10px;
+  --r-4: 12px;
+  --r-pill: 999px;
+
+  /* ---- motion ---- */
+  --e-out: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --e-inout: cubic-bezier(0.4, 0, 0.2, 1);
+  --t-fast: 150ms;
+  --t-med: 220ms;
+  --t-slow: 420ms;
+}
+
+/* ---------------------------- dark (default) ---------------------------- */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #090a0c;
+  --bg-2: #0e1013;
+  --surface: #13161a;
+  --surface-2: #171b20;
+  --term-bg: #0b0d10;
+  --term-bg-2: #0e1116;
+
+  --text: #f4f5f7;
+  --text-2: #9a9fa9;
+  --muted: #737984;
+  --text-invert: #0b0d10;
+
+  --border: #23272e;
+  --border-soft: #1a1e24;
+  --border-strong: #343a44;
+
+  --accent: #a8bed8;
+  --accent-2: #809bbe;
+  --accent-quiet: rgba(168, 190, 216, 0.1);
+  --accent-line: rgba(168, 190, 216, 0.28);
+
+  --ok: #6cc68f;
+  --warn: #d9a557;
+  --err: #d8695f;
+  --info: #8fb3dd;
+
+  --grid: rgba(255, 255, 255, 0.028);
+  --grid-strong: rgba(255, 255, 255, 0.055);
+  --glow: rgba(168, 190, 216, 0.05);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.5), 0 14px 40px -20px rgba(0, 0, 0, 0.85);
+  --shadow-2: 0 1px 1px rgba(0, 0, 0, 0.6), 0 30px 70px -30px rgba(0, 0, 0, 0.9);
+
+  --nav-bg: rgba(9, 10, 12, 0.82);
+  --selection: rgba(168, 190, 216, 0.22);
+}
+
+/* --------------------------------- light -------------------------------- */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f8f9fc;
+  --bg-2: #f1f3f8;
+  --surface: #ffffff;
+  --surface-2: #f6f8fb;
+  --term-bg: #ffffff;
+  --term-bg-2: #f5f7fa;
+
+  --text: #17191d;
+  --text-2: #555d6b;
+  --muted: #6b7382;
+  --text-invert: #ffffff;
+
+  --border: #e2e5eb;
+  --border-soft: #eceff4;
+  --border-strong: #c9cfda;
+
+  --accent: #475e80;
+  --accent-2: #475e80;
+  --accent-quiet: rgba(71, 94, 128, 0.07);
+  --accent-line: rgba(71, 94, 128, 0.24);
+
+  --ok: #1f7a4d;
+  --warn: #8a5a12;
+  --err: #b03b31;
+  --info: #2f5480;
+
+  --grid: rgba(20, 26, 38, 0.045);
+  --grid-strong: rgba(20, 26, 38, 0.08);
+  --glow: rgba(71, 94, 128, 0.05);
+
+  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.05), 0 14px 34px -18px rgba(16, 24, 40, 0.16);
+  --shadow-2: 0 1px 1px rgba(16, 24, 40, 0.06), 0 30px 64px -28px rgba(16, 24, 40, 0.2);
+
+  --nav-bg: rgba(248, 249, 252, 0.86);
+  --selection: rgba(71, 94, 128, 0.16);
+}
+
+/* theme is applied by an inline script in <head> before first paint; when JS
+   is off, honour the OS preference so the page is never stuck in the wrong one */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg: #f8f9fc;
+    --text: #17191d;
+  }
+}

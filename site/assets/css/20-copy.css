@@ -1,0 +1,182 @@
+/* ==========================================================================
+   Shared atom: command / code copy block   (OWNER: TO)
+   Used by the hero install command, installation tabs, and anywhere a command
+   needs to be copied. Must be paired with assets/js/20-copy.js.
+
+   Markup:
+     <div class="cmd" data-cmd>
+       <code class="cmd__text">curl -fsSL … | sudo sh</code>
+       <button class="cmd__btn" type="button" data-copy aria-label="Copy install command">
+         <span class="cmd__icon" aria-hidden="true"></span>
+         <span class="cmd__label">Copy</span>
+       </button>
+       <span class="cmd__status sr-only" role="status" aria-live="polite"></span>
+     </div>
+
+   Variants: .cmd--lg (hero), .cmd--block (full width, install section),
+             .cmd--plain (no border, sits inside a panel)
+   ========================================================================== */
+
+.cmd {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+  padding: 10px 10px 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--term-bg);
+  transition: border-color var(--t-fast) var(--e-out), background-color var(--t-fast) var(--e-out);
+}
+
+.cmd:hover {
+  border-color: var(--border-strong);
+}
+
+.cmd__text {
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.9;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.cmd__text::-webkit-scrollbar {
+  display: none;
+}
+
+.cmd__text::before {
+  content: "$";
+  margin-right: 10px;
+  color: var(--muted);
+  user-select: none;
+}
+
+.cmd__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-1);
+  background: var(--surface);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.02em;
+  transition: color var(--t-fast) var(--e-out), border-color var(--t-fast) var(--e-out),
+    background-color var(--t-fast) var(--e-out);
+}
+
+.cmd__btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.cmd__btn[data-copied="true"] {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+}
+
+/* the icon is pure CSS: two stacked sheets that become a check on copy */
+.cmd__icon {
+  position: relative;
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.cmd__icon::before,
+.cmd__icon::after {
+  content: "";
+  position: absolute;
+  border: 1.25px solid currentColor;
+  border-radius: 2px;
+  transition: opacity var(--t-fast) var(--e-out), transform var(--t-fast) var(--e-out);
+}
+
+.cmd__icon::before {
+  inset: 0 3px 3px 0;
+}
+
+.cmd__icon::after {
+  inset: 3px 0 0 3px;
+  background: var(--surface);
+}
+
+.cmd__btn[data-copied="true"] .cmd__icon::before {
+  opacity: 0;
+}
+
+.cmd__btn[data-copied="true"] .cmd__icon::after {
+  inset: auto;
+  left: 1px;
+  top: 4px;
+  width: 9px;
+  height: 5px;
+  border: 0;
+  border-left: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  border-radius: 0;
+  background: none;
+  transform: rotate(-45deg);
+}
+
+.cmd--lg {
+  padding: 12px 12px 12px 20px;
+}
+
+.cmd--lg .cmd__text {
+  font-size: var(--fs-sm);
+}
+
+.cmd--lg .cmd__btn {
+  min-height: 40px;
+  padding-inline: 14px;
+  font-size: var(--fs-xs);
+}
+
+.cmd--block {
+  display: flex;
+  width: 100%;
+}
+
+.cmd--block .cmd__text {
+  flex: 1;
+}
+
+.cmd--plain {
+  border-color: transparent;
+  background: transparent;
+  padding-left: 0;
+}
+
+@media (max-width: 600px) {
+  .cmd {
+    padding-left: 12px;
+    gap: 8px;
+  }
+
+  .cmd__btn {
+    min-height: 44px;
+  }
+
+  .cmd--lg .cmd__btn {
+    padding-inline: 12px;
+  }
+
+  /* on narrow screens the long install command wraps instead of hiding */
+  .cmd__text {
+    white-space: pre-wrap;
+    word-break: break-all;
+    overflow-x: hidden;
+    line-height: 1.65;
+  }
+}

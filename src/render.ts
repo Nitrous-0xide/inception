@@ -2126,6 +2126,9 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 					includeAll: fullscreen,
 					links,
 					agents,
+					zoom: fullscreen ? state.mapZoom : 1,
+					panX: fullscreen ? state.mapPanX : undefined,
+					panY: fullscreen ? state.mapPanY : undefined,
 				};
 				// The ONLY map renderer: the BOXED GENEALOGY CHART in ./mapview — a
 				// box per agent (frame / content / frame) with orthogonal connector
@@ -2143,7 +2146,8 @@ function renderRightPane(state: ClientState, w: number, h: number, fullscreen = 
 				} catch {
 					rows = [];
 				}
-				const shown = Array.isArray(rows) ? rows.slice(0, contentH) : [];
+				const top = fullscreen ? Math.max(0, Math.trunc(state.mapPanY ?? 0)) : 0;
+				const shown = Array.isArray(rows) ? rows.slice(top, top + contentH) : [];
 				// SELECTION SPANS THE WHOLE BOX. The chart marks its selected agent on
 				// its content row (and may mark the frame rows too); every visible row
 				// that belongs to the selected agent is promoted here, so the frame,

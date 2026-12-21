@@ -1,0 +1,211 @@
+/* ==========================================================================
+   20-hero.css — first viewport   (OWNER: TO)
+   ========================================================================== */
+
+.hero {
+  position: relative;
+  padding-top: calc(var(--nav-h) + clamp(48px, 5.6vw, 84px));
+  padding-bottom: clamp(40px, 4.4vw, 64px);
+  text-align: center;
+  overflow: hidden;
+}
+
+/* a very quiet tonal plate behind the headline — no blobs, no gradient text */
+.hero__plate {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(
+      120% 78% at 50% -12%,
+      var(--glow) 0%,
+      transparent 62%
+    ),
+    linear-gradient(to bottom, color-mix(in srgb, var(--bg-2) 55%, transparent), transparent 42%);
+}
+
+.hero__inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.hero__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: clamp(28px, 3.4vw, 44px);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.hero__meta-item {
+  white-space: nowrap;
+}
+
+.hero__meta-sep {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+/* each headline line is its own block so the wrap point is a design decision,
+   not whatever the measure happens to be (no orphaned word on any width) */
+.hero__title {
+  font-weight: 500;
+  letter-spacing: -0.042em;
+}
+
+.hero__line {
+  display: block;
+  text-wrap: balance;
+}
+
+.hero__line--dim {
+  color: var(--text-2);
+  font-size: 0.62em;
+  letter-spacing: -0.03em;
+  margin-top: 0.12em;
+}
+
+.hero__sub {
+  margin-top: clamp(24px, 2.6vw, 34px);
+  max-width: 62ch;
+  font-size: var(--fs-lead);
+  line-height: 1.6;
+  color: var(--text-2);
+  letter-spacing: -0.006em;
+}
+
+/* ------------------------------- install -------------------------------- */
+
+.hero__install {
+  margin-top: clamp(36px, 4vw, 52px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+  width: 100%;
+}
+
+.hero__tabs {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  gap: 2px;
+}
+
+.hero__tab {
+  min-height: 32px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  transition: color var(--t-fast) var(--e-out), background-color var(--t-fast) var(--e-out);
+}
+
+.hero__tab:hover {
+  color: var(--text);
+}
+
+.hero__tab[aria-selected="true"] {
+  color: var(--text);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.hero__panel {
+  width: 100%;
+  max-width: min(100%, 720px);
+  display: flex;
+  justify-content: center;
+}
+
+.hero__panel[hidden] {
+  display: none;
+}
+
+.hero__panel .cmd {
+  max-width: 100%;
+}
+
+.hero__alt {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: clamp(28px, 3vw, 40px);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+
+.hero__alt a {
+  transition: color var(--t-fast) var(--e-out);
+}
+
+.hero__alt a:hover {
+  color: var(--text);
+}
+
+.hero__gh {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.hero__doc {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.hero__dot {
+  color: var(--border-strong);
+}
+
+/* the demo sits directly under the hero, so the hero does not rule itself off */
+.hero + .demo {
+  padding-top: 0;
+}
+
+/* with JS disabled the tabs cannot switch, so both commands are shown instead */
+html:not(.js) .hero__tabs {
+  display: none;
+}
+
+html:not(.js) .hero__panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+@media (max-width: 600px) {
+  .hero__tabs {
+    width: 100%;
+    max-width: 320px;
+  }
+
+  .hero__tab {
+    flex: 1;
+    min-height: 40px;
+  }
+
+  .hero__meta {
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .hero__alt {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}

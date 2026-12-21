@@ -226,6 +226,9 @@ export interface MapOptions {
 	includeAll?: boolean;
 	links: MapLinkLike[];
 	agents: AgentDef[];
+	zoom?: number;
+	panX?: number;
+	panY?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +816,8 @@ export function planFamilyTree(opts: MapOptions): TreePlan {
 	// costs FOUR columns, not two: the content row is `│ ` + CONTENT + ` │` and
 	// has to be exactly `boxW` wide to line up with `boxBorder` above and below
 	// it. So the box that can hold `widest` columns of content is `widest + 4`.
-	const want = Math.min(BOX_MAX_W, Math.max(BOX_MIN_W, widest + 4));
+	const zoom = Math.max(0.5, Math.min(3, safeNumber(o.zoom, 1)));
+	const want = Math.min(BOX_MAX_W * 2, Math.max(BOX_MIN_W, Math.round((widest + 4) * zoom)));
 	const paneW = Math.max(0, Math.trunc(safeNumber(o.width, 0)));
 	let boxW = want;
 	if (paneW > 0) {
@@ -1089,8 +1093,11 @@ export function renderFamilyTree(opts: MapOptions): MapRow[] {
 	// pane; the whole box is preferred). Every row is then sliced to
 	// `min(chartW, width)` columns, so no row can ever exceed the pane.
 	const viewW = Math.min(chartW, width);
-	let viewLeft = 0;
+	let viewLeft = Math.max(0, Math.trunc(safeNumber(o.panX, 0)));
 	if (chartW > width) {
+		if (o.panX !== undefined) {
+			viewLeft = Math.min(chartW - width, viewLeft);
+		} else {
 		const sel = plan.nodes.find((n) => n.id !== "" && n.id === selectedId);
 		const focus = sel ? sel.centre : Math.floor(chartW / 2);
 		// Centre the pane on the focus column, then prefer the whole box when it
@@ -1105,7 +1112,7 @@ export function renderFamilyTree(opts: MapOptions): MapRow[] {
 			// it keeps the centre-column fallback above.
 			viewLeft = Math.max(sel.x + boxW - width, Math.min(viewLeft, sel.x));
 		}
-		viewLeft = Math.max(0, Math.min(viewLeft, chartW - width));
+		viewLeft = Math.max(0, Math.min(viewLeft, chartW - width)); }
 	}
 	const windowed: MapRow[] = rows.map((row) => windowRow(row, viewLeft, viewW));
 

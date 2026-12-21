@@ -1388,8 +1388,18 @@ export function toggleCollapsed(state: ClientState): boolean {
 export function toggleMapFullscreen(state: ClientState): boolean {
 	state.mapFullscreen = !state.mapFullscreen;
 	state.mapFocused = false;
+	if (state.mapFullscreen) { state.mapZoom ??= 1; state.mapPanX ??= 0; state.mapPanY ??= 0; }
 	state.toolCursor = undefined;
 	return Boolean(state.mapFullscreen);
+}
+
+export function adjustMapViewport(state: ClientState, dx = 0, dy = 0, dz = 0): boolean {
+	if (!state.mapFullscreen) return false;
+	const before = `${state.mapPanX ?? 0},${state.mapPanY ?? 0},${state.mapZoom ?? 1}`;
+	state.mapPanX = Math.max(0, (state.mapPanX ?? 0) + dx);
+	state.mapPanY = Math.max(0, (state.mapPanY ?? 0) + dy);
+	state.mapZoom = Math.max(0.5, Math.min(3, (state.mapZoom ?? 1) + dz));
+	return before !== `${state.mapPanX},${state.mapPanY},${state.mapZoom}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -3447,6 +3457,13 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 			if (exiting) return;
 			switch (key.type) {
 				case "text": {
+					if (state.mapFullscreen && (key.text === "+" || key.text === "=" || key.text === "-" || key.text === "0")) {
+						const changed = key.text === "0"
+							? adjustMapViewport(state, - (state.mapPanX ?? 0), - (state.mapPanY ?? 0), 1 - (state.mapZoom ?? 1))
+							: adjustMapViewport(state, 0, 0, key.text === "-" ? -0.25 : 0.25);
+						if (changed) needsRedraw = true;
+						break;
+					}
 					if (state.modelPicker) {
 						// The picker dialog owns typing: it edits the search query.
 						state.modelPicker = appendModelPickerQuery(state.modelPicker, key.text);
@@ -3652,6 +3669,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "up": {
+					if (state.mapFullscreen && adjustMapViewport(state, 0, -3)) { needsRedraw = true; break; }
 					if (state.modelPicker) {
 						state.modelPicker = moveModelPicker(state.modelPicker, -1);
 						needsRedraw = true;
@@ -3683,6 +3701,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "down": {
+					if (state.mapFullscreen && adjustMapViewport(state, 0, 3)) { needsRedraw = true; break; }
 					if (state.modelPicker) {
 						state.modelPicker = moveModelPicker(state.modelPicker, 1);
 						needsRedraw = true;
@@ -3718,6 +3737,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "left": {
+					if (state.mapFullscreen && adjustMapViewport(state, -5)) { needsRedraw = true; break; }
 					// Left / Right move the CARET inside the prompt: they never touch
 					// the transcript (Up / Down own the scroll, see WHEEL_STEP_LINES)
 					// and never switch agents (Tab owns that). While the /sessions
@@ -3727,6 +3747,7 @@ export async function runTui(opts: TuiOptions): Promise<void> {
 					break;
 				}
 				case "right": {
+					if (state.mapFullscreen && adjustMapViewport(state, 5)) { needsRedraw = true; break; }
 					if (state.sessionPicker || state.modelPicker || state.themePicker) break;
 					if (moveInputCaret(state, 1)) needsRedraw = true;
 					break;

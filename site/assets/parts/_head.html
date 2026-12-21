@@ -1,0 +1,51 @@
+<!-- ==========================================================================
+     _head.html — SEO / social / structured data   (OWNER: TO)
+     Injected into <head> by the assembler, after the preloads and before CSS.
+     ========================================================================== -->
+<!-- no <link rel="canonical"> : the site has no deployed origin yet, and a
+     canonical pointing at the repository would be a false claim. Add one when
+     a real origin exists. For the same reason og:image/twitter:image are
+     root-relative — swap them for absolute URLs at the same time. -->
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="INCEPTION" />
+<meta property="og:title" content="INCEPTION — One prompt. An entire engineering team." />
+<meta
+  property="og:description"
+  content="An open-source CLI that coordinates recursive hierarchies of autonomous AI agents. They divide complex tasks, work in parallel, delegate to specialists and report back to one orchestrator."
+/>
+<meta property="og:image" content="assets/og.png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="INCEPTION — a cat-face mark and the words One prompt. An entire engineering team." />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="INCEPTION — One prompt. An entire engineering team." />
+<meta
+  name="twitter:description"
+  content="An open-source CLI that coordinates recursive hierarchies of autonomous AI agents."
+/>
+<meta name="twitter:image" content="assets/og.png" />
+<meta name="application-name" content="INCEPTION" />
+<meta name="robots" content="index,follow" />
+<script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "INCEPTION",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, Windows",
+    "description": "An open-source CLI that coordinates recursive hierarchies of autonomous AI agents. They divide complex tasks, work in parallel, delegate to specialists and report back to one orchestrator.",
+    "version": "0.1.18",
+    "softwareVersion": "0.1.18",
+    "url": "https://github.com/Nitrous-0xide/inception",
+    "downloadUrl": "https://github.com/Nitrous-0xide/inception/releases/latest",
+    "codeRepository": "https://github.com/Nitrous-0xide/inception",
+    "programmingLanguage": "TypeScript",
+    "runtimePlatform": "Bun",
+    "isAccessibleForFree": true,
+    "author": {
+      "@type": "Organization",
+      "name": "Nitrous-0xide",
+      "url": "https://github.com/Nitrous-0xide"
+    }
+  }
+</script>
