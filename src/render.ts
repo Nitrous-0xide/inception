@@ -1663,6 +1663,14 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 	const scrollOffset = Math.max(0, scrollRaw);
 
 	const allLines: string[] = [];
+	// Give each transcript block a dedicated breathing row. This keeps user,
+	// assistant, and tool activity visually distinct when several blocks share
+	// the same viewport.
+	const pushBlock = (lines: string[], gap = true): void => {
+		if (lines.length === 0) return;
+		if (gap && allLines.length > 0 && allLines[allLines.length - 1] !== "") allLines.push("");
+		allLines.push(...lines);
+	};
 	let cursorRow = -1;
 	if (agent) {
 		const rawEntries = state.logs?.[agentId];
@@ -1681,10 +1689,10 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 				const selected = !!state.toolCursor && state.toolCursor === entry.id;
 				if (selected) cursorRow = allLines.length;
 				const run = entries.slice(i, j);
-				allLines.push(...toolRunSummary(run, w, showTs, selected));
+				pushBlock(toolRunSummary(run, w, showTs, selected));
 				if (state.expandedTools?.has(entry.id)) {
 					// Reuse the expanded memo slot; cursor styling belongs only to the summary.
-					for (const item of run) allLines.push(...entryLines(item, { ...ctx, collapsed: false }));
+					for (const item of run) pushBlock(entryLines(item, { ...ctx, collapsed: false }));
 				}
 				i = j;
 				continue;
@@ -1692,12 +1700,10 @@ function renderConversationPane(state: ClientState, w: number, h: number): strin
 			// Clean transcript: entries sit directly on top of each other. The
 			// speaker bar + label already separate people, so there are no blank
 			// separator rows eating vertical space between speakers.
-			allLines.push(...entryLines(entry, ctx));
+			pushBlock(entryLines(entry, ctx));
 			i++;
 		}
-		allLines.push(
-			...pendingLines(state.pending?.[agentId], w, showTs, agent.status === "running", collapsed, tick),
-		);
+		pushBlock(pendingLines(state.pending?.[agentId], w, showTs, agent.status === "running", collapsed, tick));
 	}
 
 	const chrome = 1;

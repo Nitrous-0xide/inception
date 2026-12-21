@@ -977,11 +977,11 @@ describe("conversation pane", () => {
 		expect(i3).toBeGreaterThan(i2);
 		expect(i4).toBeGreaterThan(i3);
 		expect(i5).toBeGreaterThan(i4);
-		// clean transcript: every speaker change is adjacent — no blank rows
-		expect(i2 - i1).toBe(1);
-		expect(i3 - i2).toBe(1);
-		expect(i4 - i3).toBe(1);
-		expect(i5 - i4).toBe(1);
+		// Blocks have one deliberate breathing row between speakers.
+		expect(i2 - i1).toBe(2);
+		expect(i3 - i2).toBe(2);
+		expect(i4 - i3).toBe(2);
+		expect(i5 - i4).toBe(2);
 		// and no timestamp gutter prefixes the rows
 		expect(left[i1]).not.toMatch(/^\d\d:\d\d /);
 		expect(left[i3]).not.toMatch(/^\d\d:\d\d /);
@@ -1258,9 +1258,9 @@ describe("user log entries with images", () => {
 		const iUser = left.findIndex((l) => l.includes("first"));
 		const iImg = left.findIndex((l) => l.includes("🖼"));
 		const iAsst = left.findIndex((l) => l.includes("second"));
-		// image line is directly after the user line, and the assistant follows with no blank row
+		// The image line stays inside the user block; the assistant gets a breathing row.
 		expect(iImg).toBe(iUser + 1);
-		expect(iAsst).toBe(iImg + 1);
+		expect(iAsst).toBe(iImg + 2);
 		// geometry holds at every size
 		for (const [w, h] of [
 			[120, 40],
