@@ -726,6 +726,17 @@ impl Inner {
         self.emit(RuntimeEvent::new("slots", None, json!(self.get_slots())));
     }
 
+    /// Emit the global slots event using an already-locked state snapshot.
+    /// Never call `emit_slots` while holding `self.state`: it re-locks the
+    /// (non-reentrant) mutex and deadlocks the daemon.
+    fn emit_slots_from(&self, state: &RuntimeState) {
+        self.emit(RuntimeEvent::new(
+            "slots",
+            None,
+            json!(slots_from_state(state)),
+        ));
+    }
+
     fn emit_slots_for(&self, session_id: &str) {
         self.emit(RuntimeEvent::new(
             "slots",
@@ -1571,7 +1582,7 @@ impl Inner {
                 state.queue.push(agent_id.to_string());
                 let sid = state.agents.get(agent_id).map(|a| a.def.session_id.clone());
                 self.emit_update(&state, agent_id);
-                self.emit_slots();
+                self.emit_slots_from(&state);
                 if let Some(sid) = sid {
                     self.persist(&sid);
                 }
@@ -1668,7 +1679,7 @@ impl Inner {
             }
             let sid = state.agents.get(agent_id).map(|a| a.def.session_id.clone()).unwrap_or_default();
             self.emit_update(&state, agent_id);
-            self.emit_slots();
+            self.emit_slots_from(&state);
             self.persist(&sid);
         }
         let inner = Arc::clone(self);
@@ -1700,7 +1711,7 @@ impl Inner {
             }
             sid = state.agents.get(agent_id).map(|a| a.def.session_id.clone()).unwrap_or_default();
             self.emit_update(&state, agent_id);
-            self.emit_slots();
+            self.emit_slots_from(&state);
             shutting_down = state.shutting_down;
             rerun = !shutting_down
                 && !was_cancelled
@@ -3355,7 +3366,7 @@ impl Inner {
                     ..Default::default()
                 };
                 self.log_agent(&mut state, &child_id, entry);
-                self.emit_slots();
+                self.emit_slots_from(&state);
                 self.persist(&parent_session);
                 return Ok(self.build_spawn_response(&state, &child_id, &name, layer));
             }

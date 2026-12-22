@@ -3965,6 +3965,7 @@ impl Tui {
         if std::io::stdin().is_terminal() {
             let _ = crossterm::terminal::disable_raw_mode();
         }
+        win_console::restore_vt();
         if self.screen_active {
             let seq = format!(
                 "{}{}{}{}{}",
@@ -4570,6 +4571,75 @@ impl Tui {
     }
 }
 
+#[cfg(windows)]
+mod win_console {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+        ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    static SAVED_IN: AtomicU32 = AtomicU32::new(u32::MAX);
+    static SAVED_OUT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// Put the Windows console into the same mode Bun/libuv's raw mode uses:
+    /// line/echo/processed input off plus virtual-terminal input so key presses
+    /// (including arrows and function keys) arrive as VT sequences, and
+    /// virtual-terminal processing on the output so ANSI frames render.
+    /// crossterm's enable_raw_mode only clears the input bits; it never enables
+    /// the VT flags, which leaves the byte reader with no usable keyboard input.
+    pub fn enable_vt() {
+        unsafe {
+            let hin = GetStdHandle(STD_INPUT_HANDLE);
+            if !hin.is_null() && hin != INVALID_HANDLE_VALUE {
+                let mut mode: u32 = 0;
+                if GetConsoleMode(hin, &mut mode) != 0 {
+                    SAVED_IN.store(mode, Ordering::SeqCst);
+                    let raw = (mode
+                        & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT))
+                        | ENABLE_VIRTUAL_TERMINAL_INPUT;
+                    SetConsoleMode(hin, raw);
+                }
+            }
+            let hout = GetStdHandle(STD_OUTPUT_HANDLE);
+            if !hout.is_null() && hout != INVALID_HANDLE_VALUE {
+                let mut mode: u32 = 0;
+                if GetConsoleMode(hout, &mut mode) != 0 {
+                    SAVED_OUT.store(mode, Ordering::SeqCst);
+                    SetConsoleMode(hout, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                }
+            }
+        }
+    }
+
+    pub fn restore_vt() {
+        unsafe {
+            let saved_in = SAVED_IN.swap(u32::MAX, Ordering::SeqCst);
+            if saved_in != u32::MAX {
+                let hin = GetStdHandle(STD_INPUT_HANDLE);
+                if !hin.is_null() && hin != INVALID_HANDLE_VALUE {
+                    SetConsoleMode(hin, saved_in);
+                }
+            }
+            let saved_out = SAVED_OUT.swap(u32::MAX, Ordering::SeqCst);
+            if saved_out != u32::MAX {
+                let hout = GetStdHandle(STD_OUTPUT_HANDLE);
+                if !hout.is_null() && hout != INVALID_HANDLE_VALUE {
+                    SetConsoleMode(hout, saved_out);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_console {
+    pub fn enable_vt() {}
+    pub fn restore_vt() {}
+}
+
 pub fn run_tui(opts: TuiOptions) {
     let session_id = opts.session_id.clone();
     let client = opts.client.clone();
@@ -4579,6 +4649,11 @@ pub fn run_tui(opts: TuiOptions) {
 
     let stdin_tty = std::io::stdin().is_terminal();
     let stdout_tty = std::io::stdout().is_terminal();
+
+    if stdin_tty {
+        let _ = crossterm::terminal::enable_raw_mode();
+    }
+    win_console::enable_vt();
 
     let (tx, rx) = mpsc::channel::<StdinMsg>();
     let reader_tx = tx.clone();
@@ -4603,10 +4678,6 @@ pub fn run_tui(opts: TuiOptions) {
             }
         }
     });
-
-    if stdin_tty {
-        let _ = crossterm::terminal::enable_raw_mode();
-    }
 
     // Graphics capability probe, BEFORE the alt screen.
     let env: HashMap<String, String> = std::env::vars().collect();
