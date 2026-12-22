@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(char_width('中' as u32), 2);
         assert_eq!(char_width(0x300), 0);
         assert_eq!(str_width("\x1b[31mhi\x1b[0m"), 2);
-        assert_eq!(plain_width("≽^•⩊•^≼"), 9);
+        assert_eq!(plain_width("≽^•⩊•^≼"), 7);
     }
 
     #[test]

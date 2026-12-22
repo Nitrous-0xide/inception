@@ -7,6 +7,7 @@ pub mod library;
 pub mod llm;
 pub mod logo;
 pub mod modelpick;
+pub mod net;
 pub mod paste;
 pub mod prompts;
 pub mod protocol;

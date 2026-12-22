@@ -479,7 +479,7 @@ fn decode_uri_component(s: &str) -> String {
 fn fetch_latest_tag(base: &str, timeout_ms: i64) -> Option<String> {
     let user_agent = format!("inception/{}", VERSION);
     let timeout = Duration::from_millis((timeout_ms.max(150)) as u64);
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::net::agent_builder()
         .timeout(timeout)
         .redirects(0)
         .build();
@@ -525,7 +525,7 @@ fn fetch_latest_tag(base: &str, timeout_ms: i64) -> Option<String> {
         return found;
     }
     if base.to_lowercase().contains("github.com") {
-        let api_agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        let api_agent = crate::net::agent_builder().timeout(timeout).build();
         if let Ok(resp) = api_agent
             .get("https://api.github.com/repos/Nitrous-0xide/inception/releases/latest")
             .set("User-Agent", &user_agent)
@@ -548,7 +548,7 @@ fn fetch_latest_tag(base: &str, timeout_ms: i64) -> Option<String> {
 
 fn fetch_text(url: &str, timeout_ms: i64) -> Option<String> {
     let timeout = Duration::from_millis((timeout_ms.max(500)) as u64);
-    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let agent = crate::net::agent_builder().timeout(timeout).build();
     match agent
         .get(url)
         .set("User-Agent", &format!("inception/{}", VERSION))
@@ -574,7 +574,7 @@ pub fn download_to_file(
     on_progress: Option<&mut DownloadProgress>,
 ) -> Result<(), String> {
     let timeout = Duration::from_millis(timeout_ms);
-    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let agent = crate::net::agent_builder().timeout(timeout).build();
     let resp = agent
         .get(url)
         .set("User-Agent", &format!("inception/{}", VERSION))

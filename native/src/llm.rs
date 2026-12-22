@@ -808,7 +808,7 @@ fn do_http_attempt(
     if is_aborted() {
         return Err(ChatError::aborted());
     }
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::net::agent_builder()
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(Duration::from_secs(600))
         .timeout_write(Duration::from_secs(60))

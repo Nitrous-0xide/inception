@@ -891,7 +891,7 @@ pub fn exec_web_search(args: &Value, abort: Option<Arc<AtomicBool>>) -> Result<S
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://lite.duckduckgo.com/lite/".to_string());
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::net::agent_builder()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .timeout_write(Duration::from_secs(10))
@@ -1102,9 +1102,9 @@ mod tests {
 
     #[test]
     fn base_tools_by_layer() {
-        assert_eq!(base_tool_defs(0, vec![]).len(), 14);
-        assert_eq!(base_tool_defs(1, vec![]).len(), 12);
-        assert_eq!(base_tool_defs(2, vec![]).len(), 10);
+        assert_eq!(base_tool_defs(0, vec![]).len(), 15);
+        assert_eq!(base_tool_defs(1, vec![]).len(), 13);
+        assert_eq!(base_tool_defs(2, vec![]).len(), 11);
         let names: Vec<String> = base_tool_defs(0, vec![]).iter().map(|t| t.function.name.clone()).collect();
         assert!(names.contains(&"read_agent_md".to_string()));
         assert!(names.contains(&"recall".to_string()));

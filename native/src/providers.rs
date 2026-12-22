@@ -700,7 +700,7 @@ pub fn detect_models(opts: &DetectModelsOptions) -> Result<DetectModelsResult, S
             break;
         }
         let url = format!("{}/models", candidate);
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::net::agent_builder()
             .timeout_connect(Duration::from_millis(timeout_ms.min(10000)))
             .timeout_read(Duration::from_millis(timeout_ms))
             .timeout_write(Duration::from_millis(timeout_ms))

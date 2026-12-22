@@ -1,6 +1,6 @@
 {
   "name": "inception",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Layered, autonomous, high-concurrency CLI agent harness",
   "type": "module",
   "bin": {
