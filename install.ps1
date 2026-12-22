@@ -1,8 +1,8 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  INCEPTION installer for Windows (x64 / ARM64).
-  Installs a standalone inception.exe and adds its directory to PATH so `inception`
+  INCEPTION installer for Windows (x64).
+  Installs the native Rust inception.exe and adds its directory to PATH so `inception`
   works from any shell (PowerShell, cmd.exe, Git Bash, Windows Terminal).
 
 .DESCRIPTION
@@ -10,6 +10,7 @@
   %ProgramFiles%\Inception and adds it to the Machine PATH.
   Otherwise installs per-user to %LOCALAPPDATA%\Programs\Inception and adds it to the User PATH.
   Use -User or -Machine to force a scope. No admin prompt is shown automatically.
+  The native Rust build is currently published for Windows x64 only.
 
 .EXAMPLE
   irm https://github.com/Nitrous-0xide/inception/releases/latest/download/install.ps1 | iex
@@ -52,8 +53,12 @@ if ($Version -and $Version -ne "latest") {
 }
 if ($env:INCEPTION_RELEASE_URL) { $baseUrl = $env:INCEPTION_RELEASE_URL }
 
-$isArm = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
-$assetName = if ($isArm) { "inception-windows-arm64.exe" } else { "inception-windows-x64.exe" }
+$cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+if ($cpu -ne "AMD64") {
+    throw "The native Rust build of INCEPTION is currently published for Windows x64 only (detected: $cpu)."
+}
+$assetName = "inception-rs-windows-x64.exe"
+$sumsName = "native-SHA256SUMS"
 
 $isAdmin = $false
 try {
@@ -87,8 +92,8 @@ try {
 
     if (-not $NoVerify) {
         try {
-            $sumsFile = Join-Path $tmp "SHA256SUMS"
-            Get-File -Url "$baseUrl/SHA256SUMS" -OutFile $sumsFile
+            $sumsFile = Join-Path $tmp $sumsName
+            Get-File -Url "$baseUrl/$sumsName" -OutFile $sumsFile
             $expected = $null
             foreach ($line in Get-Content -Path $sumsFile) {
                 $parts = ($line.Trim() -split "\s+")
@@ -103,6 +108,8 @@ try {
                     throw "SHA-256 mismatch for $assetName (expected $expected, got $actual). Aborting."
                 }
                 Write-Host "Checksum verified."
+            } else {
+                Write-Warning "No checksum entry for $assetName in $sumsName; continuing."
             }
         } catch {
             if ($_.Exception.Message -like "*SHA-256 mismatch*") { throw }
