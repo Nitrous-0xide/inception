@@ -312,26 +312,52 @@ pub fn is_likely_chat_model(id: &str) -> bool {
     true
 }
 
-static AUTO_MODEL_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
-        r"(?i)gpt-4o(?!-mini)",
-        r"(?i)gpt-4\.1(?!-mini)",
-        r"(?i)deepseek-chat",
-        r"(?i)claude",
-        r"(?i)gemini.*flash",
-        r"(?i)chat",
-        r"(?i)gpt-4",
-        r"(?i)gpt-3\.5",
-        r"(?i)gemini",
-        r"(?i)qwen",
-        r"(?i)llama",
-        r"(?i)mistral|mixtral",
-        r"(?i)sonar",
-        r"(?i)o[34](?:-mini)?",
+/// One auto-model pattern. The TypeScript originals use a negative lookahead
+/// (`gpt-4o(?!-mini)`), which Rust's `regex` crate does not support; those are
+/// expressed as `NoMini` substring checks with the same match semantics
+/// (case-insensitive, any occurrence not immediately followed by `-mini`).
+enum AutoModelPattern {
+    Regex(Regex),
+    NoMini(&'static str),
+}
+
+impl AutoModelPattern {
+    fn is_match(&self, model: &str) -> bool {
+        match self {
+            AutoModelPattern::Regex(re) => re.is_match(model),
+            AutoModelPattern::NoMini(needle) => {
+                let lower = model.to_ascii_lowercase();
+                let mut from = 0usize;
+                while let Some(pos) = lower[from..].find(needle) {
+                    let end = from + pos + needle.len();
+                    if !lower[end..].starts_with("-mini") {
+                        return true;
+                    }
+                    from = end;
+                }
+                false
+            }
+        }
+    }
+}
+
+static AUTO_MODEL_PATTERNS: Lazy<Vec<AutoModelPattern>> = Lazy::new(|| {
+    vec![
+        AutoModelPattern::NoMini("gpt-4o"),
+        AutoModelPattern::NoMini("gpt-4.1"),
+        AutoModelPattern::Regex(Regex::new(r"(?i)deepseek-chat").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)claude").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)gemini.*flash").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)chat").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)gpt-4").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)gpt-3\.5").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)gemini").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)qwen").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)llama").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)mistral|mixtral").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)sonar").unwrap()),
+        AutoModelPattern::Regex(Regex::new(r"(?i)o[34](?:-mini)?").unwrap()),
     ]
-    .iter()
-    .map(|p| Regex::new(p).unwrap())
-    .collect()
 });
 
 pub fn pick_auto_model(models: &[String], preferred: Option<&[String]>) -> Option<String> {
@@ -1772,6 +1798,19 @@ mod tests {
         let models = vec!["text-embedding-3".to_string(), "gpt-4o-mini".to_string(), "gpt-4.1".to_string()];
         assert_eq!(pick_auto_model(&models, None).as_deref(), Some("gpt-4.1"));
         assert!(!is_likely_chat_model("whisper-1"));
+    }
+
+    #[test]
+    fn auto_model_lookahead_equivalents() {
+        // gpt-4o(?!-mini) only matches when the id is not the -mini variant.
+        let picks = |ids: &[&str]| pick_auto_model(&ids.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None);
+        assert_eq!(picks(&["gpt-4o-mini", "gpt-4o"]).as_deref(), Some("gpt-4o"));
+        assert_eq!(picks(&["gpt-4o-mini", "gpt-4.1-mini"]).as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(picks(&["gpt-4.1-mini", "gpt-4.1"]).as_deref(), Some("gpt-4.1"));
+        assert_eq!(picks(&["GPT-4O-MINI", "GPT-4O"]).as_deref(), Some("GPT-4O"));
+        assert_eq!(picks(&["gpt-4o-mini-2024-07-18"]).as_deref(), Some("gpt-4o-mini-2024-07-18"));
+        assert_eq!(picks(&["claude-sonnet-4"]).as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(picks(&["gemini-2.5-flash"]).as_deref(), Some("gemini-2.5-flash"));
     }
 
     #[test]
